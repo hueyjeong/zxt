@@ -1,6 +1,6 @@
 [package]
 name = "zxt-app"
-version = "0.1.1"
+version = "0.1.2"
 description = "ZXT"
 edition = "2024"
 default-run = "zxt-app"
