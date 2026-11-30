@@ -1,5 +1,36 @@
 use super::*;
 
+/// 저장 비밀번호 전달은 배치 모드 없이 askpass 한 번만 묻고, 키 인증 전달은 배치 모드를 유지한다.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn saved_password_forward_prompts_once_without_batch_mode() {
+    use crate::ssh::{ApprovedHost, Authentication, Endpoint, Transport, TrustStore};
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+    const SHA: &str = "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ";
+    let root = tempfile::tempdir().unwrap();
+    let store = TrustStore::create(&root.path().join(crate::ssh::TRUST_DIRECTORY)).unwrap();
+    let endpoint = Endpoint::new("dev.example.test", 2222).unwrap();
+    let approved = ApprovedHost::confirm(&endpoint, &endpoint, SHA).unwrap();
+    store.register(&approved, KEY).unwrap();
+    let name = crate::secrets::name("ssh-server", "dev.example.test", 2222, "deploy");
+    let args = |auth| {
+        let plan = ConnectionPlan::prepare(&store, &approved, "deploy", Transport::Direct, auth).unwrap();
+        let (command, _) = base_command(&plan).unwrap();
+        let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let environment: Vec<_> = command.get_envs().map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned))).collect();
+        (plan.saved_password(), args, environment)
+    };
+    let (saved, password, environment) = args(Authentication::SavedPassword { name: &name });
+    assert!(saved);
+    assert_eq!(password[2..], ["-o", "NumberOfPasswordPrompts=1", "-o", "ConnectTimeout=10"]);
+    assert!(!password.iter().any(|arg| arg.contains("BatchMode")), "{password:?}");
+    // askpass 환경은 spawn이 붙인다. 계획 기본 환경은 askpass를 끈다.
+    assert!(environment.contains(&("SSH_ASKPASS_REQUIRE".into(), Some("never".into()))));
+    let (saved, key, _) = args(Authentication::Agent { public_key: KEY });
+    assert!(!saved);
+    assert_eq!(key[2..], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_listener_observation_requires_exact_address_and_owner() {

@@ -2,7 +2,7 @@
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { NOT_APPLIED_NOTICE, RdpTab, RESIZE_WAIT_NOTICE, RETRY_NOTICE_AFTER } from "./RdpTab";
+import { RdpTab, RESIZE_WAIT_NOTICE, RETRY_NOTICE_AFTER } from "./RdpTab";
 
 const { connect, view } = vi.hoisted(() => ({
   connect: vi.fn(() => () => Promise.resolve()),
@@ -234,27 +234,16 @@ it("창에 맞춤은 크기 변경이 멈춘 뒤 한 번만 해상도를 요청�
   expect(connection.resize).toHaveBeenCalledOnce();
 });
 
-it("고정 크기는 창 크기를 따르지 않고 입력한 해상도를 요청하며 서버가 바꾸지 않으면 알린다", async () => {
-  const { host, connection, caps, ready } = await opened();
-  vi.useFakeTimers();
+it("해상도 조작 요소는 없고 연결 상태와 복사·붙여넣기 버튼은 남는다", async () => {
+  const { host, caps, ready } = await opened();
   await act(async () => { view.onViewport!({ width: 800, height: 600 }); });
-  await act(async () => { caps({ copy: false, paste: false, resize: true }); ready(true, { width: 1000, height: 750 }); });
-  const fit = [...host.querySelectorAll("label")].find((label) => label.textContent?.includes("창에 맞춤"))!.querySelector("input")!;
-  const width = () => [...host.querySelectorAll("label")].find((label) => label.textContent?.startsWith("너비"))!.querySelector("input")!;
-  const height = () => [...host.querySelectorAll("label")].find((label) => label.textContent?.startsWith("높이"))!.querySelector("input")!;
-  expect(fit.checked).toBe(true);
-  expect(width().disabled).toBe(true);
-  await act(async () => { fit.click(); });
-  expect(width().value).toBe("1000");
-  await act(async () => { view.onViewport!({ width: 600, height: 400 }); vi.advanceTimersByTime(1000); });
-  expect(connection.resize).not.toHaveBeenCalled();
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-  setter.call(width(), "1280");
-  setter.call(height(), "720");
-  await act(async () => { dispatchTrusted(width().form!, new Event("submit", { bubbles: true, cancelable: true })); });
-  expect(connection.resize).toHaveBeenCalledExactlyOnceWith({ width: 1280, height: 720, scale: 125 });
-  await act(async () => { vi.advanceTimersByTime(5000); });
-  expect(host.textContent).toContain(NOT_APPLIED_NOTICE);
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("연결 중");
+  await act(async () => { caps({ copy: true, paste: true, resize: true }); ready(true, { width: 1000, height: 750 }); });
+  expect(host.querySelector('[role="status"]')).toBeNull();
+  const buttons = [...host.querySelectorAll("button")].map((button) => button.textContent);
+  expect(buttons).toEqual(["연결 종료", "복사", "붙여넣기"]);
+  expect(host.querySelectorAll("input, select, form")).toHaveLength(0);
+  expect(host.textContent).not.toMatch(/창에 맞춤|너비|높이|해상도 변경/);
 });
 
 it("재활성화 중이라 보내지 못한 창 맞춤 요청은 잠시 뒤 같은 크기로 다시 요청한다", async () => {
@@ -294,16 +283,15 @@ it("같은 크기의 창 맞춤 요청이 5번 넘게 retry로 이어지면 해�
   expect(notices()).toHaveLength(0);
 });
 
-it("고정 크기로 다시 연결하면 서버가 정한 홀수 폭을 짝수로 내린다", async () => {
-  const { host, caps, ready } = await opened();
+it("다시 연결하면 화면 영역을 다시 잰 크기로 연결한다", async () => {
+  await opened();
   await act(async () => { view.onViewport!({ width: 800, height: 600 }); });
-  await act(async () => { caps({ copy: false, paste: false, resize: true }); ready(true, { width: 1281, height: 150 }); });
-  const fit = [...host.querySelectorAll("label")].find((label) => label.textContent?.includes("창에 맞춤"))!.querySelector("input")!;
-  await act(async () => { fit.click(); });
   await act(async () => { ended(0)("RDP 연결이 종료되었습니다", true); });
-  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="다시 연결"]')!.click(); });
-  const initial = (connect.mock.calls[1] as unknown as Arguments)[7];
-  await expect(initial).resolves.toEqual({ width: 1280, height: 200, scale: 125 });
+  await act(async () => { document.querySelector<HTMLButtonElement>('button[aria-label="다시 연결"]')!.click(); });
+  const [, open, , , , , , initial] = connect.mock.calls[1] as unknown as Arguments;
+  await act(async () => { open({ sessionId: "s2", generation: 1, resize: vi.fn(), clipboard: vi.fn(), send: vi.fn(), setActive: vi.fn(), subscribe: vi.fn() }); });
+  await act(async () => { view.onViewport!({ width: 1000, height: 640 }); });
+  await expect(initial).resolves.toEqual({ width: 1250, height: 800, scale: 125 });
 });
 
 it("알림은 화면 영역 위의 겹침 영역에 표시한다", async () => {

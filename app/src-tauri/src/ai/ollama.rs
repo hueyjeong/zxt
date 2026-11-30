@@ -1,4 +1,4 @@
-use super::{ReviewCandidate, SelectedTarget, UPTIME, review_proposal};
+use super::{ReviewCandidate, SelectedTarget, UPTIME, providers, review_proposal};
 use reqwest::{Client, StatusCode, redirect, retry};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ const MAX_MODEL_BYTES: usize = 256;
 const MAX_MESSAGES: usize = 256;
 const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 const MAX_HISTORY_BYTES: usize = 128 * 1024;
-const MAX_REQUEST_BYTES: usize = 256 * 1024;
+pub(super) const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 const PROPOSAL_INSTRUCTIONS: &str = "Return only the schema object. Select uptime only for a single \
@@ -79,6 +79,8 @@ pub enum OllamaError {
     Timeout,
     #[error("Ollama HTTP 오류: {0}")]
     Http(StatusCode),
+    #[error("이 Ollama 모델은 도구 호출을 지원하지 않습니다")]
+    ToolsUnsupported,
     #[error("Ollama 요청 크기 한도를 초과했습니다. 전송되지 않았습니다.")]
     RequestTooLarge,
     #[error("Ollama 요청 형식이 올바르지 않습니다.")]
@@ -97,7 +99,7 @@ pub enum OllamaError {
 pub struct Ollama {
     client: Client,
     #[cfg(test)]
-    test_url: Option<String>,
+    pub(super) test_url: Option<String>,
 }
 
 impl Ollama {
@@ -231,6 +233,14 @@ impl Ollama {
         if request_body.len() > MAX_REQUEST_BYTES {
             return Err(OllamaError::RequestTooLarge);
         }
+        let response: ChatResponse = self.post_chat(request_body).await?;
+        if !response.done || !matches!(response.message.role, ChatRole::Assistant) {
+            return Err(OllamaError::InvalidResponse);
+        }
+        Ok(response.message)
+    }
+
+    async fn post_chat<T: serde::de::DeserializeOwned>(&self, request_body: Vec<u8>) -> Result<T, OllamaError> {
         let url = CHAT_URL;
         #[cfg(test)]
         let url = self.test_url.as_deref().unwrap_or(url);
@@ -245,17 +255,104 @@ impl Ollama {
         if response.status() == StatusCode::NOT_FOUND {
             return Err(OllamaError::ModelNotInstalled);
         }
-        let response: ChatResponse = read_response(response).await?;
-        if !response.done || !matches!(response.message.role, ChatRole::Assistant) {
-            return Err(OllamaError::InvalidResponse);
+        read_response(response).await
+    }
+
+    /// 정규화한 대화를 `/api/chat`으로 보낸다. `num_ctx`는 항상, `num_predict`는 출력 상한이 있을 때 보낸다.
+    /// 로컬 모델만 쓰는 정책과 요청 크기 한도는 `chat`과 같다.
+    pub(crate) async fn complete(&self, request: &providers::Request<'_>) -> Result<providers::Reply, OllamaError> {
+        let response: Value = self.post_chat(Self::request_body(request)?).await?;
+        normalized_reply(&response).ok_or(OllamaError::InvalidResponse)
+    }
+
+    pub(super) fn request_body(request: &providers::Request<'_>) -> Result<Vec<u8>, OllamaError> {
+        let model = local_model_ref(request.model)?;
+        let mut messages = Vec::new();
+        if !request.system.is_empty() {
+            messages.push(json!({"role": "system", "content": request.system}));
         }
-        Ok(response.message)
+        for message in request.messages {
+            let text = providers::joined_text(&message.parts);
+            match message.role {
+                providers::Role::User => {
+                    for part in &message.parts {
+                        if let providers::Part::ToolResult { name, content, .. } = part {
+                            messages.push(json!({"role": "tool", "tool_name": name, "content": content}));
+                        }
+                    }
+                    if !text.is_empty() {
+                        messages.push(json!({"role": "user", "content": text}));
+                    }
+                }
+                providers::Role::Assistant => {
+                    let calls: Vec<_> = message.parts.iter().filter_map(|part| match part {
+                        providers::Part::ToolCall { name, args, .. } => Some(json!({"function": {"name": name, "arguments": args}})),
+                        _ => None,
+                    }).collect();
+                    let mut assistant = json!({"role": "assistant", "content": text});
+                    if !calls.is_empty() {
+                        assistant["tool_calls"] = calls.into();
+                    }
+                    messages.push(assistant);
+                }
+            }
+        }
+        let mut options = json!({"num_ctx": request.window});
+        if let Some(max) = request.max_output {
+            options["num_predict"] = max.into();
+        }
+        let mut body = json!({"model": model, "messages": messages, "stream": false, "options": options});
+        if !request.tools.is_empty() {
+            body["tools"] = request.tools.iter().map(|tool| json!({
+                "type": "function",
+                "function": {"name": tool.name, "description": tool.description, "parameters": tool.parameters},
+            })).collect();
+        }
+        let request_body = serde_json::to_vec(&body).map_err(|_| OllamaError::InvalidRequest)?;
+        if request_body.len() > MAX_REQUEST_BYTES {
+            return Err(OllamaError::RequestTooLarge);
+        }
+        Ok(request_body)
     }
 }
 
+fn normalized_reply(response: &Value) -> Option<providers::Reply> {
+    if response.get("done")?.as_bool()? != true || response.pointer("/message/role")?.as_str()? != "assistant" {
+        return None;
+    }
+    let message = response.get("message")?;
+    let mut parts = Vec::new();
+    if let Some(text) = message.get("content").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+        parts.push(providers::Part::Text(text.into()));
+    }
+    for (index, call) in message.get("tool_calls").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let function = call.get("function")?;
+        parts.push(providers::Part::ToolCall {
+            // Ollama는 호출 ID를 주지 않을 수 있다. 결과는 도구 이름으로 돌려준다.
+            id: call.get("id").and_then(Value::as_str).map_or_else(|| format!("ollama-call-{index}"), str::to_owned),
+            name: function.get("name")?.as_str()?.into(),
+            args: function.get("arguments").cloned().unwrap_or_else(|| json!({})),
+            extra: None,
+        });
+    }
+    let stop = match response.get("done_reason").and_then(Value::as_str) {
+        None | Some("stop") => providers::StopReason::End,
+        Some("length") => providers::StopReason::Length,
+        Some(_) => providers::StopReason::Error,
+    };
+    let usage = providers::Usage {
+        input: providers::count(response, "/prompt_eval_count"),
+        output: providers::count(response, "/eval_count"),
+        cache_read: 0,
+        cache_write: 0,
+    };
+    Some(providers::Reply::new(parts, usage, stop))
+}
+
 async fn read_response<T: serde::de::DeserializeOwned>(mut response: reqwest::Response) -> Result<T, OllamaError> {
-    if !response.status().is_success() {
-        return Err(OllamaError::Http(response.status()));
+    let status = response.status();
+    if !status.is_success() && status != StatusCode::BAD_REQUEST {
+        return Err(OllamaError::Http(status));
     }
     let length = response.content_length().unwrap_or(0);
     if length > MAX_RESPONSE_BYTES as u64 {
@@ -267,6 +364,12 @@ async fn read_response<T: serde::de::DeserializeOwned>(mut response: reqwest::Re
             return Err(OllamaError::ResponseTooLarge);
         }
         body.extend_from_slice(&chunk);
+    }
+    if status == StatusCode::BAD_REQUEST {
+        #[derive(Deserialize)]
+        struct Failure { error: String }
+        let unsupported = serde_json::from_slice::<Failure>(&body).is_ok_and(|e| e.error.ends_with("does not support tools"));
+        return Err(if unsupported { OllamaError::ToolsUnsupported } else { OllamaError::Http(status) });
     }
     serde_json::from_slice(&body).map_err(|_| OllamaError::InvalidResponse)
 }

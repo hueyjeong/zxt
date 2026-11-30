@@ -77,9 +77,9 @@ fn encode_payload(access: &str, secret: &str) -> Result<Zeroizing<Vec<u8>>, KeyA
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{prompt, write_new};
+pub(crate) use linux::{delete_bytes, prompt, prompt_secret, read_bytes, replace_bytes, write_bytes, write_new};
 #[cfg(windows)]
-pub(crate) use windows::{prompt, write_new};
+pub(crate) use windows::{delete_bytes, prompt, read_bytes, replace_bytes, write_bytes, write_new};
 
 fn valid_payload_fields(access: &str, secret: &str) -> bool {
     !access.is_empty() && !secret.is_empty() && !access.chars().chain(secret.chars()).any(char::is_control)

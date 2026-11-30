@@ -34,7 +34,7 @@ struct StoredLaunch {
 pub(crate) struct SshSpawn {
     pub(crate) child: Box<dyn Child + Send + Sync>,
     pub(crate) plan: Arc<ConnectionPlan>,
-    #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) stored: Option<crate::local_auth::Exchange>,
 }
 
@@ -54,7 +54,8 @@ impl DirectLaunch {
             return Err(Error::StoredAuthenticationUnavailable);
         }
         let plan = Arc::new(ConnectionPlan::prepare(store, approved_host, account, transport, auth)?);
-        let command = command(plan.invocation(Client::Ssh)?);
+        let invocation = if plan.saved_password() { plan.saved_invocation(Client::Ssh)? } else { plan.invocation(Client::Ssh)? };
+        let command = command(invocation);
         Ok(Self {
             command,
             plan,
@@ -78,13 +79,21 @@ impl DirectLaunch {
             .map_err(|error| stored_error(&error))?;
             return Ok(SshSpawn { child, plan: self.plan, stored: Some(exchange) });
         }
+        // OS 저장소 비밀번호는 사용자가 이 대상에 저장한 값이라 확인 창 없이 askpass로 넘긴다.
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.plan.saved_password() {
+            let command = self.command;
+            let (child, exchange) = tauri::async_runtime::block_on(async { saved_spawn(&self.plan, command, slave) })
+                .map_err(|error| stored_error(&error))?;
+            return Ok(SshSpawn { child, plan: self.plan, stored: Some(exchange) });
+        }
         let child = slave
             .spawn_command(self.command)
             .map_err(|error| format!("spawn: {error:#}"))?;
         Ok(SshSpawn {
             child,
             plan: self.plan,
-            #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+            #[cfg(any(windows, target_os = "linux"))]
             stored: None,
         })
     }
@@ -136,6 +145,30 @@ impl DirectLaunch {
     }
 }
 
+/// OS 저장소 비밀번호 대상의 PTY 자식을 askpass 환경으로 시작하고 교환을 붙인다.
+#[cfg(any(windows, target_os = "linux"))]
+fn saved_spawn(plan: &Arc<ConnectionPlan>, mut command: CommandBuilder, slave: &dyn SlavePty)
+    -> Result<(Box<dyn Child + Send + Sync>, crate::local_auth::Exchange), crate::local_auth::Error>
+{
+    let program = std::path::PathBuf::from(&command.get_argv()[0]);
+    let askpass = crate::local_auth::Askpass::prepare(Arc::clone(plan), &program)?;
+    for (key, value) in askpass.environment() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        }
+    }
+    let mut child = slave.spawn_command(command).map_err(|_| crate::local_auth::Error::ChildUnavailable)?;
+    match askpass.start(crate::local_auth::Process::from_child(&*child)) {
+        Ok(exchange) => Ok((child, exchange)),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
+    }
+}
+
 type Editor = (super::nano::Binding, tokio::sync::oneshot::Sender<()>);
 
 fn editor_binding(app: tauri::AppHandle, owner: String, document: u64) -> (Editor, tokio::sync::oneshot::Sender<String>) {
@@ -155,12 +188,12 @@ pub(crate) struct ForwardLaunch {
 impl ForwardLaunch {
     /// 저장 암호가 아닌 SSH-over-SSM 대상은 PIN만 먼저 확인하고 전달 준비를 미룬다.
     /// PIN이 없으면 전달을 연 뒤 그 포트로 서버 키를 받아 확인 창을 띄운다.
-    fn saved(config: &Path, ssh: &Ssh, trust: Option<&Confirm>) -> Result<Option<Self>, String> {
-        Self::saved_with(config, ssh, trust, host_trust::keyscan, crate::tunnels::ssm::open_ssh_forward)
+    fn saved(config: &Path, id: &str, ssh: &Ssh, trust: Option<&Confirm>) -> Result<Option<Self>, String> {
+        Self::saved_with(config, id, ssh, trust, host_trust::keyscan, crate::tunnels::ssm::open_ssh_forward)
     }
 
     pub(crate) fn saved_with<F: crate::tunnels::Transport + Send + 'static>(
-        config: &Path, ssh: &Ssh, trust: Option<&Confirm>, scan: ScanFn, open: OpenForward<F>,
+        config: &Path, id: &str, ssh: &Ssh, trust: Option<&Confirm>, scan: ScanFn, open: OpenForward<F>,
     ) -> Result<Option<Self>, String> {
         if !matches!(ssh.transport, SshTransport::Ssm(_)) || matches!(ssh.auth, SshAuth::StoredPassword { .. }) {
             return Ok(None);
@@ -169,11 +202,11 @@ impl ForwardLaunch {
         if host_trust::pinned(config, ssh)?.is_none() && trust.is_none() {
             return Err(pin_error(Error::UnregisteredHost));
         }
-        let (config, ssh, trust) = (config.to_owned(), ssh.clone(), trust.cloned());
+        let (config, id, ssh, trust) = (config.to_owned(), id.to_owned(), ssh.clone(), trust.cloned());
         Ok(Some(Self {
             prepare: Box::new(move |cancel| {
                 let endpoint = super::Endpoint::new(&ssh.host, ssh.port).map_err(pin_error)?;
-                prepare_saved_with(&config, &ssh, &endpoint, cancel, trust.as_ref(), scan, open)
+                prepare_saved_with(&config, &id, &ssh, &endpoint, cancel, trust.as_ref(), scan, open)
             }),
             editor: None,
         }))
@@ -225,7 +258,8 @@ pub(crate) fn remote_plan(config: &Path, ssh: &Ssh) -> Result<Arc<ConnectionPlan
     if !matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. }) {
         return Err("원격 sudo 승격은 SSH Agent 또는 키 파일 연결에서만 사용할 수 있습니다. 터미널에서 직접 입력하세요".into());
     }
-    let launch = saved(config, ssh, &CancellationToken::new())?;
+    // Agent·키 파일 대상만 남았으므로 비밀번호 항목 이름을 만들 대상 ID가 필요 없다.
+    let launch = saved(config, "", ssh, &CancellationToken::new())?;
     let (_, plan) = launch.into_parts();
     Ok(plan)
 }
@@ -284,28 +318,30 @@ pub(crate) fn remote_channel(plan: &Arc<ConnectionPlan>, remote: &[String]) -> R
 }
 
 /// SSH-over-SSM 대상은 SSM 포트 전달이 수신을 확인할 때까지 기다린다. `cancel`은 그 대기를 끊는다.
-pub(crate) fn saved(config: &Path, ssh: &Ssh, cancel: &CancellationToken) -> Result<DirectLaunch, String> {
+/// `id`는 저장 대상 ID다. 저장 비밀번호 항목 이름을 만든다.
+pub(crate) fn saved(config: &Path, id: &str, ssh: &Ssh, cancel: &CancellationToken) -> Result<DirectLaunch, String> {
     let endpoint = super::Endpoint::new(&ssh.host, ssh.port).map_err(pin_error)?;
-    prepare_saved(config, ssh, &endpoint, cancel, None)
+    prepare_saved(config, id, ssh, &endpoint, cancel, None)
 }
 
 /// 연결 시험처럼 확인 창을 띄울 수 있는 경로다. PIN이 없으면 첫 연결 확인을 거친다.
-pub(crate) fn saved_trusting(config: &Path, ssh: &Ssh, cancel: &CancellationToken, trust: &Confirm) -> Result<DirectLaunch, String> {
+pub(crate) fn saved_trusting(config: &Path, id: &str, ssh: &Ssh, cancel: &CancellationToken, trust: &Confirm) -> Result<DirectLaunch, String> {
     let endpoint = super::Endpoint::new(&ssh.host, ssh.port).map_err(pin_error)?;
-    prepare_saved(config, ssh, &endpoint, cancel, Some(trust))
+    prepare_saved(config, id, ssh, &endpoint, cancel, Some(trust))
 }
 
 /// 터미널 탭에서만 쓴다. 저장 암호 대상은 로컬 확인 창을 거친 한 번의 승인으로 실행한다.
 /// SSH-over-SSM 대상은 탭을 먼저 열 수 있도록 전달 준비를 미룬다.
 pub(crate) fn saved_interactive(
     config: &Path,
+    id: &str,
     ssh: &Ssh,
     owner: &str,
     document: u64,
     trust: &Confirm,
     confirm: impl FnOnce(String) -> Result<bool, String>,
 ) -> Result<SavedLaunch, String> {
-    if let Some(forward) = ForwardLaunch::saved(config, ssh, Some(trust))? {
+    if let Some(forward) = ForwardLaunch::saved(config, id, ssh, Some(trust))? {
         return Ok(SavedLaunch::Forward(forward));
     }
     #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
@@ -314,7 +350,7 @@ pub(crate) fn saved_interactive(
         return prepare_stored(config, ssh, &endpoint, item_id, owner, document, trust, confirm);
     }
     let _ = (owner, document, confirm);
-    saved_trusting(config, ssh, &CancellationToken::new(), trust).map(SavedLaunch::Ready)
+    saved_trusting(config, id, ssh, &CancellationToken::new(), trust).map(SavedLaunch::Ready)
 }
 
 #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
@@ -474,7 +510,8 @@ fn approve_stored(plan: Arc<ConnectionPlan>, owner: &str, document: u64, vault: 
 fn manual(config: &Path, ssh: &Ssh, endpoint: &super::Endpoint, reason: &str, trust: &Confirm) -> Result<SavedLaunch, String> {
     let notice = format!("저장된 인증을 사용할 수 없어 직접 입력으로 전환했습니다: {reason}");
     let ssh = Ssh { auth: SshAuth::ManualPassword {}, ..ssh.clone() };
-    if let Some(ForwardLaunch { prepare, editor }) = ForwardLaunch::saved(config, &ssh, Some(trust))? {
+    // 직접 입력은 저장 비밀번호 항목 이름을 쓰지 않는다.
+    if let Some(ForwardLaunch { prepare, editor }) = ForwardLaunch::saved(config, "", &ssh, Some(trust))? {
         let prepare = move |cancel: &CancellationToken| {
             let mut launch = prepare(cancel)?;
             launch.notice = Some(notice);
@@ -482,7 +519,7 @@ fn manual(config: &Path, ssh: &Ssh, endpoint: &super::Endpoint, reason: &str, tr
         };
         return Ok(SavedLaunch::Forward(ForwardLaunch { prepare: Box::new(prepare), editor }));
     }
-    let mut launch = prepare_saved(config, &ssh, endpoint, &CancellationToken::new(), Some(trust))?;
+    let mut launch = prepare_saved(config, "", &ssh, endpoint, &CancellationToken::new(), Some(trust))?;
     launch.notice = Some(notice);
     Ok(SavedLaunch::Ready(launch))
 }
@@ -499,10 +536,12 @@ fn fallback_reason(error: &crate::local_auth::Error) -> &'static str {
     }
 }
 
-#[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
-fn stored_error(error: &crate::local_auth::Error) -> String {
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn stored_error(error: &crate::local_auth::Error) -> String {
     use crate::local_auth::Error as E;
     match error {
+        E::SecretMissing => "저장된 SSH 비밀번호가 없습니다".into(),
+        E::SecretUnavailable => "OS 자격 증명 저장소를 사용할 수 없습니다".into(),
         E::Expired => "저장된 SSH 암호 승인이 만료되었습니다".into(),
         E::Cancelled => "저장된 SSH 암호 승인이 취소되었습니다".into(),
         E::InvalidApproval => "저장된 SSH 암호 승인 대상이 바뀌었습니다".into(),
@@ -518,7 +557,7 @@ fn stored_error(error: &crate::local_auth::Error) -> String {
 }
 
 /// 탭이 열린 뒤 교환이 실패하면 사용자에게 금고 오류를 상태로 알린다.
-#[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn stored_failure(error: &crate::local_auth::Error) -> Option<String> {
     match error {
         crate::local_auth::Error::Cancelled => None,
@@ -537,9 +576,9 @@ pub(crate) fn prepare_remote_editor(config: &Path, id: &str, revision: std::num:
     if matches!(ssh.transport, SshTransport::Ssm(_)) {
         host_trust::required(config, ssh)?;
     }
-    let launch = match ForwardLaunch::saved(config, ssh, Some(trust))? {
+    let launch = match ForwardLaunch::saved(config, id, ssh, Some(trust))? {
         Some(forward) => SavedLaunch::Forward(forward),
-        None => SavedLaunch::Ready(prepare_saved(config, ssh, &endpoint, &CancellationToken::new(), Some(trust))?),
+        None => SavedLaunch::Ready(prepare_saved(config, id, ssh, &endpoint, &CancellationToken::new(), Some(trust))?),
     };
     // 직접 전송은 이미 첫 연결 확인을 마쳤고 SSM 경유는 PIN을 요구했으므로 핀 지문이 표시된다.
     let message = format!(
@@ -549,10 +588,10 @@ pub(crate) fn prepare_remote_editor(config: &Path, id: &str, revision: std::num:
     Ok((launch, message))
 }
 
-fn prepare_saved(config: &Path, ssh: &Ssh, endpoint: &super::Endpoint, cancel: &CancellationToken, trust: Option<&Confirm>)
+fn prepare_saved(config: &Path, id: &str, ssh: &Ssh, endpoint: &super::Endpoint, cancel: &CancellationToken, trust: Option<&Confirm>)
     -> Result<DirectLaunch, String>
 {
-    prepare_saved_with(config, ssh, endpoint, cancel, trust, host_trust::keyscan, crate::tunnels::ssm::open_ssh_forward)
+    prepare_saved_with(config, id, ssh, endpoint, cancel, trust, host_trust::keyscan, crate::tunnels::ssm::open_ssh_forward)
 }
 
 /// 서버 키 받기. 시험은 가짜 출력을 넣는다.
@@ -560,9 +599,11 @@ pub(crate) type ScanFn = fn(&Path, &str, u16, &CancellationToken) -> Result<Stri
 /// SSM 포트 전달 열기. 시험은 가짜 전달을 넣는다.
 pub(crate) type OpenForward<F> = fn(&crate::connections::profile::Ssm, u16, &CancellationToken) -> Result<(u16, F), String>;
 
-/// `scan`은 PIN이 없고 `trust`가 있을 때만 서버 키를 받는다.
+/// `scan`은 PIN이 없고 `trust`가 있을 때만 서버 키를 받는다. `id`는 저장 비밀번호 항목 이름에 쓰는 대상 ID다.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_saved_with<F: crate::tunnels::Transport + Send + 'static>(
     config: &Path,
+    id: &str,
     ssh: &Ssh,
     endpoint: &super::Endpoint,
     cancel: &CancellationToken,
@@ -570,10 +611,15 @@ pub(crate) fn prepare_saved_with<F: crate::tunnels::Transport + Send + 'static>(
     scan: ScanFn,
     open: OpenForward<F>,
 ) -> Result<DirectLaunch, String> {
+    let name;
     let auth = match &ssh.auth {
         SshAuth::Agent { public_key_path } => Authentication::AgentFile { public_key_path },
         SshAuth::KeyFile { private_key_path } => Authentication::KeyFile { private_key: private_key_path },
         SshAuth::ManualPassword {} => Authentication::ManualPassword,
+        SshAuth::SavedPassword {} => {
+            name = crate::secrets::name(id, &ssh.host, ssh.port, &ssh.account);
+            Authentication::SavedPassword { name: &name }
+        }
         SshAuth::StoredPassword { .. } => return Err("저장된 SSH 암호를 사용할 수 없습니다".into()),
     };
     let (fingerprint, transport) = match &ssh.transport {

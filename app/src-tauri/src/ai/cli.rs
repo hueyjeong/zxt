@@ -5,6 +5,7 @@ use std::{
     path::Path,
     sync::Arc,
     num::NonZeroU64,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -17,7 +18,7 @@ use tokio::{
 use crate::{
     connections::{self, profile::{Draft, MethodRef, SshAuth, SshTransport, ValidatedDraft, valid_id}},
     editor::{self, cli as edit},
-    local_ipc::{self, DEADLINE, Endpoint, Listener, MAX_FRAME, SERVICE, encode_frame, read_frame, write_frame},
+    local_ipc::{self, Bind, DEADLINE, Endpoint, Listener, MAX_FRAME, SERVICE, encode_frame, read_frame, write_frame},
 };
 use tauri::{AppHandle, Manager};
 
@@ -25,6 +26,9 @@ use super::ipc::State;
 
 const MAX_STDIN: usize = MAX_FRAME - 64;
 const MAX_EDITS: usize = 32;
+// 기존 인스턴스의 제어 작업 회수(5초)가 끝날 때까지 기다린다.
+const CLAIM_RETRY: Duration = Duration::from_millis(500);
+const CLAIM_RETRIES: u32 = 20;
 const USAGE: &str = "사용법: zxt list | zxt register | zxt propose";
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -99,6 +103,7 @@ impl Proposal {
 enum Request {
     List {},
     Propose { proposal: Proposal },
+    Show {},
     Edit(edit::Request),
 }
 
@@ -107,6 +112,7 @@ enum Request {
 enum Outbound {
     List,
     Propose { proposal: Proposal },
+    Show,
 }
 
 enum Command {
@@ -146,6 +152,9 @@ enum Receipt {
         #[serde(rename = "proposalId")]
         proposal_id: String,
     },
+    Shown {
+        shown: bool,
+    },
     Failed {
         error: Error,
     },
@@ -155,6 +164,7 @@ enum Receipt {
 pub(crate) trait Requests {
     fn list(&self) -> Result<Vec<Alias>, Rejected>;
     fn request_review(&self, proposal: Proposal, deadline: Instant) -> Result<String, Rejected>;
+    fn show(&self) -> Result<(), Rejected>;
 }
 
 #[derive(Debug)]
@@ -174,27 +184,70 @@ impl Requests for AppRequests {
             self.0.state::<State>().receive_proposal(&targets, proposal, deadline.into_std())
         }).map_err(|_| Rejected)?
     }
+
+    // main 창이 있으면 닫는 중이어도 보인다. 확인 창에서 취소하면 이 인스턴스가 계속 살아 있다.
+    fn show(&self) -> Result<(), Rejected> {
+        crate::tray::show_main(&self.0).then_some(()).ok_or(Rejected)
+    }
 }
 
-pub(crate) fn start(app: AppHandle) {
+pub(crate) fn start(app: AppHandle, listener: Listener) {
     tauri::async_runtime::spawn(async move {
-        let result = match bind() {
-            Ok(listener) => {
-                let editor_app = app.clone();
-                serve(listener, AppRequests(app), move |pending| {
-                    editor::prepare_cli(editor_app.clone(), pending)
-                }).await
-            }
-            Err(error) => Err(error),
-        };
+        let editor_app = app.clone();
+        let result = serve(listener, AppRequests(app), move |pending| {
+            editor::prepare_cli(editor_app.clone(), pending)
+        }).await;
         if let Err(error) = result {
             eprintln!("로컬 CLI 연결: {error}");
         }
     });
 }
 
-pub(crate) fn bind() -> io::Result<Listener> {
-    Listener::bind(&Endpoint::for_service(SERVICE)?)
+pub(crate) enum Startup {
+    Exit,
+    Continue(Option<Listener>),
+}
+
+/// 서비스 소켓을 차지하거나, 이미 실행 중인 인스턴스의 창을 보이게 한다.
+pub(crate) async fn claim(service: &str) -> Startup {
+    let show = async {
+        // 사용자가 실행한 두 번째 인스턴스가 기존 창에 전경 권한을 넘긴다.
+        #[cfg(windows)]
+        // SAFETY: 인자가 없는 권한 위임 호출이다.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
+        match Endpoint::for_service(service) {
+            Ok(endpoint) => exchange(&endpoint, &Outbound::Show).await.is_ok(),
+            Err(_) => false,
+        }
+    };
+    claim_with(service, show, CLAIM_RETRY, CLAIM_RETRIES).await
+}
+
+async fn claim_with(service: &str, show: impl Future<Output = bool>, interval: Duration, retries: u32) -> Startup {
+    let mut bound = local_ipc::bind(service);
+    if matches!(bound, Bind::InUse) {
+        if show.await {
+            return Startup::Exit;
+        }
+        for _ in 0..retries {
+            tokio::time::sleep(interval).await;
+            bound = local_ipc::bind(service);
+            if !matches!(bound, Bind::InUse) {
+                break;
+            }
+        }
+    }
+    match bound {
+        Bind::Bound(listener) => Startup::Continue(Some(listener)),
+        Bind::InUse => {
+            eprintln!("로컬 CLI 연결: 다른 인스턴스가 사용 중");
+            Startup::Continue(None)
+        }
+        Bind::Failed(error) => {
+            eprintln!("로컬 CLI 연결: {error}");
+            Startup::Continue(None)
+        }
+    }
 }
 
 pub(crate) async fn serve<F, Work>(
@@ -303,6 +356,7 @@ fn dispatch(request: Request, requests: &impl Requests, deadline: Instant) -> Re
                 .request_review(proposal, deadline)
                 .map(|proposal_id| Receipt::Proposed { proposal_id })
         }
+        Request::Show {} => requests.show().map(|()| Receipt::Shown { shown: true }),
         Request::Edit(_) => return Err(Error::InvalidRequest),
     };
     result.map_err(|_| Error::Rejected)
@@ -336,7 +390,8 @@ fn parse(command: &str, input: impl Read) -> Result<Command> {
                 if matches!(ssh.transport, SshTransport::Ssm(_)) {
                     return Err(Error::SshOverSsmUnavailable);
                 }
-                if matches!(ssh.auth, SshAuth::StoredPassword { .. }) {
+                // 저장 비밀번호는 네이티브 입력 창으로만 받으므로 CLI 등록에서 쓸 수 없다.
+                if matches!(ssh.auth, SshAuth::StoredPassword { .. } | SshAuth::SavedPassword {}) {
                     return Err(Error::StoredSshPasswordUnavailable);
                 }
             }
@@ -386,6 +441,7 @@ async fn exchange(endpoint: &Endpoint, request: &Outbound) -> Result<Receipt> {
     match (request, decode(&reply).map_err(|_| Error::InvalidResponse)?) {
         (Outbound::List, receipt @ Receipt::Listed { .. }) => Ok(receipt),
         (Outbound::Propose { .. }, receipt @ Receipt::Proposed { .. }) => Ok(receipt),
+        (Outbound::Show, receipt @ Receipt::Shown { shown: true }) => Ok(receipt),
         (
             _,
             Receipt::Failed {

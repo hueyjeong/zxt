@@ -8,6 +8,10 @@ import { copyText, readText } from "../ui/clipboard";
 import { IconButton, type MenuItem } from "../ui/controls";
 import { useContextMenu } from "../ui/useContextMenu";
 import { AnchoredMenu, useAnchoredMenu } from "./AnchoredMenu";
+import { AiSettingsDialog } from "./AiSettingsDialog";
+import { ContextRing } from "./ContextRing";
+import { refersToScreen } from "./screen";
+import type { AgentEvent, AgentRequest } from "./contracts";
 import {
   executionActive, type AiPanelProps, type ChatMessage, type ExecutionPhase, type ExecutionStatus, type Proposal,
   type ProposalTarget, type RecordedDecision,
@@ -15,6 +19,7 @@ import {
 import { SessionSelection, type SessionSelectionProps } from "./SessionSelection";
 import "./ai.css";
 
+let nextAgentId = 0;
 type ChatState = { kind: "idle" } | { kind: "sending"; content: string } | { kind: "failed"; message: string };
 type ProposalState = { kind: "idle" } | { kind: "requesting" } | { kind: "failed" };
 type DecisionState = RecordedDecision | "reviewing" | "failed";
@@ -96,9 +101,50 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   const [selected, setSelected] = useState("");
   const [entries, setEntries] = useState<readonly Entry[]>([]);
   const [chat, setChat] = useState<ChatState>({ kind: "idle" });
-  // 사용자가 고르기 전에는 첫 모델을 쓴다.
-  // 고르기 전에는 첫 모델을 쓴다. 고른 모델이 목록에서 빠지면 다른 모델로 조용히 바꾸지 않고 다시 고르게 한다.
-  const model = props.models.includes(modelName) ? modelName : modelName ? "" : props.models[0] ?? "";
+  const defaultModel = props.defaultModel ?? props.models.find((key) => !props.modelOptions?.has(key));
+  const model = modelName ? (props.models.includes(modelName) ? modelName : "") : defaultModel ?? "";
+  const option = props.modelOptions?.get(model);
+  const windowSize = option?.contextWindow ?? 8192;
+  const conversation = useRef(0);
+  const active = useRef<AgentRequest | null>(null);
+  const latest = useRef<AgentRequest | null>(null);
+  const [usage, setUsage] = useState<{ used: number; window: number }>();
+  const [notice, setNotice] = useState("");
+  const [compacting, setCompacting] = useState(false);
+  const reset = props.onReset;
+  useEffect(() => () => {
+    active.current = latest.current = null;
+    if (conversation.current) void reset?.(++nextAgentId).catch(() => {});
+  }, [reset]);
+
+  function begin() {
+    if (!conversation.current) conversation.current = ++nextAgentId;
+    const request = { conversationId: conversation.current, requestId: ++nextAgentId, providerId: option?.providerId ?? null, model: option?.model ?? model };
+    active.current = request;
+    latest.current = request;
+    setNotice("");
+    return request;
+  }
+
+  function events(request: AgentRequest) {
+    return (event: AgentEvent) => {
+      if (latest.current !== request) return;
+      if (event.kind === "usage") setUsage(event);
+      else if (event.kind === "compacted") {
+        setUsage({ used: event.after, window: windowSize });
+        setNotice(`compact: ${event.before} → ${event.after}`);
+      } else setNotice(`compact 실패: ${event.message}`);
+    };
+  }
+
+  async function compact() {
+    if (active.current || !props.onCompact) return;
+    const request = begin();
+    setCompacting(true);
+    try { await props.onCompact(request, events(request)); }
+    catch (error) { if (active.current === request) setNotice(`compact 실패: ${String(error)}`); }
+    finally { if (active.current === request) { active.current = null; setCompacting(false); } }
+  }
   const target = props.targets.find((candidate) => targetKey(candidate) === selected);
   const attempted = useRef(new Set<string>());
   const order = useRef(new Map<string, number>());
@@ -111,7 +157,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   const targetMenu = useAnchoredMenu<HTMLButtonElement>();
   const context = useContextMenu<"log" | "target">();
   const { policy } = props;
-  const canReset = chat.kind !== "sending" && entries.length > 0;
+  const canReset = !compacting && chat.kind !== "sending" && (entries.length > 0 || chat.kind === "failed");
 
   useEffect(() => {
     // 맨 아래를 보고 있을 때만 새 내용으로 따라 내려간다.
@@ -126,11 +172,22 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   }, []);
 
   function newChat() {
+    active.current = null;
+    setCompacting(false);
+    latest.current = null;
+    conversation.current = ++nextAgentId;
+    void reset?.(conversation.current).catch((error) => setNotice(String(error)));
+    setUsage(undefined);
+    setNotice("");
     setEntries([]);
     setChat({ kind: "idle" });
     stick.current = true;
     input.current?.focus();
   }
+
+  useLayoutEffect(() => {
+    if (conversation.current && conversation.current === props.retiredConversationId) newChat();
+  });
 
   /** 입력창의 커서 위치에 글자를 넣는다. 전송 중에는 넣지 않는다. */
   function insertDraft(text: string) {
@@ -193,7 +250,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
         stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
       }} onContextMenu={(event) => context.open(event, "log", "대화 기록 메뉴")}
       onKeyDown={(event) => context.open(event, "log", "대화 기록 메뉴")}>
-        <Conversation key={JSON.stringify([selected, !!target, target && props.policyVersion])} model={model} target={target}
+        <Conversation key={JSON.stringify([selected, !!target, target && props.policyVersion])} model={option ? (option.ollama ? option.model : "") : model} target={target}
           entries={entries} chat={chat} order={order.current} nextSeq={() => ++sequence.current} fallbackFocus={input}
           onInsertDraft={insertDraft}
           proposals={props.proposals} history={props.history} attempted={attempted.current}
@@ -204,27 +261,43 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
         {props.targetError && <p className="a01-inline-alert" role="alert">{props.targetError}</p>}
         {props.modelError && <p className="a01-inline-alert" role="alert">{props.modelError}</p>}
         {chat.kind === "failed" && <p className="a01-inline-alert" role="alert">전송 실패: {chat.message}</p>}
-        <Composer models={props.models} model={model} onModelChange={setModelName} input={input} chat={chat}
-          onSend={async (content) => {
+        {notice && <p role="status">{notice}</p>}
+        <Composer models={props.models} options={props.modelOptions} model={model} onModelChange={(name) => {
+          if (name !== model) newChat();
+          setModelName(name);
+          props.onChooseModel?.(name);
+        }} refresh={props.onRefresh} compacting={compacting} input={input} chat={chat}
+          onSend={async (content, attach) => {
+            if (active.current) return false;
+            const request = begin();
+            setModelName(model);
             stick.current = true;
             setChat({ kind: "sending", content });
-            const next: ChatMessage[] = [...entries.map(({ message }) => message), { role: "user", content }];
             try {
-              const reply = await props.onSendChat({ model, messages: next });
+              const screen = attach ? props.readScreen?.(Math.floor(windowSize * 4 * (windowSize < 16000 ? .15 : .25))) : null;
+              if (attach && !screen) throw new Error("첨부할 활성 화면이 없습니다");
+              const reply = await props.onSendChat({ ...request, text: content, ...(screen && { screen }) }, events(request));
+              if (active.current !== request) return false;
               if (reply.kind === "reply") {
                 const user = ++sequence.current;
                 const assistant = ++sequence.current;
-                setEntries([...entries, { seq: user, message: next[next.length - 1] },
+                setEntries([...entries, { seq: user, message: { role: "user", content, ...(screen && { screen }) } },
                   { seq: assistant, message: { role: "assistant", content: reply.content } }]);
                 setChat({ kind: "idle" });
                 return true;
               }
               setChat({ kind: "failed", message: reply.message });
-            } catch {
-              setChat({ kind: "failed", message: "로컬 모델 연결 오류" });
-            }
+            } catch (error) {
+              if (active.current === request) setChat({ kind: "failed", message: String(error) });
+            } finally { if (active.current === request) active.current = null; }
             return false;
           }}>
+          {model && props.onCompact && <ContextRing key={latest.current?.requestId ?? conversation.current} used={usage?.used ?? 0} window={option?.contextWindow ?? usage?.window ?? windowSize}
+            disabled={!entries.length || compacting || chat.kind === "sending"} onCompact={() => void compact()} />}
+          {active.current && props.onCancel && <button type="button" className="a01-chip" onClick={() => {
+            const request = active.current;
+            if (request) void props.onCancel?.(request.conversationId, request.requestId).catch((error) => setNotice(String(error)));
+          }}>대화 요청 취소</button>}
           {props.targets.length > 0 && <>
             <button type="button" ref={targetMenu.anchor} className="a01-chip" data-active={!!target || undefined}
               aria-label={`조회 대상: ${targetName}`} title={target ? targetName : undefined}
@@ -247,21 +320,28 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   );
 }
 
-function Composer({ models, model, onModelChange, input, chat, onSend, children }: {
+function Composer({ models, options, refresh, compacting, model, onModelChange, input, chat, onSend, children }: {
+  options: AiPanelProps["modelOptions"];
+  refresh?: () => void;
+  compacting: boolean;
   models: readonly string[];
   model: string;
   onModelChange: (model: string) => void;
   input: RefObject<HTMLTextAreaElement | null>;
   chat: ChatState;
-  onSend: (content: string) => Promise<boolean>;
+  onSend: (content: string, attach: boolean) => Promise<boolean>;
   children: ReactNode;
 }) {
   const [draft, setDraft] = useState("");
+  const [attachment, setAttachment] = useState<boolean | null>(null);
+  const attach = attachment ?? refersToScreen(draft);
+  const label = options?.get(model)?.label ?? model;
   const sending = useRef(false);
   const pasting = useRef(false);
   const context = useContextMenu<null>();
   const modelMenu = useAnchoredMenu<HTMLButtonElement>();
-  const busy = chat.kind === "sending";
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const busy = compacting || chat.kind === "sending";
 
   useLayoutEffect(() => {
     const element = input.current;
@@ -271,13 +351,14 @@ function Composer({ models, model, onModelChange, input, chat, onSend, children 
   }, [draft, input]);
 
   async function submit() {
-    if (!model || !draft.trim() || sending.current) return;
+    if (!model || !draft.trim() || busy || sending.current) return;
     sending.current = true;
     input.current?.focus();
     const content = draft;
     setDraft("");
     try {
-      if (!await onSend(content)) setDraft(content);
+      if (!await onSend(content, attach)) setDraft(content);
+      else setAttachment(null);
     } finally {
       sending.current = false;
     }
@@ -313,7 +394,7 @@ function Composer({ models, model, onModelChange, input, chat, onSend, children 
   }
 
   const modelItems: MenuItem[] = models.map((name) => ({
-    label: name,
+    label: options?.get(name)?.label ?? name,
     icon: name === model ? Check : undefined,
     onSelect: () => {
       onModelChange(name);
@@ -321,13 +402,16 @@ function Composer({ models, model, onModelChange, input, chat, onSend, children 
     },
   }));
 
-  return <form className="a01-composer" aria-label="메시지 작성" data-busy={busy || undefined} onSubmit={(event) => {
+  return <><form className="a01-composer" aria-label="메시지 작성" data-busy={busy || undefined} onSubmit={(event) => {
     event.preventDefault();
     void submit();
   }}>
     <div className="a01-context">{children}</div>
     <textarea ref={input} aria-label="메시지 입력" placeholder="메시지 입력" rows={1} value={draft}
-      readOnly={busy} onChange={(event) => setDraft(event.target.value)}
+      readOnly={busy} onChange={(event) => {
+        setDraft(event.target.value);
+        if (!event.target.value) setAttachment(null);
+      }}
       onContextMenu={(event) => context.open(event, null, "입력 메뉴")} onKeyDown={(event) => {
         if (context.open(event, null, "입력 메뉴")) return;
         if (event.key !== "Enter" || event.shiftKey) return;
@@ -337,23 +421,26 @@ function Composer({ models, model, onModelChange, input, chat, onSend, children 
         void submit();
       }} />
     <div className="a01-toolbar">
+      <button type="button" className="a01-chip" aria-pressed={attach} data-active={attach || undefined} disabled={busy}
+        onClick={() => setAttachment(!attach)}>화면 첨부</button>
       <button type="button" ref={modelMenu.anchor} className="a01-model" data-error={models.length === 0 || undefined}
-        aria-label={`모델: ${models.length === 0 ? "없음" : model || "선택 안 함"}`} aria-haspopup="menu"
-        aria-expanded={modelMenu.open} disabled={busy || models.length === 0}
+        aria-label={`모델: ${models.length === 0 ? "없음" : label || "선택 안 함"}`} aria-haspopup="menu"
+        aria-expanded={modelMenu.open} disabled={busy}
         onClick={modelMenu.toggle} onKeyDown={menuKeys(modelMenu.show)}>
         {models.length === 0 ? <CircleAlert aria-hidden="true" /> : <Sparkles aria-hidden="true" />}
-        <span>{models.length === 0 ? "모델 없음" : model || "모델 선택"}</span>
-        {models.length > 0 && <ChevronDown className="a01-chip-caret" aria-hidden="true" />}
+        <span>{models.length === 0 ? "모델 없음" : label || "모델 선택"}</span>
+        <ChevronDown className="a01-chip-caret" aria-hidden="true" />
       </button>
-      {modelMenu.open && models.length > 0 && <AnchoredMenu anchor={modelMenu.anchor} placement="above"
-        items={[{ kind: "label", label: "Ollama 모델" }, ...modelItems]} label="모델" onClose={modelMenu.close} />}
+      {modelMenu.open && <AnchoredMenu anchor={modelMenu.anchor} placement="above"
+        items={[{ kind: "label", label: "모델" }, ...modelItems, { kind: "separator" },
+          { label: "모델 설정", onSelect: () => setSettingsOpen(true) }]} label="모델" onClose={modelMenu.close} />}
       <button type="submit" className="a01-send" aria-label="전송" aria-busy={busy || undefined}
         disabled={!model || !draft.trim() || busy}>
         {busy ? <LoaderCircle className="a01-spin" aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}
       </button>
     </div>
     {context.element((_, element) => element instanceof HTMLTextAreaElement ? editItems(element) : [])}
-  </form>;
+  </form>{settingsOpen && <AiSettingsDialog onClose={() => { setSettingsOpen(false); refresh?.(); modelMenu.anchor.current?.focus(); }} />}</>;
 }
 
 function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, proposals, history,
@@ -581,6 +668,7 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
           {entry.message.role === "assistant" && <span className="a01-avatar" aria-hidden="true"><Sparkles /></span>}
           <span className="a01-sr-only">{entry.message.role === "user" ? "나" : "AI"}</span>
           <p className="a01-msg-body">{entry.message.content}</p>
+          {entry.message.screen && <details><summary>화면 참조 · {visibleText(entry.message.screen.tab)} · {entry.message.screen.text.split("\n").length}줄</summary><pre>{blockText(entry.message.screen.text)}</pre></details>}
         </div>
         : card(proposal!))}
       {chat.kind === "sending" && <>

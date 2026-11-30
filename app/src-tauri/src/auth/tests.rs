@@ -109,11 +109,11 @@ fn approval_is_bound_to_document_target_user_and_item() {
 fn ssh_askpass_ignores_inherited_sudo_environment() {
     let mut command = CommandBuilder::new("ssh");
     command.env("SUDO_ASKPASS", "/tmp/zxt-elevate");
-    command.env(super::sudo::MODE_ENV, "sudo");
+    command.env(MODE_ENV, "sudo");
     command.env("BW_SESSION", "inherited-session");
     super::remove_ssh_inherited(&mut command);
     assert_eq!(command.get_env("SUDO_ASKPASS"), None);
-    assert_eq!(command.get_env(super::sudo::MODE_ENV), None);
+    assert_eq!(command.get_env(MODE_ENV), None);
     assert_eq!(command.get_env("BW_SESSION"), None);
 }
 
@@ -205,7 +205,7 @@ fn isolated_openssh_password_contract() {
     let bw = dir.path().join(if cfg!(windows) { "bw.exe" } else { "bw" });
     compile_fixture(&bw);
     assert!(matches!(
-        peer::installed_helper(),
+        peer::installed_helper(peer::HelperTrust::Strict),
         Err(Error::UntrustedExecutable)
     ));
     let helper = regular_path(&helper);

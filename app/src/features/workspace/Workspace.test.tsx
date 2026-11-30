@@ -163,6 +163,8 @@ beforeEach(async () => {
     if (command === "ssm_discovery") return runDiscovery(args);
     if (command.startsWith("storage_")) return runStorage(command, args);
     if (command.startsWith("editor_sftp_")) return runSftp(command, args);
+    if (command === "tunnel_saved_autostart") return null;
+    if (command === "tunnel_saved_list") return [];
     if (command.startsWith("tunnel_")) return runTunnel(command, args);
     if (command === "editor_local_cli_pending") return [];
     if (command.startsWith("editor_local_cli_")) return runCliEditor(command, args);
@@ -2977,5 +2979,23 @@ describe("연결 트리 메뉴", () => {
     const [[, args]] = connectionCalls("connection_target_save") as [string, Draft<{ targetRevision: null; target: { id: string } }>][];
     expect(args.draft).toEqual({ version: 2, targetRevision: null, target: { ...source.profile, id: expect.any(String), displayName: "shell 셸 (복사본)" } });
     expect(args.draft.target.id).not.toBe("shell");
+  });
+});
+
+describe("왼쪽 레일 터널", () => {
+  it("마운트할 때 자동 시작을 한 번 부르고 레일 버튼으로 터널 보기를 연다", async () => {
+    const invoked = (command: string) => native.invoke.mock.calls.filter(([name]) => name === command);
+    expect(invoked("tunnel_saved_autostart")).toEqual([["tunnel_saved_autostart", {}]]);
+    expect(invoked("tunnel_saved_list")).toEqual([]);
+    await press("터널");
+    expect(button("터널")?.getAttribute("aria-pressed")).toBe("true");
+    const sidebar = find<HTMLElement>('.workspace-sidebar[aria-label="터널"]');
+    expect(sidebar.hidden).toBe(false);
+    expect(sidebar.querySelector(".saved-tunnels h2")?.textContent).toBe("터널");
+    expect(button("터널 추가")).toBeDefined();
+    expect(invoked("tunnel_saved_list")).toEqual([["tunnel_saved_list", {}]]);
+    await press("터널");
+    expect(sidebar.hidden).toBe(true);
+    expect(invoked("tunnel_saved_autostart")).toHaveLength(1);
   });
 });

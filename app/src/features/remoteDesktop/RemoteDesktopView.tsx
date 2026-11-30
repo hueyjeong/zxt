@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { createRemoteDesktopViewSession, type RemoteDesktopSession, type RemoteDesktopSize, type RemoteDesktopStatus, type RemoteDesktopViewSession } from "./session";
 import { imeKeyDown, modifierEvents, releasedModifiers, textCharacters, type ModifierState } from "./input";
+import { containSize } from "./fit";
 import "./remoteDesktop.css";
 
 interface RemoteDesktopViewProps {
@@ -36,6 +37,7 @@ export function RemoteDesktopView({ session, active, label, onViewport }: Remote
   const keyboard = useRef<HTMLTextAreaElement>(null);
   const screen = useRef<HTMLDivElement>(null);
   const viewport = useRef(onViewport);
+  const place = useRef<() => void>(() => { });
   const bound = useRef<RemoteDesktopViewSession>(null);
   const [status, setStatus] = useState<RemoteDesktopStatus>({ kind: "waiting" });
   const keys = useRef(new Map<string, string>());
@@ -178,7 +180,17 @@ export function RemoteDesktopView({ session, active, label, onViewport }: Remote
   useLayoutEffect(() => {
     const element = screen.current;
     if (!element) return;
+    /** 캔버스 상자를 그림 크기와 같게 맞춘다. 포인터 좌표가 캔버스 rect에 비례하므로 CSS object-fit은 쓰지 않는다. */
+    place.current = () => {
+      const target = canvas.current;
+      if (!target) return;
+      const { width, height } = element.getBoundingClientRect();
+      const box = containSize({ width, height }, { width: target.width, height: target.height });
+      target.style.width = box ? `${box.width}px` : "";
+      target.style.height = box ? `${box.height}px` : "";
+    };
     const report = () => {
+      place.current();
       const { width, height } = element.getBoundingClientRect();
       viewport.current?.({ width, height });
     };
@@ -203,6 +215,9 @@ export function RemoteDesktopView({ session, active, label, onViewport }: Remote
       media?.removeEventListener("change", rescaled);
     };
   }, []);
+
+  // 원격 해상도가 바뀌거나 화면이 비워질 때도 상자를 다시 맞춘다.
+  useLayoutEffect(() => place.current(), [status]);
 
   const connected = status.kind === "connected";
   useLayoutEffect(() => {
@@ -317,7 +332,7 @@ export function RemoteDesktopView({ session, active, label, onViewport }: Remote
           }}>{action === "copy" ? "복사" : "붙여넣기"}</button>
         ))}
       </div>
-      <div className="remote-desktop-screen" ref={screen}>
+      <div className="remote-desktop-screen" data-fit="contain" ref={screen}>
         <textarea
           ref={keyboard}
           className="remote-desktop-keyboard"

@@ -9,3 +9,17 @@
 .tunnel-panel li { display: grid; gap: 4px; justify-items: start; border-top: 1px solid var(--border); padding-block: 8px; }
 .tunnel-panel [role="alert"] { color: #ffb7ad; }
 .tunnel-panel [role="status"] { color: var(--accent); }
+.saved-tunnel-form { display: grid; gap: 8px; padding: 8px 12px 12px; border-bottom: 1px solid var(--border); }
+.saved-tunnel-form label { display: grid; gap: 4px; color: var(--text-muted); font-size: 12px; }
+.saved-tunnel-form select, .saved-tunnel-form input:not([type="checkbox"]) { min-width: 0; }
+.saved-tunnel-ports { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.saved-tunnel-form .saved-tunnel-check { display: flex; align-items: center; gap: 6px; }
+.saved-tunnel-form footer { display: flex; gap: 6px; }
+.saved-tunnel-form [role="alert"] { color: var(--danger); overflow-wrap: anywhere; }
+.saved-tunnel-list { flex: 1; min-height: 0; margin: 0; padding: 4px 0; overflow: auto; list-style: none; }
+.saved-tunnel-list li { display: flex; align-items: center; gap: 2px; padding: 4px 6px 4px 12px; }
+.saved-tunnel-text { display: grid; flex: 1; min-width: 0; }
+.saved-tunnel-route { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.saved-tunnel-state { color: var(--text-faint); font-size: 11.5px; overflow-wrap: anywhere; }
+.saved-tunnel-state.ready { color: var(--accent); }
+.saved-tunnel-state.failed, .saved-tunnel-state.approval, .saved-tunnel-state.missing { color: var(--danger); }

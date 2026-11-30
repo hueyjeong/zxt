@@ -390,3 +390,15 @@ code.a01-card-command { font: 600 13px var(--font-mono); color: var(--text); }
   .a01-spin, .a01-typing i, .a01-steps [data-state="current"] { animation-duration: 0s; }
   .a01-composer, .a01-suggestion, .a01-send { transition: none; }
 }
+
+.ai-settings { width: min(32rem, 90vw); max-height: 85vh; overflow: auto; color: var(--text); background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: 8px; }
+.ai-settings::backdrop { background: rgb(0 0 0 / 45%); }
+.ai-settings header, .ai-settings footer, .ai-settings-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ai-settings header { justify-content: space-between; }
+.ai-settings h2, .ai-settings h3 { margin: 0; font-size: 1em; }
+.ai-settings fieldset, .ai-settings form { display: grid; gap: 12px; }
+.ai-settings fieldset { margin: 12px 0 0; padding: 0; border: 0; min-width: 0; }
+.ai-settings label { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.ai-settings-row > :first-child { flex: 1; overflow-wrap: anywhere; }
+.ai-settings footer { justify-content: end; }
+.ai-settings [role="alert"] { color: var(--danger); overflow-wrap: anywhere; }

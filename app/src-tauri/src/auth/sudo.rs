@@ -6,7 +6,8 @@ use tokio::{
     time::Instant,
 };
 use super::{
-    ACK, BROKER_ENV, ENDPOINT_ENV, Error, Exchange, Bitwarden, peer, transport,
+    ACK, BROKER_ENV, ENDPOINT_ENV, Error, Exchange, Bitwarden, MODE_ENV, SUDO_MODE, peer,
+    transport,
 };
 
 /// 관리자가 설치한 고정 경로의 sudo만 승격 실행기에 쓴다.
@@ -27,8 +28,6 @@ pub(crate) fn program() -> Result<peer::TrustedFile, Error> {
 }
 
 const SUDO_ASKPASS_ENV: &str = "SUDO_ASKPASS";
-pub(crate) const MODE_ENV: &str = "ZXT_ASKPASS_MODE";
-pub(crate) const SUDO_MODE: &str = "sudo";
 // 승인 뒤 금고 조회와 sudo의 askpass 시작을 모두 기다린다.
 const EXCHANGE_TTL: Duration = Duration::from_secs(60);
 

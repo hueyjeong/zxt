@@ -24,6 +24,13 @@ export function fitSize(view: RemoteDesktopSize, devicePixelRatio: number): Desk
   return { width: Math.max(MIN_SIDE, width - (width % 2)), height: Math.max(MIN_SIDE, height), scale: Math.round(ratio * 100) };
 }
 
+/** 영역 안에 원본 비율을 지켜 가득 차는 크기(CSS 픽셀)다. 영역이나 원본이 비어 있으면 undefined다. */
+export function containSize(area: RemoteDesktopSize, source: RemoteDesktopSize): RemoteDesktopSize | undefined {
+  if (!(area.width > 0 && area.height > 0 && source.width > 0 && source.height > 0)) return;
+  const scale = Math.min(area.width / source.width, area.height / source.height);
+  return { width: Math.round(source.width * scale), height: Math.round(source.height * scale) };
+}
+
 /** 창 크기 변경이 멈춘 뒤 마지막 값으로 한 번만 적용한다. */
 export function createFitScheduler(delay: number, apply: () => void) {
   let timer: ReturnType<typeof setTimeout> | undefined;

@@ -1,11 +1,11 @@
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs, path::Path};
+use std::{fs, path::{Path, PathBuf}};
 use tauri::{Manager, Webview, ipc::{CommandArg, CommandItem, Invoke, InvokeError}};
 
-use crate::terminal::Sessions;
+use crate::{secrets, terminal::Sessions};
 use super::{
     probe,
-    profile::{GroupDraft, MethodRef, Revision, SshAuth, TargetDraft, ValidatedTarget, ValidationError},
+    profile::{GroupDraft, MethodRef, Revision, Ssh, SshAuth, SshTransport, TargetDraft, ValidatedTarget, ValidationError, valid_ssh_path},
     store::{Expected, SaveStatus, Store, StoreError},
 };
 
@@ -16,6 +16,62 @@ const STORED_AUTH: bool = cfg!(all(feature = "stored-auth", any(windows, target_
 #[serde(rename_all = "camelCase")]
 struct Capabilities {
     stored_auth: bool,
+    saved_password: bool,
+}
+
+/// 편집 중인 SSH 접속 정보에 저장된 비밀번호가 있는지다. 비밀번호 자체는 응답에 넣지 않는다.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordState {
+    password_saved: bool,
+}
+
+/// 비밀번호 항목이 묶이는 대상 ID와 접속 신원이다. 저장 검증과 같은 규칙으로 검사한다.
+struct PasswordIdentity {
+    name: String,
+    shown: String,
+}
+
+impl PasswordIdentity {
+    fn parse(args: &Args<'_>) -> Result<Result<Self, EditError>, InvokeError> {
+        let target_id: String = args.get("targetId")?;
+        let host: String = args.get("host")?;
+        let port: u16 = args.get("port")?;
+        let account: String = args.get("account")?;
+        Ok(Self::new(&target_id, host, port, account))
+    }
+
+    fn new(target_id: &str, host: String, port: u16, account: String) -> Result<Self, EditError> {
+        if !secrets::SUPPORTED {
+            return Err(EditError::Failed { message: "이 OS에서는 SSH 비밀번호를 저장할 수 없습니다".into() });
+        }
+        if !super::profile::valid_id(target_id) {
+            return Err(ValidationError::TargetId.into());
+        }
+        let ssh = Ssh {
+            host, port, account, host_key_fingerprint: None,
+            transport: SshTransport::Direct {}, auth: SshAuth::SavedPassword {},
+        };
+        ssh.validate()?;
+        let host = if ssh.host.contains(':') { format!("[{}]", ssh.host) } else { ssh.host.clone() };
+        Ok(Self {
+            name: secrets::name(target_id, &ssh.host, ssh.port, &ssh.account),
+            shown: format!("{}@{host}:{}", ssh.account, ssh.port),
+        })
+    }
+}
+
+/// 저장소 오류를 상태 줄 문구로 바꾼다. 비밀번호는 오류에 들어가지 않는다.
+fn password_error(error: crate::storage::compatible::KeyAccessError) -> EditError {
+    use crate::storage::compatible::KeyAccessError as E;
+    let message = match error {
+        E::Locked => "OS 자격 증명 저장소가 잠겨 있습니다",
+        E::Invalid => "저장된 SSH 비밀번호 형식 오류",
+        E::OutcomeUnknown => "SSH 비밀번호 저장 결과를 확인할 수 없습니다",
+        E::Cancelled => "SSH 비밀번호 저장이 취소되었습니다",
+        _ => "OS 자격 증명 저장소를 사용할 수 없습니다",
+    };
+    EditError::Failed { message: message.into() }
 }
 
 #[derive(Serialize)]
@@ -65,13 +121,26 @@ fn next(revision: Option<Revision>) -> Result<Revision, EditError> {
 }
 
 /// 저장 암호 기능이 없는 빌드에서는 저장 암호를 참조하는 SSH 세션을 저장하지 않는다.
+/// OS 저장소가 없는 OS에서는 저장 비밀번호 세션도 저장하지 않는다.
 fn check_stored_auth(draft: &ValidatedTarget, stored_auth: bool) -> Result<(), EditError> {
     match draft.method() {
         MethodRef::Ssh { ssh } if !stored_auth && matches!(ssh.auth, SshAuth::StoredPassword { .. }) => {
             Err(ValidationError::SshItemId.into())
         }
+        MethodRef::Ssh { ssh } if !secrets::SUPPORTED && matches!(ssh.auth, SshAuth::SavedPassword {}) => {
+            Err(EditError::Invalid { field: "ssh.auth" })
+        }
         _ => Ok(()),
     }
+}
+
+/// 고른 키 파일 경로다. 취소하면 None이고, 저장 검증을 통과하지 못하는 경로는 `ssh.auth.keyPath` 오류다.
+fn picked_key_path(picked: Result<Option<PathBuf>, String>) -> Result<Option<String>, EditError> {
+    let Some(path) = picked? else { return Ok(None) };
+    if !valid_ssh_path(&path) {
+        return Err(ValidationError::SshKeyPath.into());
+    }
+    Ok(path.to_str().map(str::to_owned))
 }
 
 /// SSM과 S3 세션을 시험 없이 저장할 때 기록하는 로컬 SSO 설정의 계정이다. 네트워크는 쓰지 않는다.
@@ -112,12 +181,77 @@ mod capabilities_tests {
     }
 
     #[test]
+    fn picked_key_paths_are_checked_like_saved_ones() {
+        let absolute = std::env::temp_dir().join("id_ed25519");
+        let picked = |path: &Path| picked_key_path(Ok(Some(path.to_owned())));
+        assert_eq!(picked(&absolute), Ok(Some(absolute.to_str().unwrap().to_owned())));
+        assert_eq!(picked_key_path(Ok(None)), Ok(None));
+        let invalid = Err(EditError::Invalid { field: "ssh.auth.keyPath" });
+        assert_eq!(picked(Path::new("id_ed25519")), invalid);
+        assert_eq!(picked(&absolute.join("..").join("id_ed25519")), invalid);
+        assert_eq!(picked_key_path(Err("열려 있는 창을 먼저 닫으세요".into())), Err(EditError::Failed { message: "열려 있는 창을 먼저 닫으세요".into() }));
+    }
+
+    #[test]
+    fn key_file_picker_acl_allows_only_the_local_main_webview() {
+        use tauri::ipc::Origin;
+        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let acl = context.runtime_authority_mut();
+        let command = "connection_pick_key_file";
+        assert!(acl.resolve_access(command, "main", "main", &Origin::Local).is_some());
+        assert!(acl.resolve_access(command, "main", "secondary", &Origin::Local).is_none());
+        let remote = Origin::Remote { url: "https://remote.example.invalid".parse().unwrap() };
+        assert!(acl.resolve_access(command, "main", "main", &remote).is_none());
+    }
+
+    #[test]
     fn capabilities_serialize_stored_auth_as_camel_case() {
-        let value = serde_json::to_value(Capabilities { stored_auth: true }).unwrap();
-        assert_eq!(value, serde_json::json!({ "storedAuth": true }));
+        let value = serde_json::to_value(Capabilities { stored_auth: true, saved_password: false }).unwrap();
+        assert_eq!(value, serde_json::json!({ "storedAuth": true, "savedPassword": false }));
         assert!(value.get("stored_auth").is_none());
-        let value = serde_json::to_value(Capabilities { stored_auth: false }).unwrap();
-        assert_eq!(value, serde_json::json!({ "storedAuth": false }));
+        let value = serde_json::to_value(Capabilities { stored_auth: false, saved_password: true }).unwrap();
+        assert_eq!(value, serde_json::json!({ "storedAuth": false, "savedPassword": true }));
+        assert_eq!(secrets::SUPPORTED, cfg!(any(windows, target_os = "linux")));
+        assert_eq!(serde_json::to_value(PasswordState { password_saved: true }).unwrap(), serde_json::json!({ "passwordSaved": true }));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn password_identity_is_checked_like_a_saved_ssh_target() {
+        let identity = PasswordIdentity::new("ssh-1", "dev.example.test".into(), 2222, "deploy".into()).unwrap();
+        assert_eq!(identity.name, secrets::name("ssh-1", "dev.example.test", 2222, "deploy"));
+        assert_eq!(identity.shown, "deploy@dev.example.test:2222");
+        let v6 = PasswordIdentity::new("ssh-1", "2001:db8::1".into(), 22, "deploy".into()).unwrap();
+        assert_eq!(v6.shown, "deploy@[2001:db8::1]:22");
+        let invalid = |result: Result<PasswordIdentity, EditError>| result.err().unwrap();
+        assert_eq!(invalid(PasswordIdentity::new("", "h".into(), 22, "a".into())), EditError::Invalid { field: "id" });
+        assert_eq!(invalid(PasswordIdentity::new("ssh-1", "bad host".into(), 22, "a".into())), EditError::Invalid { field: "ssh.host" });
+        assert_eq!(invalid(PasswordIdentity::new("ssh-1", "h".into(), 0, "a".into())), EditError::Invalid { field: "ssh.port" });
+        assert_eq!(invalid(PasswordIdentity::new("ssh-1", "h".into(), 22, "-root".into())), EditError::Invalid { field: "ssh.account" });
+    }
+
+    #[test]
+    fn saved_password_targets_need_an_os_secret_store() {
+        use crate::connections::tests::{TestDir, ssh_draft, target_draft};
+        let dir = TestDir::new();
+        let mut saved = ssh_draft(dir.path());
+        saved["target"]["ssh"]["auth"] = serde_json::json!({"kind": "savedPassword"});
+        let draft = serde_json::from_value::<TargetDraft>(target_draft(&saved)).unwrap().validate().unwrap();
+        let expected = if secrets::SUPPORTED { Ok(()) } else { Err(EditError::Invalid { field: "ssh.auth" }) };
+        assert_eq!(check_stored_auth(&draft, false), expected);
+    }
+
+    #[test]
+    fn password_commands_allow_only_the_local_main_webview() {
+        use tauri::ipc::Origin;
+        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let acl = context.runtime_authority_mut();
+        let remote = Origin::Remote { url: "https://remote.example.invalid".parse().unwrap() };
+        for command in ["connection_password_state", "connection_password_set", "connection_password_delete"] {
+            assert!(acl.resolve_access(command, "main", "main", &Origin::Local).is_some(), "{command}");
+            assert!(acl.resolve_access(command, "main", "secondary", &Origin::Local).is_none(), "{command}");
+            assert!(acl.resolve_access(command, "main", "main", &remote).is_none(), "{command}");
+        }
     }
 }
 
@@ -126,7 +260,38 @@ pub(crate) fn handle(invoke: Invoke, other: fn(Invoke) -> bool) -> bool {
         "connection_capabilities" => dispatch(invoke, "connection_capabilities", |_| {
             Ok(|_, _| Ok::<_, String>(Capabilities {
                 stored_auth: STORED_AUTH,
+                saved_password: secrets::SUPPORTED,
             }))
+        }),
+        "connection_password_state" => dispatch(invoke, "connection_password_state", |args| {
+            let identity = PasswordIdentity::parse(&args)?;
+            Ok(move |_, _| -> Result<PasswordState, EditError> {
+                let password_saved = secrets::exists(&identity?.name).map_err(password_error)?;
+                Ok(PasswordState { password_saved })
+            })
+        }),
+        // 비밀번호는 Rust 네이티브 입력 창에서만 받는다. IPC 인자와 응답에는 접속 신원과 상태만 있다.
+        "connection_password_set" => dispatch(invoke, "connection_password_set", |args| {
+            let identity = PasswordIdentity::parse(&args)?;
+            Ok(move |caller: Webview, document| -> Result<PasswordState, EditError> {
+                let identity = identity?;
+                let sessions = caller.state::<Sessions>();
+                let check = || sessions.with_probes(caller.label(), document, |_| Ok(()));
+                check()?;
+                set_password(&identity, check, &caller)
+            })
+        }),
+        "connection_password_delete" => dispatch(invoke, "connection_password_delete", |args| {
+            let identity = PasswordIdentity::parse(&args)?;
+            Ok(move |caller: Webview, document| -> Result<PasswordState, EditError> {
+                let identity = identity?;
+                caller.state::<Sessions>().with_probes(caller.label(), document, |_| Ok(()))?;
+                delete_password(&identity)
+            })
+        }),
+        "connection_pick_key_file" => dispatch(invoke, "connection_pick_key_file", |args| {
+            let kind: crate::ssh::registration::KeyKind = args.get("kind")?;
+            Ok(move |caller: Webview, _| picked_key_path(crate::ssh::registration::pick_key_file(&caller.window(), kind)))
         }),
         "connection_test_start" => dispatch(invoke, "connection_test_start", |args| {
             let draft_id = args.get("draftId")?;
@@ -281,6 +446,29 @@ pub(super) fn delete_group(directory: &Path, id: &str, revision: Revision, expec
 /// 지운 연결 대상을 전달 경로로 쓰던 RDP 계정 이름을 지운다. 실패해도 삭제 결과는 바꾸지 않는다.
 fn forget_rdp_accounts(directory: &Path, routes: &[&str]) {
     let _ = crate::rdp::accounts::forget(&directory.join(crate::rdp::accounts::FILE), routes);
+}
+
+/// 네이티브 창으로 받은 비밀번호로 항목을 바꾼다. 창을 취소하면 저장 상태만 다시 읽는다.
+/// 바꾸기가 쓰기에서 실패하면 옛 값은 이미 지워졌으므로 편집 창은 오류와 함께 `없음`을 표시한다.
+#[cfg(any(windows, target_os = "linux"))]
+fn set_password(identity: &PasswordIdentity, check: impl Fn() -> Result<(), String>, caller: &Webview) -> Result<PasswordState, EditError> {
+    let Some(mut password) = tauri::async_runtime::block_on(secrets::prompt(caller, &secrets::PROMPT, identity.shown.clone()))? else {
+        return Ok(PasswordState { password_saved: secrets::exists(&identity.name).map_err(password_error)? });
+    };
+    // 창이 열린 동안 문서가 바뀌었으면 저장하지 않는다.
+    check()?;
+    secrets::replace(&identity.name, &mut password).map_err(password_error)?;
+    Ok(PasswordState { password_saved: true })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn set_password(_: &PasswordIdentity, _: impl Fn() -> Result<(), String>, _: &Webview) -> Result<PasswordState, EditError> {
+    Err(EditError::Failed { message: "이 OS에서는 SSH 비밀번호를 저장할 수 없습니다".into() })
+}
+
+fn delete_password(identity: &PasswordIdentity) -> Result<PasswordState, EditError> {
+    secrets::delete(&identity.name).map_err(password_error)?;
+    Ok(PasswordState { password_saved: false })
 }
 
 fn config_dir(caller: &Webview) -> Result<std::path::PathBuf, String> {

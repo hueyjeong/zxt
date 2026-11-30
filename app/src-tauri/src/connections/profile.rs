@@ -248,10 +248,12 @@ pub(crate) enum SshAuth {
     KeyFile { private_key_path: PathBuf },
     ManualPassword {},
     StoredPassword { item_id: String },
+    /// 비밀번호는 OS 자격 증명 저장소에 두고, 항목 이름은 대상 ID·호스트·포트·계정에서 만든다.
+    SavedPassword {},
 }
 
 impl Ssh {
-    fn validate(&self) -> Result<(), ValidationError> {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
         let dns = self.host.strip_suffix('.').unwrap_or(&self.host);
         if self.port == 0 {
             return Err(ValidationError::SshPort);
@@ -294,7 +296,7 @@ impl Ssh {
     }
 }
 
-fn valid_ssh_path(path: &Path) -> bool {
+pub(super) fn valid_ssh_path(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|part| matches!(part, Component::ParentDir))
         && path.to_str().is_some_and(|value| !value.chars().any(|c| c.is_control() || "\"%$`*?[{".contains(c)))
 }
@@ -445,6 +447,10 @@ impl ValidatedTarget {
 
     pub(crate) fn method(&self) -> MethodRef<'_> {
         self.0.target.method()
+    }
+
+    pub(crate) fn target_id(&self) -> &str {
+        self.0.target.id.as_str()
     }
 
     pub(super) fn into_parts(self) -> (Target, Option<Revision>) {

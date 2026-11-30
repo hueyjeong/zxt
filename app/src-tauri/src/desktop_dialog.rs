@@ -78,3 +78,65 @@ pub(crate) fn confirm_box(window: &WebviewWindow, title: &str, description: &str
         MessageBoxW(hwnd.0 as _, text.as_ptr(), title.as_ptr(), MB_OKCANCEL | icon | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDOK
     }
 }
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Charset {
+    Utf8,
+    Latin1,
+}
+
+/// 네이티브 비밀 입력 창의 제목·입력 칸 이름·길이·문자 규칙이다. 입력 칸은 1개 또는 2개다.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) struct PromptSpec {
+    pub(crate) title: &'static str,
+    pub(crate) labels: &'static [&'static str],
+    /// 입력 칸 하나를 인코딩한 최대 바이트 수다.
+    pub(crate) max_len: usize,
+    pub(crate) charset: Charset,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl PromptSpec {
+    /// 입력 칸 하나를 규칙대로 인코딩한다. 비었거나, 길거나, NUL이나 문자 집합 밖 문자가 있으면 `None`이다.
+    pub(crate) fn encode(&self, text: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(text.len()));
+        match self.charset {
+            Charset::Utf8 => bytes.extend_from_slice(text.as_bytes()),
+            Charset::Latin1 => {
+                for c in text.chars() {
+                    bytes.push(u8::try_from(c).ok()?);
+                }
+            }
+        }
+        ((1..=self.max_len).contains(&bytes.len()) && !bytes.contains(&0)).then_some(bytes)
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_fields_follow_length_and_charset_rules() {
+        let latin = PromptSpec {
+            title: "t",
+            labels: &["l"],
+            max_len: 8,
+            charset: Charset::Latin1,
+        };
+        assert_eq!(latin.encode("aé").unwrap().as_slice(), &[0x61, 0xe9]);
+        for invalid in ["", "\0", "한", "aaaaaaaaa"] {
+            assert!(latin.encode(invalid).is_none(), "{invalid:?}");
+        }
+        let utf8 = PromptSpec {
+            title: "t",
+            labels: &["l"],
+            max_len: 4,
+            charset: Charset::Utf8,
+        };
+        assert_eq!(utf8.encode("한a").unwrap().as_slice(), "한a".as_bytes());
+        assert!(utf8.encode("한한").is_none());
+        assert!(utf8.encode("a\0").is_none());
+    }
+}

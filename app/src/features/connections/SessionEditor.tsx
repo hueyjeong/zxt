@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent } from "react";
 import { X } from "lucide-react";
-import type { SavedConnections } from "./connectionIpc";
+import type { ConnectionCapabilities, KeyKind, PasswordActions, PasswordIdentity, SavedConnections } from "./connectionIpc";
 import { SsmSelectionView } from "../ssm/SsmSelectionView";
 import { useSsmSelection } from "../ssm/ssm";
 import { createSsmDiscovery } from "../ssm/ssmDiscovery";
@@ -8,7 +8,10 @@ import { TerminalView } from "../terminal/TerminalView";
 import { sshTestIpc } from "../terminal/session";
 import { IconButton, ProtocolIcon } from "../ui/controls";
 import type { ConnectionMethod } from "./profiles";
-import { createSessionEditor, DELETED_TEXT, shownError, shownFields, testSupported, validate, type EditorActions, type EditorRequest } from "./sessionEditorState";
+import {
+  createSessionEditor, DELETED_TEXT, identityKey, keptPassword, passwordIdentity, shownError, shownFields, testSupported, validate,
+  type EditorActions, type EditorRequest,
+} from "./sessionEditorState";
 import { groupOptions } from "./groupTree";
 import { Field } from "./fields/Field";
 import { DesktopFields } from "./fields/DesktopFields";
@@ -23,7 +26,11 @@ export type SessionEditorProps = EditorActions & Readonly<{
   // RDP·VNC의 "SSH 세션" 후보를 고를 저장된 세션이다.
   targets?: SavedConnections["targets"];
   // 저장 암호 인증 가용 여부를 창을 열 때 확인한다.
-  capabilities?: () => Promise<{ storedAuth: boolean }>;
+  capabilities?: () => Promise<ConnectionCapabilities>;
+  // SSH 키 파일 경로 입력 옆의 찾아보기가 쓴다. 없으면 단추를 두지 않는다.
+  pickKeyFile?: (kind: KeyKind) => Promise<string | null>;
+  // 저장 비밀번호의 상태 조회·설정·삭제다. 없으면 상태 줄을 두지 않는다.
+  password?: PasswordActions;
 }>;
 
 const methods: readonly (readonly [ConnectionMethod, string])[] = [
@@ -56,6 +63,7 @@ function MethodTiles({ value, disabled, onSelect }: Readonly<{ value: Connection
 export function SessionEditor(props: SessionEditorProps) {
   const latest = useRef(props);
   const [storedAuth, setStoredAuth] = useState(false);
+  const [savedPassword, setSavedPassword] = useState(false);
   const storedAuthRef = useRef(false);
   useEffect(() => {
     let active = true;
@@ -63,16 +71,28 @@ export function SessionEditor(props: SessionEditorProps) {
       if (!active) return;
       storedAuthRef.current = value.storedAuth === true;
       setStoredAuth(storedAuthRef.current);
+      setSavedPassword(value.savedPassword === true);
     }, () => { /* 확인하지 못하면 저장 암호를 막는다. */ });
     return () => { active = false; };
   }, [props.capabilities]);
   useLayoutEffect(() => { latest.current = props; });
+  // 이 창에서 비밀번호를 설정한 접속 신원이다. 닫을 때 남기지 않을 신원의 항목을 지운다.
+  const setPasswords = useRef(new Map<string, PasswordIdentity>());
+  const initial = props.request.target;
+  const savedIdentity = useMemo(() => initial?.defaultMethod === "ssh" && initial.ssh.auth.kind === "savedPassword"
+    ? passwordIdentity(initial.id, { ...initial.ssh, port: String(initial.ssh.port) }) ?? undefined : undefined, [initial]);
   const [editor] = useState(() => createSessionEditor(props.request, {
     test: (...args) => latest.current.test(...args),
     cancelTest: attempt => latest.current.cancelTest(attempt),
     save: request => latest.current.save(request),
     saveTarget: draft => latest.current.saveTarget(draft),
-    onClose: result => latest.current.onClose(result),
+    onClose: result => {
+      const kept = keptPassword(result.kind === "saved" ? editor.getSnapshot().draft : props.request.target);
+      for (const [key, identity] of setPasswords.current) {
+        if (key !== kept) void latest.current.password?.deletePassword(identity).catch(() => { /* 지우지 못한 항목은 다음 설정이 바꾼다. */ });
+      }
+      latest.current.onClose(result);
+    },
     latestRevision: props.latestRevision && (id => latest.current.latestRevision!(id)),
   }, { storedAuth: () => storedAuthRef.current }));
   const state = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
@@ -105,7 +125,7 @@ export function SessionEditor(props: SessionEditorProps) {
   const sshAttempt = status.kind === "testing" ? status.attempt : undefined;
   const sshIpc = useMemo(() => sshRun && sshAttempt && sshTestIpc(sshRun, () => editor.cancelSshTest(sshAttempt)), [sshRun, sshAttempt, editor]);
   const sshTargets = useMemo(() => (props.targets ?? []).flatMap(({ profile }) => profile.defaultMethod === "ssh"
-    && profile.ssh.transport.kind === "direct" && (profile.ssh.auth.kind === "agent" || profile.ssh.auth.kind === "keyFile")
+    && profile.ssh.transport.kind === "direct" && ["agent", "keyFile", "savedPassword"].includes(profile.ssh.auth.kind)
     && profile.id !== draft.id ? [profile] : []), [props.targets, draft.id]);
   const groups = useMemo(() => groupOptions(props.groups), [props.groups]);
 
@@ -162,7 +182,11 @@ export function SessionEditor(props: SessionEditorProps) {
             {draft.defaultMethod === "local" && <LocalFields local={draft.local} edit={editor.editLocal} error={error} touch={touch} />}
             {draft.defaultMethod === "ssm" && ssmView}
             {draft.defaultMethod === "ssh" && <SshFields ssh={draft.ssh} edit={editor.editSsh} storedAuth={storedAuth} ssm={ssmView}
-              error={error} touch={touch} />}
+              savedPassword={savedPassword} pickKeyFile={props.pickKeyFile} error={error} touch={touch}
+              password={props.password && {
+                targetId: draft.id, saved: savedIdentity, actions: props.password,
+                onSet: identity => { setPasswords.current.set(identityKey(identity), identity); },
+              }} />}
             {draft.defaultMethod === "s3" && <S3Fields s3={draft.s3} edit={editor.editS3} error={error} touch={touch} />}
             {desktop && (draft.defaultMethod === "rdp" || draft.defaultMethod === "vnc") && <DesktopFields kind={draft.defaultMethod}
               desktop={desktop} edit={editor.editDesktop} sshTargets={sshTargets} ssm={ssmView} error={error} touch={touch} />}

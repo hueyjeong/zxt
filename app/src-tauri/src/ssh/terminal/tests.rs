@@ -329,7 +329,7 @@ mod stored {
     #[test]
     fn noninteractive_paths_still_refuse_stored_password() {
         let (directory, ssh, _) = target();
-        assert_eq!(saved(directory.path(), &ssh, &CancellationToken::new()).err().unwrap(), "저장된 SSH 암호를 사용할 수 없습니다");
+        assert_eq!(saved(directory.path(), "ssh-server", &ssh, &CancellationToken::new()).err().unwrap(), "저장된 SSH 암호를 사용할 수 없습니다");
     }
 
     #[test]

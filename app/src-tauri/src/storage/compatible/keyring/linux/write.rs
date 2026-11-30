@@ -8,15 +8,30 @@ use super::{APPLICATION, Attributes, KeyAccessError, LIBSECRET, List, Owned, Ptr
 pub(crate) fn write_new(
     target: &str, label: &str, payload: &mut [u8], claim: impl FnOnce() -> Result<(), KeyAccessError>,
 ) -> Result<(), KeyAccessError> {
-    let result = create(target, label, payload, claim);
-    payload.zeroize();
+    write_bytes(APPLICATION, target, label, payload, claim)
+}
+
+/// 같은 속성의 항목이 이미 있으면 만들지 않는다. 성공 여부와 관계없이 `bytes`를 지운다.
+pub(crate) fn write_bytes(
+    application: &str, target: &str, label: &str, bytes: &mut [u8],
+    claim: impl FnOnce() -> Result<(), KeyAccessError>,
+) -> Result<(), KeyAccessError> {
+    let result = create(application, target, label, bytes, false, claim);
+    bytes.zeroize();
+    result
+}
+
+pub(crate) fn replace_bytes(application: &str, target: &str, label: &str, bytes: &mut [u8]) -> Result<(), KeyAccessError> {
+    let result = create(application, target, label, bytes, true, || Ok(()));
+    bytes.zeroize();
     result
 }
 
 fn create(
-    target: &str, label: &str, payload: &[u8], claim: impl FnOnce() -> Result<(), KeyAccessError>,
+    application: &str, target: &str, label: &str, payload: &[u8], replace: bool,
+    claim: impl FnOnce() -> Result<(), KeyAccessError>,
 ) -> Result<(), KeyAccessError> {
-    let attributes = Attributes::new(target)?;
+    let attributes = Attributes::new(application, target)?;
     let label = CString::new(label).map_err(|_| KeyAccessError::Invalid)?;
     let len = isize::try_from(payload.len()).map_err(|_| KeyAccessError::Invalid)?;
     unsafe { with_symbols!(library, {
@@ -63,9 +78,13 @@ fn create(
             error_free(error);
             return Err(KeyAccessError::Unavailable);
         }
-        if let Some(item) = items.0.as_ref() {
-            return Err(if item.next.is_null() { KeyAccessError::AlreadyExists } else { KeyAccessError::Invalid });
-        }
+        let existing = if let Some(item) = items.0.as_ref() {
+            if !item.next.is_null() { return Err(KeyAccessError::Invalid); }
+            if !replace { return Err(KeyAccessError::AlreadyExists); }
+            let proxy: Borrowed<gio::DBusProxy> = from_glib_borrow(item.data.cast());
+            if proxy.name_owner().as_deref() != Some(owner.as_str()) { return Err(KeyAccessError::Unavailable); }
+            Some(proxy.object_path())
+        } else { None };
 
         let collection_proxy: Borrowed<gio::DBusProxy> = from_glib_borrow(collection.0.cast());
         if service_proxy.name_owner().as_deref() != Some(owner.as_str())
@@ -83,9 +102,18 @@ fn create(
             return Err(KeyAccessError::Unavailable);
         }
         let encoded: Variant = from_glib_none(encoded);
+        if let Some(path) = existing {
+            let args = Variant::tuple_from_iter([encoded]);
+            claim()?;
+            service_proxy.connection().call_sync(Some(owner.as_str()), path.as_str(),
+                "org.freedesktop.Secret.Item", "SetSecret", Some(&args), Some(VariantTy::new("()").unwrap()),
+                gio::DBusCallFlags::NO_AUTO_START, 30_000, gio::Cancellable::NONE,
+            ).map_err(|_| KeyAccessError::OutcomeUnknown)?;
+            return Ok(());
+        }
         let properties = std::collections::BTreeMap::from([
             ("org.freedesktop.Secret.Item.Label", label.to_str().map_err(|_| KeyAccessError::Invalid)?.to_variant()),
-            ("org.freedesktop.Secret.Item.Attributes", std::collections::BTreeMap::from([("application", APPLICATION), ("target", target)]).to_variant()),
+            ("org.freedesktop.Secret.Item.Attributes", std::collections::BTreeMap::from([("application", application), ("target", target)]).to_variant()),
         ]).to_variant();
         let args = Variant::tuple_from_iter([properties, encoded, false.to_variant()]);
         if is_locked(collection.0) != 0 {

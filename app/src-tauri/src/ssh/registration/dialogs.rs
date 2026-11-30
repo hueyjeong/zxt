@@ -3,12 +3,25 @@ use tauri::{WebviewWindow, Window};
 
 use super::Rejection;
 
-pub(super) fn pick(window: &Window) -> Result<Option<PathBuf>, Rejection> {
+/// 고를 키 파일의 종류다. 공개 키는 `.pub` 파일만 보여 주고, 개인 키는 모든 파일을 보여 준다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum KeyKind {
+    Public,
+    Private,
+}
+
+pub(super) fn pick(window: &Window, kind: KeyKind, title: &'static str) -> Result<Option<PathBuf>, Rejection> {
     #[cfg(target_os = "linux")]
-    return on_gtk(window, pick_gtk);
+    return on_gtk(window, move |parent| pick_gtk(parent, kind, title));
     #[cfg(not(target_os = "linux"))]
-    Ok(rfd::FileDialog::new().set_parent(window)
-        .set_title("SSH 서버 공개 키 선택").add_filter("OpenSSH 공개 키", &["pub"]).pick_file())
+    {
+        let dialog = rfd::FileDialog::new().set_parent(window).set_title(title);
+        Ok(match kind {
+            KeyKind::Public => dialog.add_filter("OpenSSH 공개 키", &["pub"]),
+            KeyKind::Private => dialog,
+        }.pick_file())
+    }
 }
 
 pub(super) fn confirm(window: &Window, title: &'static str, description: String) -> Result<bool, Rejection> {
@@ -34,18 +47,20 @@ fn on_gtk<T: Send + 'static>(window: &Window, show: impl FnOnce(&gtk::Applicatio
 use gtk::prelude::*;
 
 #[cfg(target_os = "linux")]
-fn key_dialog(parent: &gtk::ApplicationWindow) -> gtk::FileChooserDialog {
+fn key_dialog(parent: &gtk::ApplicationWindow, kind: KeyKind, title: &str) -> gtk::FileChooserDialog {
     let dialog = gtk::FileChooserDialog::with_buttons(
-        Some("SSH 서버 공개 키 선택"), Some(parent), gtk::FileChooserAction::Open,
+        Some(title), Some(parent), gtk::FileChooserAction::Open,
         &[("취소", gtk::ResponseType::Cancel), ("선택", gtk::ResponseType::Accept)],
     );
     dialog.set_modal(true);
     dialog.set_destroy_with_parent(true);
     dialog.set_local_only(true);
-    let filter = gtk::FileFilter::new();
-    filter.set_name(Some("OpenSSH 공개 키"));
-    filter.add_pattern("*.[pP][uU][bB]");
-    dialog.add_filter(filter);
+    if kind == KeyKind::Public {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("OpenSSH 공개 키"));
+        filter.add_pattern("*.[pP][uU][bB]");
+        dialog.add_filter(filter);
+    }
     dialog
 }
 
@@ -61,8 +76,8 @@ fn confirmation_dialog(parent: &gtk::ApplicationWindow, title: &str, description
 }
 
 #[cfg(target_os = "linux")]
-fn pick_gtk(parent: &gtk::ApplicationWindow) -> Option<PathBuf> {
-    let dialog = key_dialog(parent);
+fn pick_gtk(parent: &gtk::ApplicationWindow, kind: KeyKind, title: &str) -> Option<PathBuf> {
+    let dialog = key_dialog(parent, kind, title);
     let path = (dialog.run() == gtk::ResponseType::Accept).then(|| dialog.filename()).flatten();
     dialog.close();
     path
@@ -84,7 +99,7 @@ fn native_dialogs_are_modal_transients_of_the_same_window() {
     let app = gtk::Application::new(None, Default::default());
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
     let parent = gtk::ApplicationWindow::new(&app);
-    let picker = key_dialog(&parent);
+    let picker = key_dialog(&parent, KeyKind::Public, "SSH 서버 공개 키 선택");
     let confirm = confirmation_dialog(&parent, super::HOST_CONFIRM_TITLE, "dev.example.invalid:2222");
     let parent: gtk::Window = parent.upcast();
     for dialog in [picker.upcast::<gtk::Window>(), confirm.upcast::<gtk::Window>()] {

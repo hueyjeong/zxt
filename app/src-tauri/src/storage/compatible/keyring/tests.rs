@@ -129,3 +129,13 @@ fn malformed_vault_payload_is_rejected_without_echoing_its_contents() {
         assert_eq!(decode(payload).err(), Some(KeyAccessError::Invalid));
     }
 }
+
+#[test]
+fn s3_target_name_keeps_the_v0_1_1_item_name() {
+    let service = service("test", "https://store.example.test");
+    assert_eq!(service.scope().origin(), "https://store.example.test");
+    assert_eq!(
+        target_name(service.scope(), ITEM).unwrap(),
+        "dev.zxt.desktop.s3:v1:27cd78dfaa689596f17d602e95bbcb7ecd29283452bce76dc3791f92dda6bdd5"
+    );
+}

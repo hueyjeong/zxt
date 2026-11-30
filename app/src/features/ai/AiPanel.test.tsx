@@ -56,6 +56,7 @@ const fields = (article: Element | null | undefined) =>
   [...article?.querySelectorAll("[data-field]") ?? []].map((element) => element.textContent);
 
 const input = () => host.querySelector<HTMLTextAreaElement>('textarea[aria-label="메시지 입력"]')!;
+const turn = (text: string) => [{ model: "local:latest", providerId: null, conversationId: expect.any(Number), requestId: expect.any(Number), text }, expect.any(Function)];
 async function type(value: string) {
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input(), value);
@@ -92,16 +93,10 @@ describe("일반 대화", () => {
     expect(host.querySelector("img, article")).toBeNull();
     await type("무슨 말을 했지?");
     await click("전송");
-    expect(props.onSendChat.mock.calls).toEqual([[{
-      model: "local:latest", messages: [
-        { role: "user", content: "echo CHAT_ONLY" },
-      ]
-    }], [{
-      model: "local:latest", messages: [
-        { role: "user", content: "echo CHAT_ONLY" }, { role: "assistant", content: reply },
-        { role: "user", content: "무슨 말을 했지?" },
-      ]
-    }]]);
+    expect(props.onSendChat.mock.calls).toEqual([turn("echo CHAT_ONLY"), turn("무슨 말을 했지?")]);
+    const [[first], [next]] = props.onSendChat.mock.calls;
+    expect(first.conversationId).toBe(next.conversationId);
+    expect(first.requestId).not.toBe(next.requestId);
     expect(props.onRequestProposal).not.toHaveBeenCalled();
     expect(props.onDecideProposal).not.toHaveBeenCalled();
     expect(host.querySelector("textarea")?.value).toBe("");
@@ -122,11 +117,7 @@ describe("일반 대화", () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toBe("전송 실패: 로컬 모델 연결 오류");
     expect(input().value).toBe("다시 보낼 문장");
     await click("전송");
-    expect(props.onSendChat.mock.calls[1]).toEqual([{
-      model: "local:latest", messages: [
-        { role: "user", content: "다시 보낼 문장" },
-      ]
-    }]);
+    expect(props.onSendChat.mock.calls[1]).toEqual(turn("다시 보낼 문장"));
   });
 
   it("요청 크기 오류가 나면 기존 대화와 초안을 유지한다", async () => {
@@ -146,6 +137,72 @@ describe("일반 대화", () => {
     expect(props.onRequestProposal).not.toHaveBeenCalled();
     expect(props.onDecideProposal).not.toHaveBeenCalled();
   });
+});
+
+it("화면은 전송할 때 한 번만 읽고 첨부를 끈 초안은 다시 켜지지 않는다", async () => {
+  const props = setup();
+  const screen = { tab: "셸", kind: "terminal", text: "첫 줄\n둘째 줄" };
+  const readScreen = vi.fn(() => screen);
+  await render({ ...props, readScreen });
+  await type("여기서 설정하는 법 알려 줘");
+  expect(button("화면 첨부")?.getAttribute("aria-pressed")).toBe("false");
+  await type("화면 설명");
+  await click("화면 첨부");
+  await type("화면에 보이는 이 오류");
+  await click("전송");
+  expect(props.onSendChat.mock.calls[0][0]).not.toHaveProperty("screen");
+  await type("이 로그 설명");
+  expect(button("화면 첨부")?.getAttribute("aria-pressed")).toBe("true");
+  expect(readScreen).not.toHaveBeenCalled();
+  await click("전송");
+  expect(readScreen).toHaveBeenCalledTimes(1);
+  expect(props.onSendChat.mock.calls[1][0].screen).toEqual(screen);
+  expect(host.querySelector("details summary")?.textContent).toBe("화면 참조 · 셸 · 2줄");
+});
+
+it("직접 켠 첨부는 실패한 초안에서 유지하고 사용자가 초안을 비우면 해제한다", async () => {
+  const props = setup();
+  props.onSendChat.mockResolvedValueOnce({ kind: "error", message: "오프라인" });
+  const readScreen = vi.fn(() => ({ tab: "셸", kind: "terminal", text: "실패" }));
+  await render({ ...props, readScreen });
+  await type("설명해 줘"); await click("화면 첨부"); await click("전송");
+  expect(input().value).toBe("설명해 줘");
+  expect(button("화면 첨부")?.getAttribute("aria-pressed")).toBe("true");
+  await type(""); await type("새 질문"); await click("전송");
+  expect(readScreen).toHaveBeenCalledTimes(1);
+  expect(props.onSendChat.mock.calls[1][0]).not.toHaveProperty("screen");
+});
+
+it("외부 모델 대화는 텍스트만 표시하고 사용량 링에서 확인한 뒤 압축한다", async () => {
+  const props = setup();
+  const end = Promise.withResolvers<void>();
+  const onCompact = vi.fn<NonNullable<AiPanelProps["onCompact"]>>().mockReturnValue(end.promise);
+  const onCancel = vi.fn().mockResolvedValue(undefined);
+  props.onSendChat.mockImplementation(async (_, event) => {
+    event({ kind: "usage", used: 7000, window: 8192 });
+    return { kind: "reply", content: "uptime" };
+  });
+  await render({ ...props, models: [...props.models, "foreign"], modelOptions: new Map([["foreign", { label: "OpenAI · GPT", model: "gpt", providerId: "oa", ollama: false, contextWindow: 8192 }]]), onCompact, onCancel });
+  await select("조회 대상", "개발 (a)");
+  await select("모델", "OpenAI · GPT");
+  expect(button("가동 시간 확인")).toBeUndefined();
+  await type("질문"); await click("전송");
+  expect(props.onSendChat.mock.calls[0][0]).toMatchObject({ model: "gpt", providerId: "oa" });
+  expect(button("컨텍스트 85%")?.title).toBe("6.8K/8K");
+  await click("컨텍스트 85%"); await click("취소");
+  expect(onCompact).not.toHaveBeenCalled();
+  await click("컨텍스트 85%");
+  await type("다음 질문"); await click("전송");
+  expect(button("확인")).toBeUndefined();
+  expect(onCompact).not.toHaveBeenCalled();
+  await click("컨텍스트 85%"); await click("확인");
+  expect(button("컨텍스트 85%")?.disabled).toBe(true);
+  expect(input().readOnly).toBe(true);
+  await click("대화 요청 취소");
+  const [[request, event]] = onCompact.mock.calls;
+  expect(onCancel).toHaveBeenCalledWith(request.conversationId, request.requestId);
+  await act(async () => { event({ kind: "compacted", before: 7000, after: 999 }); end.resolve(); });
+  expect(button("컨텍스트 12%")?.title).toBe("999/8K");
 });
 
 it("채팅과 제안 카드를 하나의 대화 기록에 시간 순서로 표시하고 대상 전환 중에도 초안을 유지한다", async () => {
@@ -203,7 +260,8 @@ it("새 대화는 대화 기록만 비우고 초안과 제안 카드는 유지�
   expect(input().value).toBe("남길 초안");
   expect(document.activeElement).toBe(input());
   await click("전송");
-  expect(props.onSendChat.mock.calls[1]).toEqual([{ model: "local:latest", messages: [{ role: "user", content: "남길 초안" }] }]);
+  expect(props.onSendChat.mock.calls[1]).toEqual(turn("남길 초안"));
+  expect(props.onSendChat.mock.calls[1][0].conversationId).not.toBe(props.onSendChat.mock.calls[0][0].conversationId);
 });
 
 describe("입력 키", () => {
@@ -223,7 +281,7 @@ describe("입력 키", () => {
     expect(props.onSendChat).not.toHaveBeenCalled();
     const enter = await key({});
     expect(enter.defaultPrevented).toBe(true);
-    expect(props.onSendChat.mock.calls).toEqual([[{ model: "local:latest", messages: [{ role: "user", content: "첫 줄" }] }]]);
+    expect(props.onSendChat.mock.calls).toEqual([turn("첫 줄")]);
     expect(input().value).toBe("");
     expect(host.querySelector('[role="log"]')?.textContent).toBe("나첫 줄AI응답");
   });
@@ -608,7 +666,7 @@ describe("우클릭 메뉴", () => {
     expect([input().selectionStart, input().selectionEnd]).toEqual([0, 3]);
     await contextMenu(input());
     await choose("보내기");
-    expect(props.onSendChat.mock.calls).toEqual([[{ model: "local:latest", messages: [{ role: "user", content: "붙임다" }] }]]);
+    expect(props.onSendChat.mock.calls).toEqual([turn("붙임다")]);
 
     await contextMenu(input());
     expect(items()).toEqual(["잘라내기", "복사", "붙여넣기", "모두 선택"]);
@@ -667,7 +725,7 @@ describe("우클릭 메뉴", () => {
     await type("abc");
     expect(input().value).toBe("abc");
     await click("전송");
-    expect(props.onSendChat.mock.calls[0]).toEqual([{ model: "local:latest", messages: [{ role: "user", content: "abc" }] }]);
+    expect(props.onSendChat.mock.calls[0]).toEqual(turn("abc"));
 
     input().focus();
     await contextMenu(input());

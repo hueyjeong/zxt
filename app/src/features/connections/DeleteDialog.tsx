@@ -48,6 +48,8 @@ export function DeleteDialog({ name, contents, conflictText, onDelete, onClose, 
 
   return <dialog ref={dialog} className="connection-wizard delete-dialog" aria-label="삭제" onCancel={event => {
     event.preventDefault();
+    // 다른 창 안에서 열려도 Escape가 바깥 창의 닫기로 이어지지 않게 한다.
+    event.stopPropagation();
     if (!busy) onClose();
   }}>
     <h2>{name}</h2>

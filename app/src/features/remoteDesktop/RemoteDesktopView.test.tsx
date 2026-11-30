@@ -397,3 +397,73 @@ it("입력칸에 쌓인 확정 글자가 길어지면 조합이 끝날 때 바�
   act(() => { dispatchTrusted(keyboard, new CompositionEvent("compositionend", { bubbles: true, data: "가" })); });
   expect(keyboard.value).toBe("");
 });
+
+/** 영역 크기를 모의한 ResizeObserver 콜백으로 알리고, 캔버스 rect는 지정한 상자 크기를 따라가게 한다. */
+function fitted(area: { width: number; height: number }, remote: { width: number; height: number }) {
+  let observe: () => void = () => { };
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: () => void) { observe = callback; }
+    observe() { }
+    disconnect() { }
+  });
+  vi.spyOn(HTMLDivElement.prototype, "getBoundingClientRect").mockImplementation(() => ({ left: 0, top: 0, ...area }) as DOMRect);
+  const { session, emit } = fakeSession();
+  const connection = vi.spyOn(session, "send");
+  act(() => root.render(<RemoteDesktopView session={session} active label="원격 데스크톱" />));
+  const canvas = host.querySelector("canvas")!;
+  vi.spyOn(canvas, "getBoundingClientRect").mockImplementation(() => {
+    const width = parseFloat(canvas.style.width);
+    const height = parseFloat(canvas.style.height);
+    const left = (area.width - width) / 2;
+    const top = (area.height - height) / 2;
+    return { left, top, width, height, right: left + width, bottom: top + height } as DOMRect;
+  });
+  Object.assign(canvas, { setPointerCapture: vi.fn(), hasPointerCapture: () => false, releasePointerCapture: vi.fn() });
+  act(() => { emit(full(1, remote.width, remote.height)); });
+  act(() => observe());
+  const keyboard = host.querySelector("textarea")!;
+  const click = (clientX: number, clientY: number) => {
+    connection.mockClear();
+    act(() => keyboard.focus());
+    for (const [type, buttons] of [["pointerdown", 1], ["pointerup", 0]] as const) {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY, buttons });
+      Object.assign(event, { pointerId: 1, isPrimary: true });
+      act(() => { dispatchTrusted(canvas, event); });
+    }
+    const [first] = connection.mock.calls[0] as unknown as [{ x: number; y: number }];
+    return { x: first.x, y: first.y };
+  };
+  return { canvas, click };
+}
+
+it("가로로 넓은 영역에서는 캔버스를 비율대로 줄여 가운데에 두고 가장자리 클릭이 끝 좌표가 된다", () => {
+  const { canvas, click } = fitted({ width: 1600, height: 600 }, { width: 1024, height: 768 });
+  expect(host.querySelector(".remote-desktop-screen")?.getAttribute("data-fit")).toBe("contain");
+  expect([canvas.style.width, canvas.style.height]).toEqual(["800px", "600px"]);
+  // 캔버스 상자는 x 400~1200이다.
+  expect(click(1200, 600)).toEqual({ x: 1023, y: 767 });
+  expect(click(400, 0)).toEqual({ x: 0, y: 0 });
+  expect(click(800, 300)).toEqual({ x: 512, y: 384 });
+});
+
+it("세로로 긴 영역에서도 상자 크기와 가장자리 좌표가 맞다", () => {
+  const { canvas, click } = fitted({ width: 600, height: 1600 }, { width: 1024, height: 768 });
+  expect([canvas.style.width, canvas.style.height]).toEqual(["600px", "450px"]);
+  // 캔버스 상자는 y 575~1025이다.
+  expect(click(600, 1025)).toEqual({ x: 1023, y: 767 });
+  expect(click(0, 575)).toEqual({ x: 0, y: 0 });
+});
+
+it("원격 화면이 작으면 영역에 맞춰 키운다", () => {
+  const { canvas } = fitted({ width: 800, height: 600 }, { width: 400, height: 200 });
+  expect([canvas.style.width, canvas.style.height]).toEqual(["800px", "400px"]);
+});
+
+it("해상도 조작 요소 없이 상태 문구와 복사·붙여넣기 버튼만 둔다", () => {
+  const { session, emit } = fakeSession();
+  act(() => root.render(<RemoteDesktopView session={session} active label="원격 데스크톱" />));
+  act(() => { emit(full(1, 1024, 768)); });
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("연결됨 · 1024 × 768");
+  expect([...host.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["복사", "붙여넣기"]);
+  expect(host.querySelectorAll("input, select, form")).toHaveLength(0);
+});

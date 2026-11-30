@@ -110,7 +110,7 @@ impl Probe {
             MethodRef::Ssm { profile, region, instance_id } => remote::Target::new(profile, region, instance_id).map(Launch::Ssm),
             MethodRef::Desktop { .. } => Err(DESKTOP_UNTESTED.into()),
             MethodRef::Ssh { ssh } => {
-                self.finish(self.run_ssh(config, ssh, trust).map(|()| None));
+                self.finish(self.run_ssh(config, draft.target_id(), ssh, trust).map(|()| None));
                 return;
             }
             MethodRef::S3 { s3 } => {
@@ -132,7 +132,7 @@ impl Probe {
         self.finish(launch.and_then(|launch| self.measure(launch)));
     }
 
-    fn run_ssh(&self, config: &std::path::Path, ssh: &crate::connections::profile::Ssh, trust: Option<&crate::ssh::host_trust::Confirm>) -> Result<(), String> {
+    fn run_ssh(&self, config: &std::path::Path, id: &str, ssh: &crate::connections::profile::Ssh, trust: Option<&crate::ssh::host_trust::Confirm>) -> Result<(), String> {
         let (size, output) = {
             let (mut state, _) = self.ready.wait_timeout_while(self.state.lock().unwrap(), self.remaining(), |state| {
                 !state.stopped && state.attachment.is_none()
@@ -143,8 +143,8 @@ impl Probe {
         let cancel = self.cancel.as_ref().unwrap();
         // 핀이 없으면 첫 연결 확인 창을 거친다.
         let launch = match trust {
-            Some(trust) => crate::ssh::terminal::saved_trusting(config, ssh, cancel, trust)?,
-            None => crate::ssh::terminal::saved(config, ssh, cancel)?,
+            Some(trust) => crate::ssh::terminal::saved_trusting(config, id, ssh, cancel, trust)?,
+            None => crate::ssh::terminal::saved(config, id, ssh, cancel)?,
         };
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| "SSH 시험 난수를 생성할 수 없습니다")?;

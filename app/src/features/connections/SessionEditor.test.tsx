@@ -225,6 +225,47 @@ describe("세션 추가", () => {
   });
 });
 
+describe("키 파일 찾아보기", () => {
+  const pickKeyFile = createLocalConnectionIpc().pickKeyFile;
+  const keyTarget = (auth: { kind: "agent"; publicKeyPath: string }) => sshTarget("server", "서버", auth).profile;
+
+  it("Agent 공개 키 경로를 고른 파일로 채운다", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce("C:\\keys\\new.pub");
+    await render({ request: { target: keyTarget({ kind: "agent", publicKeyPath: "C:\\keys\\id.pub" }), revision: 1 }, pickKeyFile });
+    await press("찾아보기");
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("connection_pick_key_file", { kind: "public" });
+    expect(control("Agent 공개 키 파일 경로")!.value).toBe("C:\\keys\\new.pub");
+  });
+
+  it("개인 키 경로는 개인 키 종류로 고른다", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce("C:\\keys\\id_ed25519");
+    await render({ pickKeyFile });
+    await method("SSH");
+    await type("인증 방식", "keyFile");
+    await press("찾아보기");
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("connection_pick_key_file", { kind: "private" });
+    expect(control("개인 키 파일 경로")!.value).toBe("C:\\keys\\id_ed25519");
+  });
+
+  it("취소하면 입력값을 그대로 둔다", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+    await render({ request: { target: keyTarget({ kind: "agent", publicKeyPath: "C:\\keys\\id.pub" }), revision: 1 }, pickKeyFile });
+    await press("찾아보기");
+    expect(control("Agent 공개 키 파일 경로")!.value).toBe("C:\\keys\\id.pub");
+    expect(errorOf("Agent 공개 키 파일 경로")).toBeUndefined();
+  });
+
+  it("오류가 나면 필드 오류로 보이고 입력하면 사라진다", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce({ kind: "invalid", field: "ssh.auth.keyPath" });
+    await render({ request: { target: keyTarget({ kind: "agent", publicKeyPath: "C:\\keys\\id.pub" }), revision: 1 }, pickKeyFile });
+    await press("찾아보기");
+    expect(errorOf("Agent 공개 키 파일 경로")).toBe("경로 형식 오류");
+    expect(control("Agent 공개 키 파일 경로")!.value).toBe("C:\\keys\\id.pub");
+    await type("Agent 공개 키 파일 경로", "C:\\keys\\other.pub");
+    expect(errorOf("Agent 공개 키 파일 경로")).toBeUndefined();
+  });
+});
+
 describe("세션 편집", () => {
   it("저장된 세션을 채워 열고 개정과 함께 저장한다", async () => {
     const target = sshTarget("server", "서버", { kind: "agent", publicKeyPath: "C:\\keys\\id.pub" });
@@ -445,5 +486,55 @@ describe("편집 창 언마운트", () => {
     await vi.waitFor(() => expect(cancelled()).toEqual([
       ["connection_test_cancel", { run: { draftId: expect.any(String), draftVersion: 0, runId: "rust-1" } }],
     ]));
+  });
+});
+
+describe("저장된 비밀번호", () => {
+  const target: SavedTarget = { id: "server", displayName: "서버", defaultMethod: "ssh", ssh: {
+    host: "dev.example.test", port: 22, account: "deploy", transport: { kind: "direct" }, auth: { kind: "savedPassword" },
+  } };
+  const original = { targetId: "server", host: "dev.example.test", port: 22, account: "deploy" };
+  const changed = { ...original, host: "new.example.test" };
+  const passwordActions = () => ({
+    passwordState: vi.fn(async () => ({ passwordSaved: true })),
+    setPassword: vi.fn(async () => ({ passwordSaved: true })),
+    deletePassword: vi.fn(async () => ({ passwordSaved: false })),
+  });
+  const capabilities = async () => ({ storedAuth: false, savedPassword: true });
+
+  it("취소하면 이 창에서 바꾼 신원에 설정한 비밀번호만 지운다", async () => {
+    const password = passwordActions();
+    await render({ request: { target, revision: 1 }, password, capabilities });
+    expect(password.passwordState).toHaveBeenCalledWith(original);
+    expect(options("인증 방식")).toContain("저장된 비밀번호");
+    await type("호스트", "new.example.test");
+    await press("비밀번호 설정");
+    expect(password.setPassword).toHaveBeenCalledWith(changed);
+    await press("취소");
+    expect(actions.onClose).toHaveBeenCalledWith(expect.objectContaining({ kind: "cancelled" }));
+    expect(password.deletePassword.mock.calls).toEqual([[changed]]);
+  });
+
+  it("삭제 확인 창의 Escape는 확인 창만 닫는다", async () => {
+    const password = passwordActions();
+    await render({ request: { target, revision: 1 }, password, capabilities });
+    await press("비밀번호 삭제");
+    const confirm = host.querySelector<HTMLDialogElement>("dialog.delete-dialog")!;
+    await act(async () => { confirm.dispatchEvent(new Event("cancel", { cancelable: true })); });
+    expect(host.querySelector("dialog.delete-dialog")).toBeNull();
+    expect(host.querySelector("dialog.session-editor")).not.toBeNull();
+    expect(actions.onClose).not.toHaveBeenCalled();
+    expect(password.deletePassword).not.toHaveBeenCalled();
+  });
+
+  it("저장하면 저장한 신원의 비밀번호는 남기고 비밀번호 없이 초안을 보낸다", async () => {
+    const password = passwordActions();
+    await render({ request: { target, revision: 1 }, password, capabilities });
+    await type("호스트", "new.example.test");
+    await press("비밀번호 설정");
+    await press("저장");
+    expect(actions.saveTarget).toHaveBeenCalledWith({ version: 2, targetRevision: 1, target: { ...target, ssh: { ...target.ssh, host: "new.example.test" } } });
+    expect(actions.onClose).toHaveBeenCalledWith(expect.objectContaining({ kind: "saved" }));
+    expect(password.deletePassword).not.toHaveBeenCalled();
   });
 });

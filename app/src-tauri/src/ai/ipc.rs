@@ -6,9 +6,9 @@ use tauri::{Manager, Webview, ipc::{Invoke, InvokeBody, InvokeError}};
 use tokio_util::sync::CancellationToken;
 
 use crate::{connections, terminal::Sessions};
-use super::{ChatMessage, ChatRole, Ollama, Operation, SelectedTarget, UPTIME,
+use super::{agent, Ollama, Operation, SelectedTarget, UPTIME,
     approval::{Candidate, Card, Choice, Decision as RecordedDecision, DecisionRequest, LocalReview, Policy, Reviews},
-    execution, session_selection};
+    execution, providers, session_selection, settings};
 use super::ReviewCandidate;
 use super::cli::{Proposal as CliProposal, Query, Rejected};
 const STALE: &str = "조회 대상 또는 문서가 바뀌었습니다";
@@ -271,23 +271,6 @@ struct SelectRequest {
     target: Option<TargetRef>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChatRequest {
-    model: String,
-    messages: Vec<Message>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Message {
-    role: Role,
-    content: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Role { User, Assistant }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -391,8 +374,10 @@ fn project_card(id: u32, card: &Card) -> Result<Proposal> {
 }
 
 pub(crate) fn handles(command: &str) -> bool {
-    matches!(command, "ai_targets" | "ai_models" | "ai_select" | "ai_chat" | "ai_propose" | "ai_cancel_proposal" | "ai_decide" | "ai_decisions" | "ai_cli_review" | "ai_policy" | "ai_set_policy"
-        | "ai_exec_approve" | "ai_exec_start" | "ai_exec_status" | "ai_exec_stop")
+    agent::handles(command) || matches!(command, "ai_targets" | "ai_models" | "ai_select" | "ai_propose" | "ai_cancel_proposal" | "ai_decide" | "ai_decisions" | "ai_cli_review" | "ai_policy" | "ai_set_policy"
+        | "ai_exec_approve" | "ai_exec_start" | "ai_exec_status" | "ai_exec_stop"
+        | "ai_settings_load" | "ai_provider_save" | "ai_provider_delete" | "ai_provider_key_set" | "ai_provider_models"
+        | "ai_model_save" | "ai_model_select")
 }
 
 pub(crate) fn dispatch(invoke: Invoke) {
@@ -402,6 +387,10 @@ pub(crate) fn dispatch(invoke: Invoke) {
         invoke.resolver.reject("앱의 로컬 기본 창에서만 AI를 사용할 수 있습니다");
         return;
     };
+    if agent::handles(invoke.message.command()) {
+        agent::dispatch(invoke, document);
+        return;
+    }
     let Ok(request) = parse(invoke.message.command(), invoke.message.payload()) else {
         invoke.resolver.reject(INVALID);
         return;
@@ -416,7 +405,6 @@ enum Request {
     Models,
     Targets,
     Select(SelectRequest),
-    Chat(ChatRequest),
     Propose(ProposalRequest),
     CancelProposal(CancelProposalRequest),
     Decide(Decision),
@@ -428,7 +416,40 @@ enum Request {
     ExecStart(ExecStartRequest),
     ExecStatus,
     ExecStop(ExecStopRequest),
+    Settings(SettingsRequest),
 }
+
+/// 프로바이더 설정 요청이다. API 키는 인자와 응답 어디에도 없고, `keySaved` 상태만 응답에 있다.
+enum SettingsRequest {
+    Load,
+    SaveProvider(settings::Draft),
+    DeleteProvider(ProviderRef),
+    SetKey(KeyRequest),
+    Models(ProviderRef),
+    SaveModel(ModelRequest),
+    Select(SelectModelRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProviderRef { provider_id: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProviderSaveRequest { provider: settings::Draft }
+
+/// `remove`가 참이면 키를 지우고, 아니면 네이티브 입력 창으로 키를 받는다.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeyRequest { provider_id: String, #[serde(default)] remove: bool }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModelRequest { provider_id: String, model: String, context_window: u32 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelectModelRequest { selected: Option<settings::Selected> }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -447,7 +468,6 @@ fn parse(command: &str, body: &InvokeBody) -> Result<Request> {
         }
         "ai_cli_review" if value.as_object().is_some_and(|fields| fields.is_empty()) => return Ok(Request::CliReview),
         "ai_select" => SelectRequest::deserialize(value).map(Request::Select),
-        "ai_chat" => ChatRequest::deserialize(value).map(Request::Chat),
         "ai_propose" => ProposalRequest::deserialize(value).map(Request::Propose),
         "ai_cancel_proposal" => CancelProposalRequest::deserialize(value).map(Request::CancelProposal),
         "ai_decide" => Decision::deserialize(value).map(Request::Decide),
@@ -458,6 +478,13 @@ fn parse(command: &str, body: &InvokeBody) -> Result<Request> {
         "ai_exec_start" => ExecStartRequest::deserialize(value).map(Request::ExecStart),
         "ai_exec_status" if value.as_object().is_some_and(|fields| fields.is_empty()) => return Ok(Request::ExecStatus),
         "ai_exec_stop" => ExecStopRequest::deserialize(value).map(Request::ExecStop),
+        "ai_settings_load" if value.as_object().is_some_and(|fields| fields.is_empty()) => return Ok(Request::Settings(SettingsRequest::Load)),
+        "ai_provider_save" => ProviderSaveRequest::deserialize(value).map(|request| Request::Settings(SettingsRequest::SaveProvider(request.provider))),
+        "ai_provider_delete" => ProviderRef::deserialize(value).map(|request| Request::Settings(SettingsRequest::DeleteProvider(request))),
+        "ai_provider_key_set" => KeyRequest::deserialize(value).map(|request| Request::Settings(SettingsRequest::SetKey(request))),
+        "ai_provider_models" => ProviderRef::deserialize(value).map(|request| Request::Settings(SettingsRequest::Models(request))),
+        "ai_model_save" => ModelRequest::deserialize(value).map(|request| Request::Settings(SettingsRequest::SaveModel(request))),
+        "ai_model_select" => SelectModelRequest::deserialize(value).map(|request| Request::Settings(SettingsRequest::Select(request))),
         _ => return Err(INVALID.into()),
     }.map_err(|_| INVALID.into())
 }
@@ -479,7 +506,7 @@ fn parse_exec_id(value: &str) -> Result<NonZeroU64> {
     value.parse().map_err(|_| INVALID.into())
 }
 
-fn document_check<T>(caller: &Webview, document: u64, work: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn document_check<T>(caller: &Webview, document: u64, work: impl FnOnce() -> Result<T>) -> Result<T> {
     caller.state::<Sessions>().with_probes(caller.label(), document, |_| work())
 }
 
@@ -515,17 +542,6 @@ async fn handle(caller: Webview, document: u64, local: LocalReview, request: Req
             state.select(document, target)?;
             Ok(json!(valid))
         }).await,
-        Request::Chat(request) => {
-            let messages: Vec<_> = request.messages.iter().map(|message| ChatMessage {
-                role: match message.role { Role::User => ChatRole::User, Role::Assistant => ChatRole::Assistant },
-                content: &message.content,
-            }).collect();
-            let result = Ollama::new().map_err(|error| error.to_string())?.chat(&request.model, &messages).await;
-            document_check(&caller, document, || Ok(match result {
-                Ok(content) => json!({"kind": "reply", "content": content}),
-                Err(error) => json!({"kind": "error", "message": error.to_string()}),
-            }))
-        }
         Request::Propose(request) => {
             let ProposalRequest { request_id, target, model, operation: Uptime::Uptime } = request;
             let (epoch, selected, token) = stored(caller.clone(), document, move |state, targets| state.begin(document, &targets, request_id, target)).await?;
@@ -585,6 +601,13 @@ async fn handle(caller: Webview, document: u64, local: LocalReview, request: Req
                 None => Ok(Value::Null),
             }
         }),
+        Request::Settings(request) => {
+            let mut view = settings_request(caller.clone(), document, request).await?;
+            document_check(&caller, document, || {
+                if let Some(id) = caller.state::<agent::State>().retired(document) { view["retiredConversationId"] = id.into(); }
+                Ok(view)
+            })
+        }
         Request::ExecStop(request) => {
             let approval_id = parse_exec_id(&request.approval_id)?;
             document_check(&caller, document, || {
@@ -603,4 +626,160 @@ fn review_error(error: super::approval::ReviewError) -> String {
         Expired | Missing => "제안 검토가 종료되었습니다",
         _ => "제안 결정을 기록할 수 없습니다",
     }.into()
+}
+
+/// 설정 파일과 키링 작업을 작업 스레드에서 실행한다. 시작할 때 문서 세대를 검사한다.
+pub(super) async fn settings_blocking<T: Send + 'static>(
+    caller: &Webview,
+    document: u64,
+    work: impl FnOnce(&std::path::Path) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let caller = caller.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let directory = caller.path().app_config_dir().map_err(|_| "앱 설정 디렉터리를 찾을 수 없습니다")?;
+        document_check(&caller, document, || Ok(()))?;
+        work(&directory)
+    }).await.map_err(|_| "AI 설정 작업에 실패했습니다")?
+}
+
+fn key_saved(name: &str) -> Result<bool> {
+    settings::key_exists(name).map_err(key_error)
+}
+
+fn settings_view(directory: &std::path::Path) -> Result<Value> {
+    Ok(settings::view(&settings::load_cleaned(directory, forget_key)?, key_saved))
+}
+
+fn provider(directory: &std::path::Path, id: &str) -> Result<settings::Provider> {
+    settings::load(directory)?.providers.into_iter().find(|provider| provider.id == id).ok_or_else(|| settings::MISSING.into())
+}
+
+fn destination_changed(previous: &settings::Provider, draft: &settings::Draft) -> Result<bool> {
+    Ok(previous.kind != draft.kind || (draft.kind == settings::Kind::Compatible
+        && settings::normalize(draft.base_url.as_deref().unwrap_or_default())?.0 != previous.base_url))
+}
+
+/// 저장소 오류를 상태 문구로 바꾼다. 키는 오류에 들어가지 않는다.
+pub(super) fn key_error(error: crate::storage::compatible::KeyAccessError) -> String {
+    use crate::storage::compatible::KeyAccessError as E;
+    match error {
+        E::Locked => "OS 자격 증명 저장소가 잠겨 있습니다",
+        E::Invalid => "API 키 형식 오류",
+        E::OutcomeUnknown => "API 키 저장 결과를 확인할 수 없습니다",
+        E::Cancelled => "API 키 저장이 취소되었습니다",
+        _ => "OS 자격 증명 저장소를 사용할 수 없습니다",
+    }.into()
+}
+
+const NO_KEY: &str = "이 프로바이더는 키를 쓰지 않습니다";
+
+fn forget_key(name: &str) -> Result<()> {
+    settings::key_delete(name).map_err(key_error)
+}
+
+async fn settings_request(caller: Webview, document: u64, request: SettingsRequest) -> Result<Value> {
+    match request {
+        SettingsRequest::Load => settings_blocking(&caller, document, settings_view).await,
+        SettingsRequest::SaveProvider(draft) => {
+            let app = caller.app_handle().clone();
+            settings_blocking(&caller, document, move |directory| {
+                if let Some(id) = draft.id.clone() {
+                    app.state::<agent::State>().update_identity(&id, || {
+                        let previous = provider(directory, &id)?;
+                        let changed = destination_changed(&previous, &draft)?;
+                        settings::save_provider(directory, draft, key_saved, forget_key)?;
+                        Ok(changed)
+                    })?;
+                } else { settings::save_provider(directory, draft, key_saved, forget_key)?; }
+                settings_view(directory)
+            }).await
+        }
+        SettingsRequest::DeleteProvider(request) => {
+            let app = caller.app_handle().clone();
+            settings_blocking(&caller, document, move |directory| {
+                app.state::<agent::State>().update_identity(&request.provider_id, || {
+                    settings::delete_provider(directory, &request.provider_id).map(|()| true)
+                })?;
+                settings_view(directory)
+            }).await
+        }
+        SettingsRequest::SetKey(KeyRequest { provider_id, remove: true }) => {
+            let app = caller.app_handle().clone();
+            settings_blocking(&caller, document, move |directory| {
+                app.state::<agent::State>().update_identity(&provider_id, || settings::modify(directory, |state| {
+                    let saved = state.providers.iter().find(|saved| saved.id == provider_id).ok_or(settings::MISSING)?;
+                    let name = saved.key_name().ok_or(NO_KEY)?;
+                    if !key_saved(&name)? { return Ok(false); }
+                    forget_key(&name)?;
+                    Ok(true)
+                }))?;
+                settings_view(directory)
+            }).await
+        }
+        SettingsRequest::SetKey(KeyRequest { provider_id, remove: false }) => {
+            let id = provider_id.clone();
+            let (name, shown) = settings_blocking(&caller, document, move |directory| {
+                let provider = provider(directory, &id)?;
+                let name = provider.key_name().ok_or(NO_KEY)?;
+                settings::check_url(&provider.base_url, true)?;
+                Ok((name, format!("{} · {}", provider.name, provider.base_url)))
+            }).await?;
+            set_key(&caller, document, provider_id, name, shown).await
+        }
+        SettingsRequest::Models(request) => {
+            let (saved, key) = settings_blocking(&caller, document, move |directory| {
+                let saved = provider(directory, &request.provider_id)?;
+                let key = match saved.key_name().map(|name| settings::key_read(&name)) {
+                    None | Some(Err(crate::storage::compatible::KeyAccessError::Missing)) => None,
+                    Some(Ok(key)) => Some(key),
+                    Some(Err(error)) => return Err(key_error(error)),
+                };
+                Ok((saved, key))
+            }).await?;
+            let models = providers::models(&providers::Endpoint::new(&saved, key)?).await?;
+            settings_blocking(&caller, document, move |directory| {
+                settings::merge_models(directory, &saved, models)?;
+                settings_view(directory)
+            }).await
+        }
+        SettingsRequest::SaveModel(request) => settings_blocking(&caller, document, move |directory| {
+            settings::save_model(directory, &request.provider_id, &request.model, request.context_window)?;
+            settings_view(directory)
+        }).await,
+        SettingsRequest::Select(request) => settings_blocking(&caller, document, move |directory| {
+            settings::select(directory, request.selected)?;
+            settings_view(directory)
+        }).await,
+    }
+}
+
+/// 네이티브 입력 창으로 키를 받아 저장한다. 창이 열린 동안 프로바이더의 종류나 주소가 바뀌었으면 저장하지 않는다.
+#[cfg(any(windows, target_os = "linux"))]
+async fn set_key(caller: &Webview, document: u64, provider_id: String, name: String, shown: String) -> Result<Value> {
+    let Some(mut key) = crate::secrets::prompt(caller, &settings::PROMPT, shown).await? else {
+        return settings_blocking(caller, document, settings_view).await;
+    };
+    let app = caller.app_handle().clone();
+    settings_blocking(caller, document, move |directory| {
+        app.state::<agent::State>().update_identity(&provider_id, || settings::modify(directory, |state| {
+            let current = state.providers.iter().find(|saved| saved.id == provider_id).ok_or(settings::MISSING)?;
+            if current.key_name().as_deref() != Some(name.as_str()) {
+                return Err("프로바이더 설정이 바뀌었습니다".into());
+            }
+            settings::check_url(&current.base_url, true)?;
+            match settings::key_read(&name) {
+                Ok(old) if old.as_bytes() == key.as_slice() => return Ok(false),
+                Ok(_) | Err(crate::storage::compatible::KeyAccessError::Missing) => (),
+                Err(e) => return Err(key_error(e)),
+            }
+            settings::key_replace(&name, &mut key).map_err(key_error)?;
+            Ok(true)
+        }))?;
+        settings_view(directory)
+    }).await
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+async fn set_key(_: &Webview, _: u64, _: String, _: String, _: String) -> Result<Value> {
+    Err("이 OS에서는 API 키를 저장할 수 없습니다".into())
 }

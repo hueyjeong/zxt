@@ -573,7 +573,7 @@ pub(super) fn request_failure<E: ProvideErrorMetadata + StdError + 'static>(
 pub(super) mod settings;
 
 #[path = "compatible/keyring/mod.rs"]
-pub(super) mod keyring;
+pub(crate) mod keyring;
 
 #[cfg(test)]
 #[path = "compatible/tests.rs"]

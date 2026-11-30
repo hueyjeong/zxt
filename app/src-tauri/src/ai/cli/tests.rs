@@ -29,6 +29,8 @@ impl Requests for State {
         self.reviews.fetch_add(1, Ordering::Relaxed);
         Ok("review-1".into())
     }
+
+    fn show(&self) -> Result<(), Rejected> { Ok(()) }
 }
 
 #[tokio::test]
@@ -146,6 +148,7 @@ fn register_rejects_unsupported_ssh_settings_before_save() {
     for (field, value, error) in [
         ("transport", json!({"kind": "ssm", "profile": "dev", "region": "ap-northeast-2", "instanceId": "i-0123456789abcdef0"}), Error::SshOverSsmUnavailable),
         ("auth", json!({"kind": "storedPassword", "itemId": "vault-item"}), Error::StoredSshPasswordUnavailable),
+        ("auth", json!({"kind": "savedPassword"}), Error::StoredSshPasswordUnavailable),
     ] {
         let mut input = connections::tests::ssh_draft(root.path());
         input["target"]["ssh"][field] = value;
@@ -270,6 +273,7 @@ async fn actual_json_overflow_rejects_before_connect_and_returns_a_wire_error() 
             Ok(vec![Alias { id: "a".into(), display_name: "한".repeat(MAX_FRAME / 2), method: "local".into(), generation: "1".into() }])
         }
         fn request_review(&self, _: Proposal, _: Instant) -> Result<String, Rejected> { Err(Rejected) }
+        fn show(&self) -> Result<(), Rejected> { Err(Rejected) }
     }
     let listener = Listener::bind(&endpoint).unwrap();
     let service = tokio::spawn(serve(listener, Oversized, deny_edit));
@@ -345,4 +349,64 @@ fn cli_register_accepts_v1_and_v2_drafts() {
     future["version"] = serde_json::json!(3);
     assert_eq!(parse("register", future.to_string().as_bytes()).err(), Some(Error::InvalidRequest));
     assert_eq!(connections::ai_aliases(&root.path().join("config")).unwrap().len(), 2);
+}
+
+struct Shown(Arc<AtomicU64>);
+
+impl Requests for Shown {
+    fn list(&self) -> Result<Vec<Alias>, Rejected> { Err(Rejected) }
+    fn request_review(&self, _: Proposal, _: Instant) -> Result<String, Rejected> { Err(Rejected) }
+    fn show(&self) -> Result<(), Rejected> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct NoMainWindow;
+
+impl Requests for NoMainWindow {
+    fn list(&self) -> Result<Vec<Alias>, Rejected> { Err(Rejected) }
+    fn request_review(&self, _: Proposal, _: Instant) -> Result<String, Rejected> { Err(Rejected) }
+    fn show(&self) -> Result<(), Rejected> { Err(Rejected) }
+}
+
+fn claim_service(name: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[tokio::test]
+async fn a_second_instance_asks_the_running_one_to_show_and_exits() {
+    let service = claim_service("claim-show");
+    let Startup::Continue(Some(listener)) = claim(&service).await else { panic!("첫 인스턴스가 소켓을 차지해야 합니다") };
+    let shows = Arc::new(AtomicU64::new(0));
+    let server = tokio::spawn(serve(listener, Shown(Arc::clone(&shows)), deny_edit));
+    assert!(matches!(claim(&service).await, Startup::Exit));
+    assert_eq!(shows.load(Ordering::Relaxed), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn show_fails_without_a_main_window_and_startup_continues() {
+    let service = claim_service("claim-no-window");
+    let Startup::Continue(Some(listener)) = claim(&service).await else { panic!("첫 인스턴스가 소켓을 차지해야 합니다") };
+    let server = tokio::spawn(serve(listener, NoMainWindow, deny_edit));
+    let endpoint = Endpoint::for_service(&service).unwrap();
+    assert_eq!(exchange(&endpoint, &Outbound::Show).await, Err(Error::Rejected));
+    let started = claim_with(&service, async { false }, std::time::Duration::from_millis(1), 3).await;
+    assert!(matches!(started, Startup::Continue(None)));
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_failed_show_retries_bind_until_the_old_instance_ends() {
+    let service = claim_service("claim-retry");
+    let Startup::Continue(Some(listener)) = claim(&service).await else { panic!("첫 인스턴스가 소켓을 차지해야 합니다") };
+    let old = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(listener);
+    });
+    let started = claim_with(&service, async { false }, std::time::Duration::from_millis(20), 50).await;
+    assert!(matches!(started, Startup::Continue(Some(_))));
+    old.await.unwrap();
 }

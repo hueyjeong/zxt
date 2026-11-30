@@ -10,6 +10,7 @@
     "allow-connection-test-wait",
     "allow-register-saved-ssh-host",
     "allow-trust-saved-ssh-host",
+    "allow-connection-pick-key-file",
     "allow-connection-test-cancel",
     "allow-connection-save",
     "allow-connection-group-save",
@@ -17,12 +18,21 @@
     "allow-connection-target-delete",
     "allow-connection-target-save",
     "allow-connection-capabilities",
+    "allow-connection-password-state",
+    "allow-connection-password-set",
+    "allow-connection-password-delete",
     "allow-connections-load",
     "allow-ssm-discovery",
     "allow-tunnel-tab-open",
     "allow-tunnel-start",
     "allow-tunnel-status",
     "allow-tunnel-share",
-    "allow-tunnel-tab-close"
+    "allow-tunnel-tab-close",
+    "allow-tunnel-saved-list",
+    "allow-tunnel-saved-save",
+    "allow-tunnel-saved-delete",
+    "allow-tunnel-saved-start",
+    "allow-tunnel-saved-stop",
+    "allow-tunnel-saved-autostart"
   ]
 }

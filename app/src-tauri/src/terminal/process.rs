@@ -37,7 +37,7 @@ struct Flow {
     editor_cancel: Option<CancellationToken>,
     editor_start: Option<tokio::sync::oneshot::Sender<()>>,
     editor_startup: Option<Startup>,
-    #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     stored: Option<CancellationToken>,
     #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
     elevation: Option<CancellationToken>,
@@ -396,7 +396,7 @@ impl Session {
                 #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
                 RemoteElevated(crate::elevation::remote::Launch),
             }
-            #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+            #[cfg(any(windows, target_os = "linux"))]
             let mut stored_exchange = None;
             #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
             let mut elevation_exchange = None;
@@ -459,7 +459,7 @@ impl Session {
                     match launch.spawn(&*pair.slave) {
                         Ok(spawn) => {
                             ssh_plan = Some(spawn.plan);
-                            #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+                            #[cfg(any(windows, target_os = "linux"))]
                             {
                                 stored_exchange = spawn.stored;
                             }
@@ -534,7 +534,7 @@ impl Session {
                         cancel: CancellationToken::new(),
                         workers: None,
                     });
-                    #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if let Some(exchange) = stored_exchange.take() {
                         let cancel = CancellationToken::new();
                         flow.stored = Some(cancel.clone());
@@ -1085,7 +1085,7 @@ impl Session {
         if let Some(cancel) = &self.cancel { cancel.cancel(); }
         if let Some(sftp) = &flow.sftp { sftp.cancel.cancel(); }
         if let Some(cancel) = &flow.editor_cancel { cancel.cancel(); }
-        #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(cancel) = flow.stored.take() { cancel.cancel(); }
         #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
         if let Some(cancel) = flow.elevation.take() { cancel.cancel(); }
@@ -1307,7 +1307,7 @@ fn control_input_is_dedicated_and_checks_deadline_before_writing() {
     assert!(!control.connected());
 }
 
-#[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 fn watch_stored(
     mut exchange: crate::local_auth::Exchange,
     cancel: CancellationToken,
@@ -1382,7 +1382,7 @@ fn remote_bridge_loss_keeps_a_normal_exit_code() {
     assert!(matches!(remote_final(Some(Event::Exited(0)), &known), Some(Event::Exited(0))));
 }
 
-#[cfg(all(test, feature = "stored-auth", any(windows, target_os = "linux")))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 #[test]
 fn closing_tab_cancels_stored_auth() {
     let cancel = CancellationToken::new();
@@ -1405,7 +1405,7 @@ fn ssh_over_ssm_tab_keeps_a_cancel_token_without_becoming_an_ssm_shell() {
     assert!(!local.defers_start() && !local.is_ssm());
 }
 
-#[cfg(all(test, feature = "stored-auth", any(windows, target_os = "linux")))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 #[test]
 fn stored_exchange_failure_is_reported_as_notice() {
     let reported = Arc::new(Mutex::new(Vec::new()));

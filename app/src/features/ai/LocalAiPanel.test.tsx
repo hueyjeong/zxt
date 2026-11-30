@@ -4,10 +4,78 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LocalAiPanel } from "./LocalAiPanel";
 import type { SessionSelectionCandidate, SessionSelectionSnapshot } from "./SessionSelection";
+import { settingsIpc } from "./settingsIpc";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke, Channel: class {} }));
+vi.mock("./settingsIpc", () => ({ settingsIpc: {
+  load: vi.fn(async () => ({ providers: [], selected: null })), selectModel: vi.fn(async () => ({})),
+} }));
 
+
+it("등록한 외부 모델에 이번 질문만 보내고 전송 중 요청 ID로 취소한다", async () => {
+  vi.mocked(settingsIpc.load).mockResolvedValueOnce({ selected: null, providers: [{ id: "ext", name: "업무용", kind: "openai", baseUrl: "https://api.openai.com", keySaved: true, models: [{ id: "test", contextWindow: 128000 }] }] });
+  const pending = Promise.withResolvers<string>();
+  invoke.mockImplementation(async (command) => {
+    if (command === "ai_agent_send") return pending.promise;
+    if (command === "ai_models") return ["local"];
+    if (command === "ai_policy") return false;
+    return [];
+  });
+  await render();
+  await chooseModel(1);
+  expect(settingsIpc.selectModel).toHaveBeenCalledWith({ providerId: "ext", model: "test" });
+  const draft = host.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, "명령 추천");
+    draft.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  });
+  await act(async () => button("전송")!.click());
+  const [, request] = invoke.mock.calls.find(([cmd]) => cmd === "ai_agent_send")!;
+  expect(request).toEqual({ conversationId: expect.any(Number), requestId: expect.any(Number), providerId: "ext", model: "test", text: "명령 추천", onEvent: expect.anything() });
+  await act(async () => button("대화 요청 취소")!.click());
+  expect(invoke).toHaveBeenCalledWith("ai_agent_cancel", { conversationId: request.conversationId, requestId: request.requestId });
+  await act(async () => pending.reject("취소됨"));
+  expect(draft.value).toBe("명령 추천");
+});
+
+it.each(["kind", "baseUrl", "key", "window", "other"] as const)("설정 갱신(%s)은 폐기된 현재 대화만 초기화한다", async (field) => {
+  const provider = { id: "ext", name: "업무용", kind: "compatible" as const, baseUrl: "https://one.example", keySaved: false, models: [{ id: "test", contextWindow: 8192 }] };
+  const selected = { providerId: "ext", model: "test" };
+  vi.mocked(settingsIpc.load).mockResolvedValueOnce({ providers: [provider], selected }).mockImplementationOnce(async () => {
+    const [, request] = invoke.mock.calls.find(([cmd]) => cmd === "ai_agent_send")!;
+    return { providers: [{ ...provider, ...(field === "kind" ? { kind: "openai" as const } : field === "baseUrl" ? { baseUrl: "https://two.example" } :
+      field === "window" ? { models: [{ id: "test", contextWindow: 16384 }] } : {}) }], selected,
+      retiredConversationId: field === "window" ? undefined : field === "other" ? request.conversationId + 100 : request.conversationId };
+  });
+  invoke.mockImplementation(async (command, request) => {
+    if (command === "ai_agent_send") {
+      request.onEvent.onmessage({ kind: "usage", used: 7000, window: 8192 });
+      return "답변";
+    }
+    if (command === "ai_policy") return false;
+    return [];
+  });
+  await render();
+  async function send(text: string) {
+    const draft = host.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, text);
+      draft.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    });
+    await act(async () => button("전송")!.click());
+  }
+  await send("이전 질문");
+  expect(button("컨텍스트 85%")).toBeDefined();
+  await act(async () => button("모델 및 대상 새로고침")!.click());
+  const retained = field === "window" || field === "other";
+  expect(button(`컨텍스트 ${retained ? (field === "window" ? 42 : 85) : 0}%`)).toBeDefined();
+  expect(host.querySelector('[role="log"]')?.textContent?.includes("이전 질문")).toBe(retained);
+  await send("새 질문");
+  const requests = invoke.mock.calls.filter(([cmd]) => cmd === "ai_agent_send").map(([, req]) => req);
+  expect(requests[1].conversationId === requests[0].conversationId).toBe(retained);
+  expect(requests[1]).toMatchObject({ providerId: "ext", model: "test", text: "새 질문" });
+});
 const target = { targetId: "work", generation: "9007199254740993" };
 let host: HTMLDivElement;
 let root: Root;
@@ -70,7 +138,7 @@ it("passes the exact saved generation through selection and keeps decisions sepa
     if (command === "ai_select") return selected.promise;
     if (command === "ai_propose") return { id: "7", target, kind: "reviewable", node: "내 PC", displayCommand: "uptime", interpretation: "가동 시간" };
     if (command === "ai_decide") return "cancelled";
-    if (command === "ai_chat") return { kind: "error", message: "선택한 로컬 Ollama 모델이 설치되어 있지 않습니다." };
+    if (command === "ai_agent_send") throw "선택한 로컬 Ollama 모델이 설치되어 있지 않습니다.";
     throw new Error(command);
   });
   await render();
@@ -90,7 +158,7 @@ it("passes the exact saved generation through selection and keeps decisions sepa
     draft.dispatchEvent(new InputEvent("input", { bubbles: true }));
   });
   await act(async () => button("전송")?.click());
-  expect(invoke).toHaveBeenCalledWith("ai_chat", { model: "fixture:latest", messages: [{ role: "user", content: "채팅 질문" }] });
+  expect(invoke).toHaveBeenCalledWith("ai_agent_send", { model: "fixture:latest", providerId: null, conversationId: expect.any(Number), requestId: expect.any(Number), text: "채팅 질문", onEvent: expect.anything() });
   expect(draft.value).toBe("채팅 질문");
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("설치되어 있지 않습니다");
 });
@@ -116,7 +184,7 @@ it("모델 조회 실패 중에도 작성 폼과 포커스를 유지하고 새�
   await act(async () => { failure.reject("설치된 로컬 모델 없음"); });
   expect(host.querySelector('[role="alert"]')?.textContent).toBe("설치된 로컬 모델 없음");
   expect(chip("모델")?.getAttribute("aria-label")).toBe("모델: 없음");
-  expect(chip("모델")?.disabled).toBe(true);
+  expect(chip("모델")?.disabled).toBe(false);
   expect(host.querySelector("textarea")).toBe(draft);
   expect(document.activeElement).toBe(draft);
   expect(draft.value).toBe("보존할 초안");

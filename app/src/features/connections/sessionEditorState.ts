@@ -1,5 +1,5 @@
 import type { SsmTarget } from "../ssm/ssm";
-import type { ConnectionEditError } from "./connectionIpc";
+import type { ConnectionEditError, PasswordIdentity } from "./connectionIpc";
 import { createConnectionTest, type TestState, type TestStatus } from "./connectionTest";
 import {
   completeDesktop, completeS3, completeSsh, desktopHostUsed, desktopPorts, fingerprintValid, hostAddress, portValid, rdpHost,
@@ -56,6 +56,21 @@ export function shownFields(target: EditorTarget): readonly string[] {
 export function testSupported(target: EditorTarget) {
   return target.defaultMethod !== "rdp" && target.defaultMethod !== "vnc"
     && !(target.defaultMethod === "ssh" && target.ssh.auth?.kind === "storedPassword");
+}
+
+/** 저장 비밀번호 항목이 묶이는 접속 신원이다. 호스트·포트·계정이 완성되지 않았으면 null이다. */
+export function passwordIdentity(targetId: string, ssh: Pick<SshInput, "host" | "port" | "account">): PasswordIdentity | null {
+  return targetId && ssh.host.trim() && ssh.account.trim() && portValid(ssh.port)
+    ? { targetId, host: ssh.host, port: Number(ssh.port), account: ssh.account } : null;
+}
+
+export const identityKey = ({ targetId, host, port, account }: PasswordIdentity) => JSON.stringify([targetId, host, port, account]);
+
+/** 창을 닫을 때 남길 접속 신원이다. 저장했으면 저장한 초안, 취소했으면 원래 세션의 신원이며 비밀번호 인증일 때만 있다. */
+export function keptPassword(target: EditorTarget | SavedTarget | undefined): string | null {
+  if (target?.defaultMethod !== "ssh" || target.ssh.auth?.kind !== "savedPassword") return null;
+  const identity = passwordIdentity(target.id, { ...target.ssh, port: String(target.ssh.port) });
+  return identity && identityKey(identity);
 }
 
 const required: FieldError = { text: "필수 입력", required: true };
@@ -146,7 +161,7 @@ function serverFieldText(field: string) {
   if (/port$/i.test(field)) return "포트 형식 오류";
   if (/host$/i.test(field)) return "호스트 형식 오류";
   if (field === "ssh.hostKeyFingerprint") return "지문 형식 오류";
-  if (field === "local.startDirectory") return "경로 형식 오류";
+  if (field === "local.startDirectory" || field === "ssh.auth.keyPath") return "경로 형식 오류";
   return "입력 오류";
 }
 

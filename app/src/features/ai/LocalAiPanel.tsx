@@ -1,16 +1,23 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { AiPanel } from "./AiPanel";
-import { executionActive, type AiPanelProps, type ChatReply, type DecisionRecord, type ExecutionApproval, type ExecutionStatus, type Proposal, type ProposalTarget, type RecordedDecision, type TargetRef } from "./contracts";
+import { executionActive, type AgentEvent, type AiPanelProps, type DecisionRecord, type ExecutionApproval, type ExecutionStatus, type ModelOption, type Proposal, type ProposalTarget, type RecordedDecision, type TargetRef } from "./contracts";
+import { settingsIpc } from "./settingsIpc";
 import type { SessionSelectionProps, SessionSelectionSnapshot } from "./SessionSelection";
 
-const sendChat: AiPanelProps["onSendChat"] = async (request) => {
-  try {
-    return await invoke<ChatReply>("ai_chat", request);
-  } catch (error) {
-    return { kind: "error", message: String(error) };
-  }
+function channel(receive: (event: AgentEvent) => void) {
+  const events = new Channel<AgentEvent>();
+  events.onmessage = receive;
+  return events;
+}
+
+const sendChat: AiPanelProps["onSendChat"] = async (request, receive) => {
+  const content = await invoke<string>("ai_agent_send", { ...request, onEvent: channel(receive) });
+  return { kind: "reply", content };
 };
+const compact: NonNullable<AiPanelProps["onCompact"]> = (request, receive) => invoke("ai_agent_compact", { ...request, onEvent: channel(receive) });
+const cancel: NonNullable<AiPanelProps["onCancel"]> = (conversationId, requestId) => invoke("ai_agent_cancel", { conversationId, requestId });
+const reset: NonNullable<AiPanelProps["onReset"]> = (conversationId) => invoke("ai_agent_reset", { conversationId });
 
 let nextRequestId = 0;
 
@@ -20,12 +27,17 @@ const sessionActions: SessionSelectionProps["actions"] = {
   clear: (selectionId) => invoke("ai_session_clear", { selectionId }),
 };
 
-export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = false }: {
+export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = false, readScreen }: {
+  readScreen?: AiPanelProps["readScreen"];
   profilesVersion: number;
   sessionCandidates?: SessionSelectionProps["candidates"];
   focused?: boolean;
 }) {
   const [models, setModels] = useState<readonly string[]>([]);
+  const [options, setOptions] = useState(new Map<string, ModelOption>());
+  const [defaultModel, setDefaultModel] = useState<string>();
+  const [retiredConversationId, setRetiredConversationId] = useState<number>();
+  const [settingsError, setSettingsError] = useState("");
   const [history, setHistory] = useState<readonly DecisionRecord[]>([]);
   const [policyVersion, setPolicyVersion] = useState(0);
   const historyRequest = useRef(0);
@@ -51,6 +63,23 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
     });
     return () => { current = false; };
   }, []);
+
+  useEffect(() => {
+    let current = true;
+    void settingsIpc.load().then(({ providers, selected, retiredConversationId }) => {
+      if (!current) return;
+      setRetiredConversationId(retiredConversationId);
+      const next = new Map<string, ModelOption>();
+      for (const provider of providers) for (const model of provider.models) {
+        next.set(JSON.stringify([provider.id, model.id]), { providerId: provider.id, model: model.id, contextWindow: model.contextWindow,
+          label: `${provider.name} · ${model.id}`, ollama: provider.kind === "ollama" });
+      }
+      setOptions(next);
+      setDefaultModel(selected ? JSON.stringify([selected.providerId, selected.model]) : undefined);
+      setSettingsError("");
+    }).catch((error) => { if (current) { setSettingsError(String(error)); setOptions(new Map()); setDefaultModel(undefined); } });
+    return () => { current = false; };
+  }, [retry]);
 
   useEffect(() => {
     let current = true;
@@ -211,13 +240,19 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
     }
   }
 
-  return <AiPanel models={models} targets={targets} proposals={cliCard ? [cliCard] : []} onSelectTarget={select}
+  return <AiPanel models={[...models, ...options.keys()]} modelOptions={options} defaultModel={defaultModel} readScreen={readScreen}
+    retiredConversationId={retiredConversationId}
+    onChooseModel={(key) => {
+      const option = options.get(key);
+      void settingsIpc.selectModel(option ? { providerId: option.providerId, model: option.model } : null).catch((error) => setSettingsError(String(error)));
+    }}
+    targets={targets} proposals={cliCard ? [cliCard] : []} onSelectTarget={select}
     history={history} policyVersion={policyVersion} onReadDecision={readDecision}
     onOpenCliReview={openCliReview}
     sessionSelection={sessionCandidates && { candidates: sessionCandidates, visible: !focused, actions: sessionActions }}
     policy={blocked === undefined ? undefined : { blocked, saving: savingPolicy, onChange: (next) => void updatePolicy(next) }}
     policyStatus={policyError ? <p role="alert">{policyError}</p> : savingPolicy ? <p role="status">설정 저장 중</p> : undefined}
-    modelError={modelError} targetError={targetError} onRefresh={() => setRetry((value) => value + 1)}
+    modelError={[options.size ? "" : modelError, settingsError].filter(Boolean).join(" · ")} targetError={targetError} onRefresh={() => setRetry((value) => value + 1)}
     execution={execution} onExecuteProposal={executeProposal} onStopExecution={stopExecution}
-    onSendChat={sendChat} onRequestProposal={propose} onDecideProposal={decide} />;
+    onSendChat={sendChat} onCompact={compact} onCancel={cancel} onReset={reset} onRequestProposal={propose} onDecideProposal={decide} />;
 }

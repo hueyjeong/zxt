@@ -20,6 +20,15 @@ const START: &str = "tunnel_start";
 const STATUS: &str = "tunnel_status";
 const SHARE: &str = "tunnel_share";
 const CLOSE: &str = "tunnel_tab_close";
+const SAVED_LIST: &str = "tunnel_saved_list";
+const SAVED_SAVE: &str = "tunnel_saved_save";
+const SAVED_DELETE: &str = "tunnel_saved_delete";
+const SAVED_START: &str = "tunnel_saved_start";
+const SAVED_STOP: &str = "tunnel_saved_stop";
+const SAVED_AUTOSTART: &str = "tunnel_saved_autostart";
+const SAVED_MISSING: &str = "저장된 터널을 찾을 수 없습니다";
+const SAVED_RUNNING: &str = "실행 중에는 수정할 수 없습니다";
+const SAVED_ROUTE: &str = "저장된 직접 SSH 또는 SSM 대상이 필요합니다";
 const STALE: &str = "터널 탭이 닫혔습니다";
 const CLOSING: &str = "창을 닫는 중입니다";
 const APPROVAL_PENDING: &str = "열려 있는 SSH 터널 승인 창을 먼저 닫으세요";
@@ -37,6 +46,16 @@ struct Document {
     tabs: HashMap<String, Tab>,
     entries: HashMap<TunnelId, Entry>,
     tunnels: Tunnels<Forward>,
+    /// 저장 터널이 이 문서에서 시작하지 못한 이유다.
+    saved: HashMap<String, SavedEnd>,
+    autostarted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SavedEnd {
+    Approval,
+    Missing,
+    Failed(String),
 }
 
 impl Document {
@@ -147,6 +166,50 @@ pub(crate) fn route_title(saved: &SavedRoute) -> String {
         SavedRoute::Ssh((_, ssh)) => format!("SSH 터널: {}@[{}]:{}", ssh.account, ssh.host, ssh.port),
         SavedRoute::Ssm(ssm) => format!("SSM 터널: {} · {} · {}", ssm.target.profile, ssm.target.region, ssm.target.instance_id),
     }
+}
+
+fn ssh_endpoint(ssh: &Ssh) -> String {
+    let host = &ssh.host;
+    let host_port = if host.contains(':') { format!("[{host}]:{}", ssh.port) } else { format!("{host}:{}", ssh.port) };
+    format!("{}@{host_port}", ssh.account)
+}
+
+fn random_id() -> Result<String, getrandom::Error> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce)?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(nonce)))
+}
+
+fn saved_handle(id: &str) -> String { format!("saved:{id}") }
+
+/// SSM은 노드 자신의 포트면 `AWS-StartPortForwardingSession`, 그 밖의 호스트면 `...ToRemoteHost`를 쓴다.
+fn ssm_host(host: &str) -> Option<String> {
+    (!(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))).then(|| host.into())
+}
+
+/// 저장 터널의 전달 요청이다. SSH는 `-L` 고정, 수신 주소는 127.0.0.1이다.
+fn saved_request(saved: &super::saved::Saved, route: &SavedRoute) -> Result<PortRequest, String> {
+    let (listen, port) = (saved.local_port, saved.remote_port);
+    match route {
+        SavedRoute::Ssh((_, ssh)) => {
+            if !matches!(ssh.transport, SshTransport::Direct {}) { return Err("SSH-over-SSM 전달을 사용할 수 없습니다".into()); }
+            if !matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. } | SshAuth::SavedPassword {}) {
+                return Err(super::ssh::AUTH_REQUIRED.into());
+            }
+            Ok(PortRequest::Local { listen, host: saved.host.clone(), port, protocol: None })
+        }
+        SavedRoute::Ssm(ssm) if ssm.desktop.is_none() => Ok(PortRequest::Ssm { listen, port, host: ssm_host(&saved.host), protocol: None }),
+        SavedRoute::Ssm(_) => Err(SAVED_ROUTE.into()),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedStatus {
+    #[serde(flatten)]
+    saved: super::saved::Saved,
+    state: &'static str,
+    error: Option<String>,
 }
 
 struct Entry {
@@ -453,6 +516,8 @@ impl TunnelTabs {
         doc.close_request = None;
         doc.tabs.clear();
         doc.entries.clear();
+        doc.saved.clear();
+        doc.autostarted = false;
         doc.tunnels.revoke_desktops();
         let mut old = std::mem::take(&mut doc.tunnels);
         drop(doc);
@@ -479,11 +544,13 @@ impl TunnelTabs {
         if label.is_empty() || label.len() > 256 || label.chars().any(char::is_control) { return Err("터널 탭 이름이 올바르지 않습니다".into()); }
         let saved = Arc::new(with_saved_route(directory, &target, |saved| saved)?
             .ok_or("저장된 SSH 또는 SSM 대상이 필요합니다")?);
+        self.open_as(epoch, random_id().map_err(|_| "터널 탭 ID를 발급할 수 없습니다")?, target, saved, label)
+    }
+
+    /// 저장 터널은 `saved:<id>` 합성 탭으로 등록해 탭 수 상한과 문서 수명을 다른 터널 탭과 함께 쓴다.
+    fn open_as(&self, epoch: u64, handle: String, target: String, saved: Arc<SavedRoute>, label: String) -> Result<String, String> {
         let mut doc = self.writable_document(epoch)?;
         if doc.tabs.len() >= LIMIT { return Err("열 수 있는 터널 탭 수를 초과했습니다".into()); }
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|_| "터널 탭 ID를 발급할 수 없습니다")?;
-        let handle = format!("{:032x}", u128::from_ne_bytes(nonce));
         let owner = doc.tunnels.open_tab(&epoch.to_string(), &handle).ok_or(STALE)?;
         doc.tabs.insert(handle.clone(), Tab { owner, target, saved, label, ids: Vec::new() });
         Ok(handle)
@@ -513,13 +580,11 @@ impl TunnelTabs {
         let (_, ssh) = approved;
         if !matches!(ssh.transport, SshTransport::Direct {}) { return Err("SSH-over-SSM 전달을 사용할 수 없습니다".into()); }
         let (route, policy, protocol) = request.ssh(target)?;
-        if !matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. }) {
-            return Err("SSH 전달에는 Agent 또는 비대화형 키 인증이 필요합니다".into());
+        if !matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. } | SshAuth::SavedPassword {}) {
+            return Err(super::ssh::AUTH_REQUIRED.into());
         }
         SshPlan::new(&route, &route, policy).map_err(|error| format!("SSH 전달 설정: {error:?}"))?;
-        let host = &ssh.host;
-        let host_port = if host.contains(':') { format!("[{host}]:{}", ssh.port) } else { format!("{host}:{}", ssh.port) };
-        let endpoint = format!("{}@{host_port}", ssh.account);
+        let endpoint = ssh_endpoint(ssh);
         let policy_label = match policy {
             SshServerPolicy::FixedLocal => "",
             SshServerPolicy::ExactRemoteLoopback => "\n승인 전 서버 설정 확인: GatewayPorts no 또는 clientspecified, PermitListen에 표시된 루프백 수신 허용",
@@ -721,6 +786,174 @@ impl TunnelTabs {
     }
 }
 
+/// 상태 문구에는 포트 충돌을 짧게 보인다.
+// shortcut: 전달 계층의 충돌 문구를 문자열로 알아본다. 충돌 종류를 상태 값으로 넘기게 되면 그 값으로 바꾼다.
+fn saved_error(reason: &str) -> String {
+    if reason.contains("수신 주소 사용 중") { "포트 사용 중".into() } else { reason.into() }
+}
+
+/// 저장할 때 띄우는 승인 창의 본문이다. SSH 서버 키가 등록되지 않았으면 `trust` 창으로 먼저 고정한다.
+fn describe_saved(directory: &Path, saved: &super::saved::Saved, route: &SavedRoute,
+                  trust: Option<&crate::ssh::host_trust::Confirm>) -> Result<String, String> {
+    let listen = std::net::SocketAddr::from(([127, 0, 0, 1], saved.local_port));
+    match route {
+        SavedRoute::Ssh((_, ssh)) => {
+            let forward = Route::SshLocal { server: saved.target_id.clone(), listen,
+                destination: Destination { host: saved.host.clone(), port: saved.remote_port } };
+            SshPlan::new(&forward, &forward, SshServerPolicy::FixedLocal).map_err(|error| format!("SSH 전달 설정: {error:?}"))?;
+            let fingerprint = crate::ssh::host_trust::trusted(directory, ssh, crate::ssh::host_trust::Via::Direct,
+                &crate::ssh::host_trust::keyscan, trust, &CancellationToken::new())?;
+            Ok(format!("{}\n{fingerprint}\n{}", ssh_endpoint(ssh), route_label(&forward)))
+        }
+        SavedRoute::Ssm(ssm) => {
+            let forward = Route::Ssm { listen, node: ssm.target.instance_id.clone(), port: saved.remote_port, host: ssm_host(&saved.host) };
+            let plan = ForwardPlan::new(&forward, &ssm.target)?;
+            Ok(format!("{}\n문서: {}\n매개변수: {}\n{}", describe_route(route, directory), plan.document(), plan.parameters(), route_label(&forward)))
+        }
+    }
+}
+
+impl TunnelTabs {
+    /// 저장 터널의 합성 탭에 시작 중이거나 수신 중인 터널이 있는지 본다.
+    fn saved_running(&self, epoch: u64, id: &str) -> Result<bool, String> {
+        let mut doc = self.document(epoch)?;
+        let Document { tabs, tunnels, .. } = &mut *doc;
+        let Some(tab) = tabs.get(&saved_handle(id)) else { return Ok(false) };
+        Ok(tab.ids.iter().any(|id| tunnels.observe(*id, &tab.owner)
+            .is_some_and(|view| matches!(view.state, State::Starting | State::Ready))))
+    }
+
+    fn saved_list(&self, epoch: u64, directory: &Path) -> Result<Vec<SavedStatus>, String> {
+        let list = super::saved::load(directory)?;
+        let mut doc = self.document(epoch)?;
+        let Document { tabs, tunnels, saved: ends, .. } = &mut *doc;
+        Ok(list.into_iter().map(|saved| {
+            let view = tabs.get(&saved_handle(&saved.id))
+                .and_then(|tab| tab.ids.last().and_then(|id| tunnels.observe(*id, &tab.owner)));
+            let (state, error) = match (view.map(|view| view.state), ends.get(&saved.id)) {
+                (Some(State::Starting), _) => ("starting", None),
+                (Some(State::Ready), _) => ("ready", None),
+                (Some(State::Failed(end) | State::Disconnected(end)), _) => ("failed", Some(saved_error(&end.reason))),
+                (None, Some(SavedEnd::Approval)) => ("approval", None),
+                (None, Some(SavedEnd::Missing)) => ("missing", None),
+                (None, Some(SavedEnd::Failed(error))) => ("failed", Some(saved_error(error))),
+                (None, None) => ("stopped", None),
+            };
+            SavedStatus { saved, state, error }
+        }).collect())
+    }
+
+    /// 지문이 저장할 때 승인한 값과 같을 때만 확인 창 없이 시작한다. 다르면 시작하지 않고 `승인 필요`로 둔다.
+    fn start_saved(&self, epoch: u64, directory: &Path, saved: &super::saved::Saved) -> Result<(), String> {
+        if self.saved_running(epoch, &saved.id)? { return Ok(()); }
+        let handle = saved_handle(&saved.id);
+        // 끝난 이전 시도는 닫고 새로 시작한다.
+        self.close(epoch, &handle)?;
+        let end = self.begin_saved(epoch, directory, saved, &handle).err();
+        if end.is_some() { let _ = self.close(epoch, &handle); }
+        let mut doc = self.writable_document(epoch)?;
+        match end {
+            Some(end) => doc.saved.insert(saved.id.clone(), end),
+            None => doc.saved.remove(&saved.id),
+        };
+        Ok(())
+    }
+
+    fn begin_saved(&self, epoch: u64, directory: &Path, saved: &super::saved::Saved, handle: &str) -> Result<(), SavedEnd> {
+        let route = with_saved_route(directory, &saved.target_id, |route| route).map_err(SavedEnd::Failed)?
+            .ok_or(SavedEnd::Missing)?;
+        let request = saved_request(saved, &route).map_err(SavedEnd::Failed)?;
+        if super::saved::approval(directory, saved, &route).map_err(SavedEnd::Failed)? != saved.approval {
+            return Err(SavedEnd::Approval);
+        }
+        self.open_as(epoch, handle.into(), saved.target_id.clone(), Arc::new(route), "저장 터널".into()).map_err(SavedEnd::Failed)?;
+        // 승인은 저장할 때 받았다. 승인 표시와 문서 검사는 일반 시작과 같은 흐름을 거친다.
+        self.start_trusting(epoch, directory, handle, request, None, |_| Ok(true)).map_err(SavedEnd::Failed)?;
+        Ok(())
+    }
+
+    fn stop_saved(&self, epoch: u64, id: &str) -> Result<(), String> {
+        self.close(epoch, &saved_handle(id))?;
+        self.writable_document(epoch)?.saved.remove(id);
+        Ok(())
+    }
+
+    fn start_saved_id(&self, epoch: u64, directory: &Path, id: &str) -> Result<(), String> {
+        let saved = super::saved::load(directory)?.into_iter().find(|saved| saved.id == id).ok_or(SAVED_MISSING)?;
+        self.start_saved(epoch, directory, &saved)
+    }
+
+    fn delete_saved(&self, epoch: u64, directory: &Path, id: &str) -> Result<(), String> {
+        self.stop_saved(epoch, id)?;
+        super::saved::modify(directory, |tunnels| {
+            tunnels.retain(|saved| saved.id != id);
+            Ok(())
+        })
+    }
+
+    /// 문서마다 한 번만 자동 시작한다. 페이지를 다시 읽으면 새 문서에서 다시 시작한다.
+    fn autostart(&self, epoch: u64, directory: &Path) -> Result<(), String> {
+        {
+            let mut doc = self.writable_document(epoch)?;
+            if doc.autostarted { return Ok(()); }
+            doc.autostarted = true;
+        }
+        for saved in super::saved::load(directory)?.into_iter().filter(|saved| saved.auto_start) {
+            self.start_saved(epoch, directory, &saved)?;
+        }
+        Ok(())
+    }
+
+    /// 새 터널이거나 지문 요소가 바뀐 수정이면 네이티브 승인 창을 한 번 띄우고 그 지문을 저장한다.
+    /// 취소하면 `None`이다.
+    fn save_saved(&self, epoch: u64, directory: &Path, draft: SavedDraft, trust: Option<&crate::ssh::host_trust::Confirm>,
+                  confirm: impl FnOnce(String) -> Result<bool, String>) -> Result<Option<super::saved::Saved>, String> {
+        let SavedDraft { id, target_id, host, remote_port, local_port, auto_start } = draft;
+        super::saved::valid_fields(&target_id, &host, remote_port, local_port)?;
+        let previous = match &id {
+            Some(id) => {
+                if self.saved_running(epoch, id)? { return Err(SAVED_RUNNING.into()); }
+                Some(super::saved::load(directory)?.into_iter().find(|saved| saved.id == *id).ok_or(SAVED_MISSING)?)
+            }
+            None => None,
+        };
+        let route = with_saved_route(directory, &target_id, |route| route)?.ok_or(SAVED_ROUTE)?;
+        let mut saved = super::saved::Saved { id: id.clone().unwrap_or_default(), target_id, host, remote_port, local_port, auto_start, approval: String::new() };
+        saved_request(&saved, &route)?;
+        {
+            let mut doc = self.writable_document(epoch)?;
+            if doc.approving { return Err(APPROVAL_PENDING.into()); }
+            doc.approving = true;
+        }
+        let accepted = describe_saved(directory, &saved, &route, trust).and_then(|description| {
+            saved.approval = super::saved::approval(directory, &saved, &route)?;
+            // 자동 시작만 바꾼 수정은 지문이 같아 다시 묻지 않는다.
+            if previous.as_ref().is_some_and(|previous| previous.approval == saved.approval) { return Ok(true); }
+            confirm(description)
+        });
+        {
+            let mut doc = self.0.lock().unwrap();
+            doc.approving = false;
+            if doc.destroyed || doc.epoch != epoch { return Err(STALE.into()); }
+            doc.ensure_not_closing()?;
+        }
+        if !accepted? { return Ok(None); }
+        if let Some(id) = &id && self.saved_running(epoch, id)? { return Err(SAVED_RUNNING.into()); }
+        if id.is_none() { saved.id = random_id().map_err(|_| "터널 ID를 발급할 수 없습니다")?; }
+        super::saved::modify(directory, |tunnels| {
+            match tunnels.iter_mut().find(|current| current.id == saved.id) {
+                Some(current) => *current = saved.clone(),
+                None if id.is_none() => tunnels.push(saved.clone()),
+                None => return Err(SAVED_MISSING.into()),
+            }
+            Ok(())
+        })?;
+        // 바뀐 값과 맞지 않는 이전 시도는 지운다.
+        self.stop_saved(epoch, &saved.id)?;
+        Ok(Some(saved))
+    }
+}
+
 // SSM 준비 작업은 등록부 잠금 밖에서 실행한다. 탭이 닫히면 준비를 취소하고 자식을 만들지 않는다.
 // `prepare`는 취소 토큰을 받아 자식 생성 함수를 돌려준다. 생성 함수는 같은 시작 기록이 살아 있을 때만 잠금 안에서 호출한다.
 fn start_ssm_worker<F, S>(document: Weak<Mutex<Document>>, epoch: u64, id: TunnelId,
@@ -754,8 +987,22 @@ where
 }
 
 pub(crate) fn handles(command: &str) -> bool {
-    matches!(command, OPEN | START | STATUS | SHARE | CLOSE)
+    matches!(command, OPEN | START | STATUS | SHARE | CLOSE
+        | SAVED_LIST | SAVED_SAVE | SAVED_DELETE | SAVED_START | SAVED_STOP | SAVED_AUTOSTART)
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedArg { id: String }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SavedDraft { id: Option<String>, target_id: String, host: String, remote_port: u16, local_port: u16, auto_start: bool }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedSave { tunnel: SavedDraft }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -825,6 +1072,46 @@ pub(crate) fn dispatch(invoke: Invoke) {
         CLOSE => {
             let TabArg { tab } = parse!(TabArg);
             job(invoke, move |caller, epoch| caller.state::<TunnelTabs>().close(epoch, &tab));
+        }
+        SAVED_LIST => {
+            let NoArgs {} = parse!(NoArgs);
+            job(invoke, move |caller, epoch| {
+                let directory = caller.path().app_config_dir().map_err(|error| error.to_string())?;
+                caller.state::<TunnelTabs>().saved_list(epoch, &directory)
+            });
+        }
+        SAVED_AUTOSTART => {
+            let NoArgs {} = parse!(NoArgs);
+            job(invoke, move |caller, epoch| {
+                let directory = caller.path().app_config_dir().map_err(|error| error.to_string())?;
+                caller.state::<TunnelTabs>().autostart(epoch, &directory)
+            });
+        }
+        SAVED_SAVE => {
+            let SavedSave { tunnel } = parse!(SavedSave);
+            job(invoke, move |caller, epoch| {
+                let directory = caller.path().app_config_dir().map_err(|error| error.to_string())?;
+                let trust = caller.app_handle().get_webview_window(caller.label()).map(crate::ssh::registration::host_key_trust);
+                caller.state::<TunnelTabs>().save_saved(epoch, &directory, tunnel, trust.as_ref(),
+                    |description| confirm_tunnel(&caller.window(), description))
+            });
+        }
+        SAVED_DELETE | SAVED_START | SAVED_STOP => {
+            let SavedArg { id } = parse!(SavedArg);
+            if !super::saved::valid_id(&id) {
+                invoke.resolver.reject("터널 요청 형식이 올바르지 않습니다");
+                return;
+            }
+            let command = invoke.message.command().to_owned();
+            job(invoke, move |caller, epoch| {
+                let directory = caller.path().app_config_dir().map_err(|error| error.to_string())?;
+                let tabs = caller.state::<TunnelTabs>();
+                match command.as_str() {
+                    SAVED_DELETE => tabs.delete_saved(epoch, &directory, &id),
+                    SAVED_START => tabs.start_saved_id(epoch, &directory, &id),
+                    _ => tabs.stop_saved(epoch, &id),
+                }
+            });
         }
         _ => unreachable!(),
     }

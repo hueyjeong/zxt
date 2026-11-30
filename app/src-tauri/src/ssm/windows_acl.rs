@@ -165,6 +165,11 @@ pub(crate) fn protected_executable(path: &Path) -> io::Result<()> {
     install_chain(path, true, false)
 }
 
+/// 사용자 폴더 설치본의 실행 파일이다. 관리자 계정 외에 현재 사용자만 바꿀 수 있는 경로를 받는다.
+pub(crate) fn user_executable(path: &Path) -> io::Result<()> {
+    install_chain(path, true, true)
+}
+
 fn install_chain(path: &Path, file: bool, allow_current_user: bool) -> io::Result<()> {
     install_validator(allow_current_user, |check| {
         let defining_dir = if file {
@@ -292,17 +297,17 @@ fn check_writers(file: &File, current: PSID, installer: PSID, mask: u32) -> io::
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use windows_sys::Win32::Security::{GetSecurityDescriptorControl, SE_DACL_PROTECTED};
 
-    pub(in crate::ssm) fn fixture_dir(path: &Path, rights: &str) {
+    pub(crate) fn fixture_dir(path: &Path, rights: &str) {
         let sid = user_sid_text().unwrap();
         let rules = format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;{rights};;;WD)");
         create_dir(path, &descriptor(&rules).unwrap()).unwrap();
     }
 
-    pub(in crate::ssm) fn grant_everyone_write(path: &Path) {
+    pub(crate) fn grant_everyone_write(path: &Path) {
         use windows_sys::Win32::Security::{
             Authorization::SetNamedSecurityInfoW, GetSecurityDescriptorDacl,
             PROTECTED_DACL_SECURITY_INFORMATION,
@@ -426,5 +431,20 @@ pub(super) mod tests {
             protected_executable(&executable).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    /// 사용자 폴더 설치본 검사는 현재 사용자 소유 경로를 받고, 다른 계정이 쓸 수 있는 경로는 거부한다.
+    /// 설치 위치와 같은 `%LOCALAPPDATA%` 아래에서 확인한다. 임시 폴더는 다른 계정의 쓰기 권한이 있어 쓰지 않는다.
+    #[test]
+    fn user_executable_accepts_a_private_user_install_only() {
+        let local = std::env::var_os("LOCALAPPDATA").unwrap();
+        let temp = tempfile::Builder::new().prefix("zxt-acl-test-").tempdir_in(local).unwrap();
+        let install = temp.path().join("install");
+        private_dir(&install).unwrap();
+        let executable = install.join("zxt-askpass.exe");
+        std::fs::write(&executable, b"fixture").unwrap();
+        user_executable(&executable).unwrap();
+        grant_everyone_write(&install);
+        assert_eq!(user_executable(&executable).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 }

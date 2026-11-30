@@ -8,6 +8,20 @@ type SavedEntry<T> = Readonly<{ revision: number; profile: T }>;
 /** 서버 키를 다시 받은 결과다. 핀이 없어 등록했으면 registered, 같으면 unchanged, 교체했으면 replaced다. */
 export type SshHostTrust = Readonly<{ fingerprint: string; status: "registered" | "unchanged" | "replaced" }>;
 
+/** 고를 SSH 키 파일의 종류다. public은 `.pub` 파일만, private은 모든 파일을 보여 준다. */
+export type KeyKind = "public" | "private";
+
+export type ConnectionCapabilities = Readonly<{ storedAuth: boolean; savedPassword?: boolean }>;
+/** 저장 비밀번호 항목이 묶이는 대상 ID와 접속 신원이다. 비밀번호는 Rust 네이티브 창에서만 받는다. */
+export type PasswordIdentity = Readonly<{ targetId: string; host: string; port: number; account: string }>;
+export type PasswordState = Readonly<{ passwordSaved: boolean }>;
+export type PasswordActions = Readonly<{
+  passwordState(identity: PasswordIdentity): Promise<PasswordState>;
+  /** 네이티브 입력 창을 띄운다. 취소하면 현재 상태를 돌려준다. */
+  setPassword(identity: PasswordIdentity): Promise<PasswordState>;
+  deletePassword(identity: PasswordIdentity): Promise<PasswordState>;
+}>;
+
 export type SavedGroup = Readonly<{ id: string; displayName: string; parentId?: string }>;
 export type SavedConnections = Readonly<{
   version: 2;
@@ -31,11 +45,13 @@ type Execution = {
   cancellation?: Promise<void>;
 };
 
-export function createLocalConnectionIpc(): LocalConnectionActions & {
+export function createLocalConnectionIpc(): LocalConnectionActions & PasswordActions & {
   load(): Promise<SavedConnections>;
   registerSavedSshHost(targetId: string): Promise<null>;
   trustSavedSshHost(targetId: string): Promise<SshHostTrust>;
-  capabilities(): Promise<{ storedAuth: boolean }>;
+  capabilities(): Promise<ConnectionCapabilities>;
+  /** 키 파일 선택창을 열어 고른 경로를 돌려준다. 취소하면 null이고, 잘못된 경로는 ConnectionEditError로 거부한다. */
+  pickKeyFile(kind: KeyKind): Promise<string | null>;
   saveGroup(draft: GroupDraft): Promise<{ revision: number }>;
   deleteGroup(id: string, revision: number, expected: readonly ExpectedEntry[]): Promise<null>;
   deleteTarget(id: string, revision: number): Promise<null>;
@@ -48,7 +64,12 @@ export function createLocalConnectionIpc(): LocalConnectionActions & {
     load: () => invoke<SavedConnections>("connections_load", {}),
     registerSavedSshHost: (targetId) => invoke<null>("register_saved_ssh_host", { targetId }),
     trustSavedSshHost: (targetId) => invoke<SshHostTrust>("trust_saved_ssh_host", { targetId }),
-    capabilities: () => invoke<{ storedAuth: boolean }>("connection_capabilities", {}),
+    capabilities: () => invoke<ConnectionCapabilities>("connection_capabilities", {}),
+    pickKeyFile: (kind) => invoke<string | null>("connection_pick_key_file", { kind }),
+    // 아래 비밀번호 명령은 접속 신원만 보내고 저장 상태만 받는다. 실패하면 ConnectionEditError로 거부한다.
+    passwordState: (identity) => invoke<PasswordState>("connection_password_state", identity),
+    setPassword: (identity) => invoke<PasswordState>("connection_password_set", identity),
+    deletePassword: (identity) => invoke<PasswordState>("connection_password_delete", identity),
     // 아래 편집 명령은 실패하면 ConnectionEditError로 거부한다.
     saveGroup: (draft) => invoke<{ revision: number }>("connection_group_save", { draft }),
     deleteGroup: (id, revision, expected) => invoke<null>("connection_group_delete", { id, revision, expected }),

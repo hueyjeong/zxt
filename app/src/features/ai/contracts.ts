@@ -1,5 +1,10 @@
-export type ChatMessage = Readonly<{ role: "user" | "assistant"; content: string }>;
-export type ChatRequest = Readonly<{ model: string; messages: readonly ChatMessage[] }>;
+import type { ScreenAttachment } from "./screen";
+
+export type ChatMessage = Readonly<{ role: "user" | "assistant"; content: string; screen?: ScreenAttachment }>;
+export type ModelOption = { providerId: string; model: string; label: string; contextWindow: number; ollama: boolean };
+export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string };
+export type AgentRequest = { conversationId: number; requestId: number; providerId: string | null; model: string };
+export type ChatRequest = AgentRequest & { text: string; screen?: ScreenAttachment };
 export type ChatReply =
   | Readonly<{ kind: "reply"; content: string }>
   | Readonly<{ kind: "error"; message: string }>;
@@ -62,6 +67,11 @@ export type ExecutionStatus = Readonly<{
 // Rust resolves targets and revalidates the recorded proposal by ID; a decision is not an execution request.
 export type AiPanelProps = Readonly<{
   models: readonly string[];
+  modelOptions?: ReadonlyMap<string, ModelOption>;
+  defaultModel?: string;
+  retiredConversationId?: number;
+  onChooseModel?: (key: string) => void;
+  readScreen?: (maxBytes: number) => ScreenAttachment | null;
   targets: readonly ProposalTarget[];
   proposals: readonly Proposal[];
   history?: readonly DecisionRecord[];
@@ -73,7 +83,10 @@ export type AiPanelProps = Readonly<{
   onRefresh?: () => void;
   onOpenCliReview?: () => void;
   policy?: Readonly<{ blocked: boolean; saving: boolean; onChange: (blocked: boolean) => void }>;
-  onSendChat: (request: ChatRequest) => Promise<ChatReply>;
+  onSendChat: (request: ChatRequest, onEvent: (event: AgentEvent) => void) => Promise<ChatReply>;
+  onCompact?: (request: AgentRequest, onEvent: (event: AgentEvent) => void) => Promise<void>;
+  onCancel?: (conversationId: number, requestId: number) => Promise<void>;
+  onReset?: (conversationId: number) => Promise<void>;
   onRequestProposal: (request: ProposalRequest, signal: AbortSignal) => Promise<Proposal>;
   onDecideProposal: (decision: ProposalDecision) => Promise<RecordedDecision>;
   execution?: ExecutionStatus;

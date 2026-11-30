@@ -461,3 +461,68 @@ fn proposal_cancellation_drops_the_wait_for_headers_or_body_without_cancelling_c
         chat_server.join().unwrap();
     }
 }
+
+#[test]
+fn normalized_chat_sends_tools_context_and_output_limits() {
+    use providers::{Message, Part, Reply, Request, Role, StopReason, Tool, Usage};
+    let (ollama, request) = response(json!({
+        "done": true, "done_reason": "stop", "prompt_eval_count": 120, "eval_count": 30,
+        "message": {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "read_screen", "arguments": {}}},
+            {"function": {"name": "list", "arguments": {"all": true}}},
+        ]},
+    }));
+    let messages = [
+        Message { role: Role::User, parts: vec![Part::Text("질문".into()), Part::Screen("<screen>로그</screen>".into())] },
+        Message { role: Role::Assistant, parts: vec![Part::ToolCall { id: "x".into(), name: "list".into(), args: json!({"all": false}), extra: None }] },
+        Message { role: Role::User, parts: vec![Part::ToolResult { id: "x".into(), name: "list".into(), content: "목록".into() }] },
+    ];
+    let tools = [Tool { name: "read_screen".into(), description: "화면".into(), parameters: json!({"type": "object"}) }];
+    let reply = run(ollama.complete(&Request {
+        model: "fixture:latest", system: "시스템", messages: &messages, tools: &tools, window: 8192, max_output: Some(1024),
+    })).unwrap();
+    assert_eq!(reply, Reply {
+        parts: vec![
+            Part::ToolCall { id: "ollama-call-0".into(), name: "read_screen".into(), args: json!({}), extra: None },
+            Part::ToolCall { id: "ollama-call-1".into(), name: "list".into(), args: json!({"all": true}), extra: None },
+        ],
+        usage: Usage { input: 120, output: 30, cache_read: 0, cache_write: 0 },
+        stop: StopReason::ToolUse,
+    });
+    assert_eq!(request.join().unwrap(), json!({
+        "model": "fixture:latest:local", "stream": false,
+        "options": {"num_ctx": 8192, "num_predict": 1024},
+        "messages": [
+            {"role": "system", "content": "시스템"},
+            {"role": "user", "content": "질문\n\n<screen>로그</screen>"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "list", "arguments": {"all": false}}}]},
+            {"role": "tool", "tool_name": "list", "content": "목록"},
+        ],
+        "tools": [{"type": "function", "function": {"name": "read_screen", "description": "화면", "parameters": {"type": "object"}}}],
+    }));
+
+    let (ollama, request) = response(json!({"done": true, "done_reason": "length", "message": {"role": "assistant", "content": "잘림"}}));
+    let reply = run(ollama.complete(&Request { model: "fixture", system: "", messages: &messages[..1], tools: &[], window: 4096, max_output: None })).unwrap();
+    assert_eq!((reply.parts, reply.stop), (vec![Part::Text("잘림".into())], StopReason::Length));
+    let sent = request.join().unwrap();
+    assert_eq!(sent["options"], json!({"num_ctx": 4096}));
+    assert!(sent.get("tools").is_none());
+    // 클라우드 모델은 보내기 전에 거부한다.
+    assert!(matches!(run(Ollama::new().unwrap().complete(&Request {
+        model: "remote:cloud", system: "", messages: &messages, tools: &[], window: 4096, max_output: None,
+    })), Err(OllamaError::InvalidModel)));
+}
+
+#[test]
+fn only_a_tool_capability_error_has_the_retry_signal() {
+    for (message, unsupported) in [("fixture does not support tools", true), ("secret in invalid request", false)] {
+        let (ollama, sent) = server(Duration::from_secs(5), move |mut socket| {
+            let body = json!({"error":message}).to_string();
+            write!(socket, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let error = run(ollama.complete(&providers::Request { model: "fixture", system: "", messages: &[], tools: &[], window: 8192, max_output: None })).unwrap_err();
+        assert_eq!(matches!(error, OllamaError::ToolsUnsupported), unsupported);
+        assert!(!error.to_string().contains(message));
+        sent.join().unwrap();
+    }
+}

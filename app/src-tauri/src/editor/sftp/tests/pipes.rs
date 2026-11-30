@@ -40,6 +40,41 @@ fn stored_ssh_password_is_rejected_before_building_sftp_command() {
         if message == "SFTP는 저장된 SSH 암호의 별도 승인을 지원하지 않습니다"));
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn saved_password_sftp_command_uses_forced_askpass_without_batch_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let trust = root.path().join("trust");
+    drop(plan(&trust, "editor"));
+    let store = TrustStore::open(&trust).unwrap();
+    let endpoint = Endpoint::new("editor.example.invalid", 22).unwrap();
+    let approved = ApprovedHost::confirm(
+        &endpoint, &endpoint, "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ",
+    ).unwrap();
+    let name = crate::secrets::name("editor", "editor.example.invalid", 22, "editor");
+    let saved = std::sync::Arc::new(ConnectionPlan::prepare(
+        &store, &approved, "editor", Transport::Direct, Authentication::SavedPassword { name: &name },
+    ).unwrap());
+    let mut command = Session::command(&saved).unwrap();
+    let args: Vec<_> = command.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    assert!(args.contains(&"-oNumberOfPasswordPrompts=1".to_owned()), "{args:?}");
+    assert!(!args.iter().any(|arg| arg.contains("BatchMode")), "{args:?}");
+    assert_eq!(args.last().map(String::as_str), Some("sftp"));
+
+    let helper = std::env::current_exe().unwrap();
+    let program = std::path::PathBuf::from(command.as_std().get_program());
+    tauri::async_runtime::block_on(async {
+        let prepared = crate::local_auth::Askpass::fixture(saved.clone(), &program, &helper);
+        let _askpass = Session::askpass(prepared, &mut command).unwrap();
+        let environment: std::collections::HashMap<_, _> = command.as_std().get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.map(|value| value.to_owned()))).collect();
+        assert_eq!(environment["SSH_ASKPASS"].as_deref(), Some(helper.as_os_str()));
+        assert_eq!(environment["SSH_ASKPASS_REQUIRE"].as_deref(), Some(std::ffi::OsStr::new("force")));
+        assert!(environment["ZXT_ASKPASS_ENDPOINT"].is_some());
+        assert_eq!(environment["BW_SESSION"], None);
+    });
+}
+
 async fn peer(plan: &ConnectionPlan, fixture: &Path, root: &Path, scenario: Scenario) -> (Command, JoinHandle<Fixture>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cmd = command(plan, fixture);

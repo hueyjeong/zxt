@@ -8,6 +8,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod ipc;
+pub(crate) mod saved;
 pub(crate) mod ssh;
 pub(crate) mod ssm;
 pub(crate) mod transport;

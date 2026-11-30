@@ -2,6 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { RotateCcw } from "lucide-react";
+import { registerScreen, terminalLines } from "../ai/screen";
 import { rightClick, type TerminalClipboard } from "./rightClick";
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type { ElevationRequest } from "../elevation/elevation";
@@ -94,6 +95,7 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(element);
+    const unregister = registerScreen(element, () => terminalLines(term));
     let acceptsUserInput = false;
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown" || event.key !== "Enter" || !event.shiftKey ||
@@ -157,6 +159,7 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
       else if (requested) term.focus();
     };
     return () => {
+      unregister();
       refresh.current = null;
       observer.disconnect();
       subscription.dispose();
@@ -179,7 +182,7 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
   const expired = failed && !!targetId && !elevation && ssoExpired(status.value);
   return (
     <section className="terminal-view" aria-label={label} hidden={!active}>
-      <div className="terminal-screen" ref={host} inert={closing || status.kind !== "running"} />
+      <div className="terminal-screen" ref={host} data-screen-source="" inert={closing || status.kind !== "running"} />
       {(message || expired || (failed && reconnect)) && <div className="terminal-status">
         {message && <span role="status">{message}</span>}
         {expired ? <SsoLoginAction login={ssoLogin} />

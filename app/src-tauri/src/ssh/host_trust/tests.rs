@@ -160,7 +160,7 @@ fn trusted_pin_blocks_a_changed_server_key() {
     // 서버 키가 바뀌어도 접속 경로는 창을 띄우거나 핀을 바꾸지 않는다. 접속 계획에는 이전 키만 들어간다.
     let refuse = refuse_prompt();
     let endpoint = endpoint();
-    let launch = prepare_saved_with(directory.path(), &ssh, &endpoint, &CancellationToken::new(), Some(&refuse),
+    let launch = prepare_saved_with(directory.path(), "ssh-server", &ssh, &endpoint, &CancellationToken::new(), Some(&refuse),
         |_, _, _, _| Ok(format!("[dev.example.invalid]:2222 {OTHER}")), crate::tunnels::ssm::open_ssh_forward).unwrap();
     let (_, plan) = launch.into_parts();
     let known_hosts = std::fs::read_to_string(plan.config.with_file_name("known_hosts")).unwrap();
@@ -195,7 +195,7 @@ fn missing_pin_without_confirm_reports_unregistered_host() {
     assert_eq!(trusted(directory.path(), &ssh, Via::Direct, &no_scan, None, &CancellationToken::new()), Err("호스트 키 확인 필요".into()));
     assert_eq!(required(directory.path(), &ssh), Err("호스트 키 확인 필요".into()));
     // 승격과 원격 화면 SSH 경로가 쓰는 확인 창 없는 접속 준비다.
-    assert_eq!(crate::ssh::terminal::saved(directory.path(), &ssh, &CancellationToken::new()).err(), Some("호스트 키 확인 필요".into()));
+    assert_eq!(crate::ssh::terminal::saved(directory.path(), "ssh-server", &ssh, &CancellationToken::new()).err(), Some("호스트 키 확인 필요".into()));
     assert_eq!(pinned_key(&directory), None);
 }
 
@@ -243,7 +243,7 @@ fn direct_connection_without_pin_trusts_then_prepares_the_plan() {
     let (directory, ssh) = target(None);
     let (confirm, shown) = answering(true);
     let endpoint = endpoint();
-    let launch = prepare_saved_with(directory.path(), &ssh, &endpoint, &CancellationToken::new(), Some(&confirm),
+    let launch = prepare_saved_with(directory.path(), "ssh-server", &ssh, &endpoint, &CancellationToken::new(), Some(&confirm),
         |_, host, port, _| {
             assert_eq!((host, port), ("dev.example.invalid", 2222));
             Ok(format!("[{host}]:{port} {ED25519}"))
@@ -259,7 +259,7 @@ fn cancelled_direct_connection_prepares_nothing() {
     let (directory, ssh) = target(None);
     let (confirm, _) = answering(false);
     let endpoint = endpoint();
-    let launch = prepare_saved_with(directory.path(), &ssh, &endpoint, &CancellationToken::new(), Some(&confirm),
+    let launch = prepare_saved_with(directory.path(), "ssh-server", &ssh, &endpoint, &CancellationToken::new(), Some(&confirm),
         |_, host, port, _| Ok(format!("[{host}]:{port} {ED25519}")), crate::tunnels::ssm::open_ssh_forward);
     assert_eq!(launch.err(), Some(DECLINED.into()));
     assert_eq!(pinned_key(&directory), None);
@@ -300,7 +300,7 @@ fn ssm_without_pin_scans_through_the_forward_after_it_opens() {
     let (confirm, shown) = answering(true);
     // 핀이 없어도 탭은 먼저 열리고, 전달은 PTY 작업자가 연다.
     let opened = OPENED.get();
-    let forward = ForwardLaunch::saved_with(directory.path(), &ssh, Some(&confirm), forwarded_scan, fake_open).unwrap().unwrap();
+    let forward = ForwardLaunch::saved_with(directory.path(), "ssh-server", &ssh, Some(&confirm), forwarded_scan, fake_open).unwrap().unwrap();
     assert_eq!(OPENED.get(), opened);
     let launch = forward.prepare(&CancellationToken::new()).unwrap();
     assert_eq!(SCANNED_PORT.get(), 40022);
@@ -317,13 +317,13 @@ fn ssm_with_pin_is_checked_before_any_aws_call() {
     pin(&directory, ED25519);
     let refuse = refuse_prompt();
     let opened = OPENED.get();
-    let result = ForwardLaunch::saved_with(directory.path(), &ssh, Some(&refuse), no_scan, fake_open);
+    let result = ForwardLaunch::saved_with(directory.path(), "ssh-server", &ssh, Some(&refuse), no_scan, fake_open);
     assert_eq!(result.err(), Some("등록된 SSH 호스트 키의 지문이 다릅니다".into()));
     assert_eq!(OPENED.get(), opened);
     // 확인 창이 없는 경로는 핀이 없으면 탭을 열기 전에 중단한다.
     let (directory, mut ssh) = target(None);
     over_ssm(&mut ssh);
-    assert_eq!(ForwardLaunch::saved_with(directory.path(), &ssh, None, no_scan, fake_open).err(), Some("호스트 키 확인 필요".into()));
+    assert_eq!(ForwardLaunch::saved_with(directory.path(), "ssh-server", &ssh, None, no_scan, fake_open).err(), Some("호스트 키 확인 필요".into()));
 }
 
 #[test]
@@ -331,7 +331,7 @@ fn ssm_declined_trust_closes_the_forward() {
     let (directory, mut ssh) = target(None);
     over_ssm(&mut ssh);
     let (declined, _) = answering(false);
-    let forward = ForwardLaunch::saved_with(directory.path(), &ssh, Some(&declined), forwarded_scan, fake_open).unwrap().unwrap();
+    let forward = ForwardLaunch::saved_with(directory.path(), "ssh-server", &ssh, Some(&declined), forwarded_scan, fake_open).unwrap().unwrap();
     let closed = CLOSED.get();
     assert_eq!(forward.prepare(&CancellationToken::new()).err(), Some(DECLINED.into()));
     assert!(CLOSED.get() > closed);
@@ -378,7 +378,7 @@ fn live_first_connect_trusts_then_blocks_a_changed_key() {
     })).unwrap();
     let endpoint = Endpoint::new(&ssh.host, ssh.port).unwrap();
     let whoami = |trust: Option<&Confirm>| -> Result<String, String> {
-        let launch = prepare_saved_with(&directory, &ssh, &endpoint, &CancellationToken::new(), trust, keyscan,
+        let launch = prepare_saved_with(&directory, "ssh-server", &ssh, &endpoint, &CancellationToken::new(), trust, keyscan,
             crate::tunnels::ssm::open_ssh_forward)?;
         let (_, plan) = launch.into_parts();
         let mut piped = crate::ssh::terminal::remote_channel(&plan, &["whoami".into()])?.piped;

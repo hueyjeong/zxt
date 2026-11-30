@@ -9,13 +9,18 @@ use std::{
 
 use super::TrustedFile;
 
-pub(super) fn check_install(path: &Path) -> io::Result<()> {
+pub(super) fn check_install(path: &Path, trust: super::HelperTrust) -> io::Result<()> {
     if path.canonicalize()? != path {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    // SAFETY: geteuid는 인수나 사용자 메모리를 사용하지 않는다.
+    let user = match trust {
+        super::HelperTrust::Strict => 0,
+        super::HelperTrust::CurrentUser => unsafe { libc::geteuid() },
+    };
     for entry in path.ancestors() {
         let meta = entry.symlink_metadata()?;
-        if meta.uid() != 0
+        if (meta.uid() != 0 && meta.uid() != user)
             || meta.mode() & 0o022 != 0
             || (if entry == path {
                 !meta.is_file() || meta.mode() & 0o111 == 0

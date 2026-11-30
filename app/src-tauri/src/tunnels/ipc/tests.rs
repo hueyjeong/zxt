@@ -868,3 +868,207 @@ fn navigation_right_after_ssm_prepare_skips_registration_and_cleans_created_chil
     assert!(doc.entries.is_empty() && doc.tabs.is_empty());
     assert!(doc.tunnels.entries.is_empty());
 }
+
+const PINNED_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+const PINNED_SHA: &str = "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ";
+
+/// 키 파일 인증의 직접 SSH 대상을 저장하고 서버 키를 고정한다.
+fn saved_ssh_target(directory: &Path) -> serde_json::Value {
+    let mut profile = crate::connections::tests::ssh_draft(directory);
+    profile["target"]["ssh"]["auth"] = json!({"kind":"keyFile", "privateKeyPath": directory.join("client")});
+    profile["target"]["ssh"].as_object_mut().unwrap().remove("hostKeyFingerprint");
+    save_draft(directory, profile.clone());
+    use crate::ssh::{ApprovedHost, Endpoint, TRUST_DIRECTORY, TrustStore};
+    let endpoint = Endpoint::new("dev.example.test", 2222).unwrap();
+    TrustStore::create(&directory.join(TRUST_DIRECTORY)).unwrap()
+        .register(&ApprovedHost::confirm(&endpoint, &endpoint, PINNED_SHA).unwrap(), PINNED_KEY).unwrap();
+    profile
+}
+
+fn saved_draft(target: &str, host: &str) -> SavedDraft {
+    SavedDraft { id: None, target_id: target.into(), host: host.into(), remote_port: 5432, local_port: 15432, auto_start: true }
+}
+
+fn saved_state(tabs: &TunnelTabs, epoch: u64, directory: &Path, id: &str) -> (&'static str, Option<String>) {
+    let status = tabs.saved_list(epoch, directory).unwrap().into_iter().find(|status| status.saved.id == id).unwrap();
+    (status.state, status.error)
+}
+
+#[test]
+fn saved_tunnel_is_approved_once_on_save_and_starts_without_prompt_until_elements_change() {
+    let tabs = TunnelTabs::default();
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    let mut profile = saved_ssh_target(directory);
+    let declined = tabs.save_saved(0, directory, saved_draft("ssh-server", "127.0.0.1"), None, |description| {
+        assert_eq!(description, format!("deploy@dev.example.test:2222\n{PINNED_SHA}\n-L 127.0.0.1:15432 → 127.0.0.1:5432"));
+        assert!(tabs.document(0).unwrap().approving);
+        Ok(false)
+    });
+    assert_eq!(declined.unwrap(), None);
+    assert!(super::super::saved::load(directory).unwrap().is_empty());
+    assert!(!tabs.document(0).unwrap().approving);
+
+    let prompts = Cell::new(0);
+    let prompt = |_: String| { prompts.set(prompts.get() + 1); Ok(true) };
+    let saved = tabs.save_saved(0, directory, saved_draft("ssh-server", "127.0.0.1"), None, prompt).unwrap().unwrap();
+    assert_eq!(prompts.get(), 1);
+    assert_eq!(super::super::saved::load(directory).unwrap(), [saved.clone()]);
+    assert_eq!(saved_state(&tabs, 0, directory, &saved.id), ("stopped", None));
+    let edit = |change: fn(&mut SavedDraft)| {
+        let mut draft = saved_draft("ssh-server", "127.0.0.1");
+        draft.id = Some(saved.id.clone());
+        change(&mut draft);
+        draft
+    };
+    // 자동 시작만 바꾸면 지문이 같아 다시 묻지 않는다.
+    let quiet = tabs.save_saved(0, directory, edit(|draft| draft.auto_start = false), None, |_| panic!("다시 물었습니다")).unwrap().unwrap();
+    assert_eq!((quiet.approval.as_str(), quiet.auto_start), (saved.approval.as_str(), false));
+    // 값을 바꾸면 승인 창이 다시 뜬다.
+    let saved = tabs.save_saved(0, directory, edit(|draft| draft.remote_port = 5433), None, prompt).unwrap().unwrap();
+    assert_eq!(prompts.get(), 2);
+    assert_ne!(saved.approval, quiet.approval);
+
+    // 지문이 같으면 확인 없이 시작 흐름에 들어간다. 터널 탭 상한을 함께 쓰므로 가득 차면 시작하지 못한다.
+    for number in 0..LIMIT {
+        tabs.open(0, directory, "ssh-server".into(), format!("탭 {number}")).unwrap();
+    }
+    tabs.start_saved_id(0, directory, &saved.id).unwrap();
+    assert_eq!(saved_state(&tabs, 0, directory, &saved.id), ("failed", Some("열 수 있는 터널 탭 수를 초과했습니다".into())));
+    assert!(!tabs.document(0).unwrap().tabs.contains_key(&saved_handle(&saved.id)));
+
+    // 대상 revision이 바뀌면 시작하지 않고 승인 필요로 둔다.
+    profile["targetRevision"] = json!(1);
+    save_draft(directory, profile);
+    tabs.start_saved_id(0, directory, &saved.id).unwrap();
+    assert_eq!(saved_state(&tabs, 0, directory, &saved.id), ("approval", None));
+    assert!(!tabs.document(0).unwrap().tabs.contains_key(&saved_handle(&saved.id)));
+    // 다시 저장해 승인하면 승인 필요가 풀린다.
+    let mut again = saved_draft("ssh-server", "127.0.0.1");
+    (again.id, again.remote_port) = (Some(saved.id.clone()), 5433);
+    tabs.save_saved(0, directory, again, None, prompt).unwrap().unwrap();
+    assert_eq!(prompts.get(), 3);
+    assert_eq!(saved_state(&tabs, 0, directory, &saved.id), ("stopped", None));
+}
+
+#[test]
+fn saved_tunnel_routes_use_fixed_forwards_and_exclude_desktop_paths() {
+    let tabs = TunnelTabs::default();
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    save_draft(directory, crate::connections::tests::ssm_draft(directory));
+    for (host, document) in [("127.0.0.1", "AWS-StartPortForwardingSession\n매개변수: portNumber=5432,localPortNumber=15432"),
+        ("LOCALHOST", "AWS-StartPortForwardingSession\n매개변수: portNumber=5432,localPortNumber=15432"),
+        ("db.internal", "AWS-StartPortForwardingSessionToRemoteHost\n매개변수: host=db.internal,portNumber=5432,localPortNumber=15432")]
+    {
+        let result = tabs.save_saved(0, directory, saved_draft("ssm-node", host), None, |description| {
+            assert!(description.contains(&format!("문서: {document}")), "{description}");
+            Ok(false)
+        });
+        assert_eq!(result.unwrap(), None);
+    }
+    let ssm = with_saved_route(directory, "ssm-node", |route| route.unwrap()).unwrap();
+    let request = |host: &str| saved_request(&super::super::saved::Saved { id: String::new(), target_id: "ssm-node".into(),
+        host: host.into(), remote_port: 22, local_port: 2222, auto_start: false, approval: String::new() }, &ssm).unwrap();
+    assert!(matches!(request("localhost"), PortRequest::Ssm { listen: 2222, port: 22, host: None, protocol: None }));
+    assert!(matches!(request("10.0.0.5"), PortRequest::Ssm { host: Some(host), .. } if host == "10.0.0.5"));
+    // SSM 경로의 원격 화면 프로필은 저장 터널 대상이 아니다.
+    save_draft(directory, ssm_desktop_draft(directory, "rdp-ssm", "rdp", "rdp.example.test", 3389));
+    assert_eq!(tabs.save_saved(0, directory, saved_draft("rdp-ssm", "127.0.0.1"), None, |_| panic!("승인 창을 열었습니다"))
+        .unwrap_err(), SAVED_ROUTE);
+    // 직접 입력 비밀번호 SSH 대상은 전달할 수 없다.
+    save_draft(directory, crate::connections::tests::ssh_draft(directory));
+    assert_eq!(tabs.save_saved(0, directory, saved_draft("ssh-server", "127.0.0.1"), None, |_| panic!("승인 창을 열었습니다"))
+        .unwrap_err(), super::super::ssh::AUTH_REQUIRED);
+    assert_eq!(saved_error("로컬 수신 주소 사용 중: 127.0.0.1:15432"), "포트 사용 중");
+}
+
+#[test]
+fn saved_tunnel_tab_lives_in_the_document_and_is_cleaned_on_stop_delete_and_navigation() {
+    let tabs = TunnelTabs::default();
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    save_draft(directory, crate::connections::tests::ssm_draft(directory));
+    let saved = tabs.save_saved(0, directory, saved_draft("ssm-node", "127.0.0.1"), None, |_| Ok(true)).unwrap().unwrap();
+    let handle = saved_handle(&saved.id);
+    // 승인을 마친 시작 기록을 합성 탭 소유자로 등록한다.
+    let begin = |epoch: u64, result: Option<Result<Forward, String>>| {
+        let route = Arc::new(with_saved_route(directory, "ssm-node", |route| route.unwrap()).unwrap());
+        tabs.open_as(epoch, handle.clone(), "ssm-node".into(), route, "저장 터널".into()).unwrap();
+        let mut doc = tabs.document(epoch).unwrap();
+        let owner = doc.tabs[&handle].owner.clone();
+        assert_eq!((owner.window.as_str(), owner.tab.as_str()), (epoch.to_string().as_str(), handle.as_str()));
+        let id = doc.tunnels.begin(owner, Route::Ssm { listen: ([127, 0, 0, 1], 15432).into(), node: "i-0123456789abcdef0".into(), port: 5432, host: None }).unwrap();
+        doc.tabs.get_mut(&handle).unwrap().ids.push(id);
+        doc.entries.insert(id, Entry { endpoint: String::new(), protocol: None });
+        if let Some(result) = result { doc.tunnels.finish_start(id, result).unwrap(); }
+    };
+    begin(0, None);
+    assert_eq!(saved_state(&tabs, 0, directory, &saved.id), ("starting", None));
+    // 실행 중에는 수정하지 않고, 켜기는 같은 터널을 그대로 둔다.
+    let mut edit = saved_draft("ssm-node", "127.0.0.1");
+    edit.id = Some(saved.id.clone());
+    assert_eq!(tabs.save_saved(0, directory, edit, None, |_| panic!("승인 창을 열었습니다")).unwrap_err(), SAVED_RUNNING);
+    tabs.start_saved_id(0, directory, &saved.id).unwrap();
+    assert_eq!(tabs.document(0).unwrap().tunnels.entries.len(), 1);
+    // 끄기는 합성 탭과 전달을 함께 정리한다.
+    tabs.stop_saved(0, &saved.id).unwrap();
+    let doc = tabs.document(0).unwrap();
+    assert!(doc.tabs.is_empty() && doc.entries.is_empty() && doc.tunnels.entries.is_empty());
+    drop(doc);
+    assert_eq!(saved_state(&tabs, 0, directory, &saved.id), ("stopped", None));
+
+    // 포트 충돌은 짧은 상태로 보인다.
+    begin(0, Some(Err("로컬 수신 주소 사용 중: 127.0.0.1:15432".into())));
+    assert_eq!(saved_state(&tabs, 0, directory, &saved.id), ("failed", Some("포트 사용 중".into())));
+    // 삭제는 전달을 정리하고 파일에서 지운다.
+    tabs.delete_saved(0, directory, &saved.id).unwrap();
+    assert!(tabs.document(0).unwrap().tabs.is_empty());
+    assert!(super::super::saved::load(directory).unwrap().is_empty());
+
+    // 페이지를 다시 읽으면 이전 문서의 저장 터널을 정리한다.
+    let saved = tabs.save_saved(0, directory, saved_draft("ssm-node", "127.0.0.1"), None, |_| Ok(true)).unwrap().unwrap();
+    let handle = saved_handle(&saved.id);
+    let route = Arc::new(with_saved_route(directory, "ssm-node", |route| route.unwrap()).unwrap());
+    tabs.open_as(0, handle.clone(), "ssm-node".into(), route, "저장 터널".into()).unwrap();
+    tabs.navigate(false);
+    let doc = tabs.document(1).unwrap();
+    assert!(doc.tabs.is_empty() && doc.tunnels.entries.is_empty());
+}
+
+#[test]
+fn saved_autostart_runs_once_per_document_epoch() {
+    let tabs = TunnelTabs::default();
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    let gone = super::super::saved::Saved { id: "0123456789abcdef0123456789abcdef".into(), target_id: "deleted".into(),
+        host: "127.0.0.1".into(), remote_port: 22, local_port: 2222, auto_start: true, approval: "0".repeat(64) };
+    let manual = super::super::saved::Saved { id: "fedcba9876543210fedcba9876543210".into(), auto_start: false, ..gone.clone() };
+    super::super::saved::modify(directory, |tunnels| { tunnels.extend([gone.clone(), manual.clone()]); Ok(()) }).unwrap();
+    tabs.autostart(0, directory).unwrap();
+    assert_eq!(saved_state(&tabs, 0, directory, &gone.id), ("missing", None));
+    assert_eq!(saved_state(&tabs, 0, directory, &manual.id), ("stopped", None));
+    tabs.document(0).unwrap().saved.clear();
+    tabs.autostart(0, directory).unwrap();
+    assert_eq!(saved_state(&tabs, 0, directory, &gone.id), ("stopped", None));
+    tabs.navigate(false);
+    tabs.autostart(1, directory).unwrap();
+    assert_eq!(saved_state(&tabs, 1, directory, &gone.id), ("missing", None));
+    // 이전 문서의 요청은 새 문서에서 자동 시작하지 않는다.
+    assert_eq!(tabs.autostart(0, directory).unwrap_err(), STALE);
+}
+
+#[test]
+fn saved_tunnel_commands_are_registered_in_build_capabilities_and_dispatch() {
+    let build = include_str!("../../../build.rs");
+    let capabilities = include_str!("../../../capabilities/connections.json");
+    for command in [SAVED_LIST, SAVED_SAVE, SAVED_DELETE, SAVED_START, SAVED_STOP, SAVED_AUTOSTART] {
+        assert!(handles(command), "{command}");
+        assert!(build.contains(&format!("\"{command}\"")), "{command}");
+        assert!(capabilities.contains(&format!("\"allow-{}\"", command.replace('_', "-"))), "{command}");
+    }
+    // 저장 터널 IPC는 알 수 없는 필드를 거부한다.
+    assert!(serde_json::from_value::<SavedSave>(json!({"tunnel": {"id": null, "targetId": "t", "host": "h",
+        "remotePort": 1, "localPort": 2, "autoStart": false, "direction": "remote"}})).is_err());
+    assert!(serde_json::from_value::<NoArgs>(json!({})).is_ok());
+}

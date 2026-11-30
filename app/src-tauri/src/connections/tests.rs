@@ -1256,3 +1256,117 @@ mod deleting_forgets_rdp_accounts {
         assert_eq!(logins(config.path()), ["a"]);
     }
 }
+
+mod saved_passwords {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::connections::profile::{Revision, TargetDraft, ValidatedTarget};
+
+    fn target(value: &Value, revision: Option<u64>) -> ValidatedTarget {
+        serde_json::from_value::<TargetDraft>(json!({"version": 2, "targetRevision": revision, "target": value}))
+            .unwrap().validate().unwrap()
+    }
+
+    fn saved_ssh(dir: &Path, id: &str, group: Option<&str>) -> Value {
+        let mut value = ssh_draft(dir)["target"].clone();
+        value["id"] = json!(id);
+        match group {
+            Some(group) => value["groupId"] = json!(group),
+            None => { value.as_object_mut().unwrap().remove("groupId"); }
+        }
+        value["ssh"]["auth"] = json!({"kind": "savedPassword"});
+        value
+    }
+
+    fn recording(dir: &TestDir) -> (Store, Arc<Mutex<Vec<String>>>) {
+        let forgotten = Arc::new(Mutex::new(Vec::new()));
+        (Store::new(dir.path()).record_forgotten(Arc::clone(&forgotten)), forgotten)
+    }
+
+    fn save(store: &Store, value: &Value, revision: Option<u64>) -> SaveStatus {
+        store.save_validated(target(value, revision), |_, _| None, || Ok(())).unwrap()
+    }
+
+    #[test]
+    fn saved_password_is_a_kind_only_reference_in_a_v2_file() {
+        let dir = TestDir::new();
+        let (store, forgotten) = recording(&dir);
+        let value = saved_ssh(dir.path(), "ssh-server", None);
+        assert_eq!(save(&store, &value, None), SaveStatus::Saved);
+        let file: Value = serde_json::from_slice(&fs::read(dir.file()).unwrap()).unwrap();
+        assert_eq!(file["version"], json!(2));
+        assert_eq!(file["targets"][0]["profile"]["ssh"]["auth"], json!({"kind": "savedPassword"}));
+        assert!(forgotten.lock().unwrap().is_empty());
+        let mut extra = value.clone();
+        extra["ssh"]["auth"]["password"] = json!("secret");
+        assert!(serde_json::from_value::<TargetDraft>(json!({"version": 2, "targetRevision": 1, "target": extra})).is_err());
+    }
+
+    #[test]
+    fn old_item_is_forgotten_only_after_the_file_commit() {
+        let dir = TestDir::new();
+        let (store, forgotten) = recording(&dir);
+        let name = |host: &str| crate::secrets::name("ssh-server", host, 2222, "deploy");
+        let mut value = saved_ssh(dir.path(), "ssh-server", None);
+        assert_eq!(save(&store, &value, None), SaveStatus::Saved);
+        let original = fs::read(dir.file()).unwrap();
+
+        // 설정 파일 교체가 실패하면 옛 항목을 지우지 않는다.
+        value["ssh"]["host"] = json!("new.example.test");
+        let failed = store.save_validated_with_rename(target(&value, Some(1)), |_, _| Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert!(matches!(failed, Err(StoreError::Replace(_))), "{failed:?}");
+        assert_eq!(fs::read(dir.file()).unwrap(), original);
+        assert!(forgotten.lock().unwrap().is_empty());
+
+        assert_eq!(store.save_validated_with_rename(target(&value, Some(1)), |from, to| fs::rename(from, to)).unwrap(), SaveStatus::Saved);
+        assert_eq!(*forgotten.lock().unwrap(), [name("dev.example.test")]);
+        // 이름만 바꾸면 접속 신원이 같으므로 항목을 유지한다.
+        value["displayName"] = json!("바뀐 이름");
+        assert_eq!(save(&store, &value, Some(2)), SaveStatus::Saved);
+        assert_eq!(forgotten.lock().unwrap().len(), 1);
+        // 개정 충돌은 커밋이 아니므로 지우지 않는다.
+        value["ssh"]["port"] = json!(22);
+        assert_eq!(save(&store, &value, Some(2)), SaveStatus::TargetConflict);
+        assert_eq!(forgotten.lock().unwrap().len(), 1);
+        value["ssh"]["port"] = json!(2222);
+        value["ssh"]["auth"] = json!({"kind": "manualPassword"});
+        assert_eq!(save(&store, &value, Some(3)), SaveStatus::Saved);
+        assert_eq!(*forgotten.lock().unwrap(), [name("dev.example.test"), name("new.example.test")]);
+        value["ssh"]["auth"] = json!({"kind": "savedPassword"});
+        assert_eq!(save(&store, &value, Some(4)), SaveStatus::Saved);
+        assert_eq!(forgotten.lock().unwrap().len(), 2);
+
+        assert_eq!(store.delete_target("ssh-server", Revision::new(9).unwrap(), || Ok(())).unwrap(), SaveStatus::TargetConflict);
+        assert_eq!(forgotten.lock().unwrap().len(), 2);
+        assert_eq!(store.delete_target("ssh-server", Revision::new(5).unwrap(), || Ok(())).unwrap(), SaveStatus::Saved);
+        assert_eq!(forgotten.lock().unwrap().last(), Some(&name("new.example.test")));
+    }
+
+    #[test]
+    fn group_delete_forgets_the_removed_saved_passwords() {
+        let dir = TestDir::new();
+        let (store, forgotten) = recording(&dir);
+        let group = serde_json::from_value::<crate::connections::profile::GroupDraft>(json!({
+            "version": 2, "revision": null, "group": {"id": "lab", "displayName": "lab"},
+        })).unwrap().validate().unwrap();
+        assert_eq!(store.save_group(group, || Ok(())).unwrap(), SaveStatus::Saved);
+        assert_eq!(save(&store, &saved_ssh(dir.path(), "in-lab", Some("lab")), None), SaveStatus::Saved);
+        assert_eq!(save(&store, &saved_ssh(dir.path(), "kept", None), None), SaveStatus::Saved);
+        let expected = serde_json::from_value(json!([{"kind": "target", "id": "in-lab", "revision": 1}])).unwrap();
+        assert_eq!(store.delete_group("lab", Revision::MIN, expected, || Ok(())).unwrap(), SaveStatus::Saved);
+        assert_eq!(*forgotten.lock().unwrap(), [crate::secrets::name("in-lab", "dev.example.test", 2222, "deploy")]);
+    }
+
+    #[test]
+    fn desktop_ssh_route_accepts_a_saved_password_target() {
+        let dir = TestDir::new();
+        let (store, _) = recording(&dir);
+        assert_eq!(save(&store, &saved_ssh(dir.path(), "ssh-server", None), None), SaveStatus::Saved);
+        let mut rdp = desktop_draft(dir.path(), "rdp", json!({
+            "host": "xrdp.example.test", "port": 3389, "tlsOnly": false, "route": {"kind": "ssh", "targetId": "ssh-server"},
+        }))["target"].clone();
+        rdp.as_object_mut().unwrap().remove("groupId");
+        assert_eq!(save(&store, &rdp, None), SaveStatus::Saved);
+    }
+}

@@ -6,6 +6,7 @@ use std::{
 };
 
 use libloading::Library;
+use zeroize::Zeroizing;
 
 use super::{APPLICATION, KeyAccessError, ServiceKey, decode};
 
@@ -55,8 +56,33 @@ macro_rules! with_symbols {
 
 mod prompt;
 mod write;
-pub(crate) use prompt::prompt;
-pub(crate) use write::write_new;
+pub(crate) use write::{replace_bytes, write_bytes, write_new};
+
+/// 다른 기능이 쓰는 비밀 입력 창이다. 창을 닫을 때까지 기다리고, 취소하면 `Cancelled`다.
+pub(crate) async fn prompt_secret<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    spec: &'static crate::desktop_dialog::PromptSpec,
+    description: String,
+) -> Result<Zeroizing<Vec<u8>>, KeyAccessError> {
+    let (_open, closed) = tokio::sync::watch::channel(false);
+    prompt::prompt(window, spec, description, closed).await
+}
+
+const S3_PROMPT: crate::desktop_dialog::PromptSpec = crate::desktop_dialog::PromptSpec {
+    title: "S3 호환 키 등록",
+    labels: &["_Access Key ID", "_Secret Access Key"],
+    max_len: 2560,
+    charset: crate::desktop_dialog::Charset::Utf8,
+};
+
+/// S3 호환 키 등록 창이다. 값은 액세스 키 ID, LF, 비밀 키 순서다.
+pub(crate) async fn prompt<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    description: String,
+    closed: tokio::sync::watch::Receiver<bool>,
+) -> Result<Zeroizing<Vec<u8>>, KeyAccessError> {
+    prompt::prompt(window, &S3_PROMPT, description, closed).await
+}
 
 const SECRET_SEARCH_ALL: c_uint = 1 << 1;
 
@@ -67,9 +93,12 @@ struct Attributes {
 }
 
 impl Attributes {
-    fn new(target: &str) -> Result<Self, KeyAccessError> {
+    fn new(application: &str, target: &str) -> Result<Self, KeyAccessError> {
+        if application.is_empty() || target.is_empty() {
+            return Err(KeyAccessError::Invalid);
+        }
         let target = CString::new(target).map_err(|_| KeyAccessError::Invalid)?;
-        let application = CString::new(APPLICATION).map_err(|_| KeyAccessError::Invalid)?;
+        let application = CString::new(application).map_err(|_| KeyAccessError::Invalid)?;
         unsafe { with_symbols!(library, {
             let hash = symbol!(g_str_hash: unsafe extern "C" fn(*const c_void) -> c_uint);
             let equal = symbol!(g_str_equal: unsafe extern "C" fn(*const c_void, *const c_void) -> c_int);
@@ -88,7 +117,12 @@ impl Attributes {
 }
 
 pub(super) fn read(target: &str) -> Result<ServiceKey, KeyAccessError> {
-    let attributes = Attributes::new(target)?;
+    decode(&read_bytes(APPLICATION, target)?)
+}
+
+/// `application`과 `target` 속성이 모두 같은 항목 하나만 읽는다. 둘 이상이면 거부한다.
+pub(crate) fn read_bytes(application: &str, target: &str) -> Result<Zeroizing<Vec<u8>>, KeyAccessError> {
+    let attributes = Attributes::new(application, target)?;
     unsafe { with_symbols!(library, {
         let search = symbol!(secret_service_search_sync: unsafe extern "C" fn(
             Ptr, *const c_void, Ptr, c_uint, Ptr, *mut Ptr,
@@ -153,6 +187,97 @@ pub(super) fn read(target: &str) -> Result<ServiceKey, KeyAccessError> {
         if payload.is_null() {
             return Err(KeyAccessError::Invalid);
         }
-        decode(slice::from_raw_parts(payload, len))
+        Ok(Zeroizing::new(slice::from_raw_parts(payload, len).to_vec()))
     }) }
+}
+
+/// 같은 속성의 항목을 모두 지운다. 지울 항목이 없으면 `Missing`이다.
+pub(crate) fn delete_bytes(application: &str, target: &str) -> Result<(), KeyAccessError> {
+    let attributes = Attributes::new(application, target)?;
+    unsafe { with_symbols!(library, {
+        let search = symbol!(secret_service_search_sync: unsafe extern "C" fn(
+            Ptr, *const c_void, Ptr, c_uint, Ptr, *mut Ptr,
+        ) -> *mut List);
+        let free_list = symbol!(g_list_free_full: unsafe extern "C" fn(*mut List, Release));
+        let unref = symbol!(g_object_unref: Release);
+        let error_free = symbol!(g_error_free: Release);
+        let service_get =
+            symbol!(secret_service_get_sync: unsafe extern "C" fn(c_uint, Ptr, *mut Ptr) -> Ptr);
+        let delete = symbol!(secret_item_delete_sync: unsafe extern "C" fn(Ptr, Ptr, *mut Ptr) -> c_int);
+
+        let mut error = null_mut();
+        let service = service_get(0, null_mut(), &mut error);
+        if !error.is_null() {
+            error_free(error);
+            return Err(KeyAccessError::Unavailable);
+        }
+        if service.is_null() {
+            return Err(KeyAccessError::Unavailable);
+        }
+        let service = Owned(service, unref);
+        let mut error = null_mut();
+        let items = search(
+            service.0,
+            null(),
+            attributes.table.0,
+            SECRET_SEARCH_ALL,
+            null_mut(),
+            &mut error,
+        );
+        let items = SearchResults(items, free_list, unref);
+        if !error.is_null() {
+            error_free(error);
+            return Err(KeyAccessError::Unavailable);
+        }
+        let mut item = items.0;
+        if item.is_null() {
+            return Err(KeyAccessError::Missing);
+        }
+        while let Some(current) = item.as_ref() {
+            let mut error = null_mut();
+            if delete(current.data, null_mut(), &mut error) == 0 {
+                if !error.is_null() {
+                    error_free(error);
+                }
+                return Err(KeyAccessError::Unavailable);
+            }
+            item = current.next;
+        }
+        Ok(())
+    }) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Write, process::{Command, Stdio}};
+
+    use super::*;
+
+    const TARGET: &str = "dev.zxt.desktop.s3:v1:test-only-0000";
+
+    /// v0.1.1의 `write_new`와 같은 속성으로 secret-tool이 만든 항목을 새 층으로 읽는다.
+    #[test]
+    #[ignore = "실제 Secret Service와 secret-tool에 시험 항목을 쓴다"]
+    fn item_written_before_the_raw_layer_is_read_and_not_duplicated() {
+        let _ = delete_bytes(APPLICATION, TARGET);
+        let mut store = Command::new("secret-tool")
+            .args(["store", "--label=ZXT S3 · test", "application", APPLICATION, "target", TARGET])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        store.stdin.take().unwrap().write_all(b"S02_TEST_ONLY_ACCESS_KEY\nS02_TEST_ONLY_SECRET").unwrap();
+        assert!(store.wait().unwrap().success());
+
+        let key = read(TARGET).unwrap();
+        assert!(key.0.access_key_id() == "S02_TEST_ONLY_ACCESS_KEY");
+        assert!(key.0.secret_access_key() == "S02_TEST_ONLY_SECRET");
+        assert_eq!(
+            write_new(TARGET, "label", &mut b"a\nb".to_vec(), || Ok(())),
+            Err(KeyAccessError::AlreadyExists)
+        );
+        assert_eq!(read_bytes("dev.zxt.desktop.ssh", TARGET).err(), Some(KeyAccessError::Missing));
+        delete_bytes(APPLICATION, TARGET).unwrap();
+        assert_eq!(read_bytes(APPLICATION, TARGET).err(), Some(KeyAccessError::Missing));
+        assert_eq!(delete_bytes(APPLICATION, TARGET), Err(KeyAccessError::Missing));
+    }
 }

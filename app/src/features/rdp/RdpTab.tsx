@@ -6,23 +6,16 @@ import { createFitScheduler, fitSize, type DesktopFit } from "../remoteDesktop/f
 import type { RemoteDesktopSize } from "../remoteDesktop/session";
 import type { DesktopTunnelSource } from "../tunnels/tunnelIpc";
 import { IconButton } from "../ui/controls";
-import { BUSY_NOTICE, connect, type Capabilities, type Connection } from "./session";
+import { connect, type Capabilities, type Connection } from "./session";
 
 const noChannels: Capabilities = { copy: false, paste: false, resize: false };
 /** 창 크기 변경이 이 시간 동안 멈추면 원격 해상도를 맞춘다. */
 export const FIT_DELAY_MS = 400;
 /** 첫 화면 영역 크기를 이 시간 안에 받지 못하면 기본 크기로 연결한다. */
 const VIEWPORT_WAIT_MS = 1000;
-/** 직접 요청한 해상도가 이 시간 뒤에도 그대로면 알린다. */
-export const APPLY_WAIT_MS = 5000;
-export const NOT_APPLIED_NOTICE = "서버가 해상도를 바꾸지 않았습니다";
 /** 같은 크기의 창 맞춤 요청이 이 횟수를 넘게 `retry`로 돌아오면 알린다. */
 export const RETRY_NOTICE_AFTER = 5;
 export const RESIZE_WAIT_NOTICE = "해상도 변경 대기";
-const scaleOf = () => Math.round((window.devicePixelRatio || 1) * 100);
-/** 서버가 정한 크기를 다시 연결 크기로 쓸 때 Display Control 범위(짝수 폭, 200 이상)로 맞춘다. */
-const evenSize = ({ width, height }: RemoteDesktopSize): DesktopFit =>
-  ({ width: Math.max(200, width - (width % 2)), height: Math.max(200, height), scale: scaleOf() });
 
 type Draft = { host: string; port: number; tlsOnly: boolean; source?: DesktopTunnelSource };
 
@@ -58,10 +51,9 @@ export function RdpTab({ active, label, source, preset, autoStart, onSecurityMod
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [closeStatus, setCloseStatus] = useState<"closing" | "unconfirmed">();
-  const [fit, setFit] = useState(true);
   const [remoteSize, setRemoteSize] = useState<RemoteDesktopSize>();
   /** 크기 변경 콜백과 타이머가 읽는 최신 값이다. */
-  const latest = useRef({ connection, ready, resize: channels.resize, fit, active });
+  const latest = useRef({ connection, ready, resize: channels.resize, active });
   /** `scale`은 서버에 마지막으로 알린 배율이다. `requested`는 크기와 배율을 합친 마지막 요청이다. */
   const display = useRef<{
     view?: RemoteDesktopSize; remote?: RemoteDesktopSize; scale?: number; requested?: string;
@@ -71,7 +63,6 @@ export function RdpTab({ active, label, source, preset, autoStart, onSecurityMod
   }>({});
   const fitter = useRef<ReturnType<typeof createFitScheduler>>(undefined);
   fitter.current ??= createFitScheduler(FIT_DELAY_MS, () => requestFit());
-  const applyCheck = useRef<ReturnType<typeof setTimeout>>(undefined);
   const forwardedAddress = forwarded(source);
   const loginMode = opening?.tlsOnly ? "NLA, 미지원 시 TLS 전용(표준 RDP 보안 없음)" : "NLA";
 
@@ -79,19 +70,19 @@ export function RdpTab({ active, label, source, preset, autoStart, onSecurityMod
     stopTimers();
     void cancel.current?.().catch(() => { });
   }, []);
-  useLayoutEffect(() => { latest.current = { connection, ready, resize: channels.resize, fit, active }; });
-  useEffect(() => { if (fit && ready) requestFit(); }, [fit, ready, remoteSize, channels.resize, active]);
+  useLayoutEffect(() => { latest.current = { connection, ready, resize: channels.resize, active }; });
+  useEffect(() => { if (ready) requestFit(); }, [ready, remoteSize, channels.resize, active]);
   useImperativeHandle(ref, () => ({ requestClose }));
 
   /**
-   * 창에 맞춤에서 화면 영역의 장치 픽셀 크기와 배율을 서버에 요청한다. 서버가 다른 크기를 적용해도 같은 요청을 되풀이하지 않는다.
+   * 화면 영역의 장치 픽셀 크기와 배율을 서버에 요청한다. 서버가 다른 크기를 적용해도 같은 요청을 되풀이하지 않는다.
    * 화면 전환이나 작업 중이라 보내지 못한 요청은 잠시 뒤 다시 요청한다.
    */
   function requestFit() {
-    const { connection, ready, resize, fit, active } = latest.current;
+    const { connection, ready, resize, active } = latest.current;
     const { view, remote, scale, requested } = display.current;
     const target = view && fitSize(view, window.devicePixelRatio);
-    if (!fit || !target || !connection || !ready || !resize || !active) return;
+    if (!target || !connection || !ready || !resize || !active) return;
     const key = `${target.width}x${target.height}@${target.scale}`;
     if ((remote?.width === target.width && remote.height === target.height && scale === target.scale) || requested === key) return;
     display.current.requested = key;
@@ -110,10 +101,9 @@ export function RdpTab({ active, label, source, preset, autoStart, onSecurityMod
     });
   }
 
-  /** 첫 크기 대기, 창 맞춤 지연, 적용 확인 타이머를 멈춘다. 기다리던 첫 크기는 기본 크기로 끝낸다. */
+  /** 첫 크기 대기와 창 맞춤 지연 타이머를 멈춘다. 기다리던 첫 크기는 기본 크기로 끝낸다. */
   function stopTimers() {
     fitter.current?.cancel();
-    clearTimeout(applyCheck.current);
     clearTimeout(display.current.wait);
     const initial = display.current.initial;
     display.current.initial = undefined;
@@ -128,26 +118,7 @@ export function RdpTab({ active, label, source, preset, autoStart, onSecurityMod
     if (initial) {
       clearTimeout(display.current.wait);
       initial(fitSize(size, window.devicePixelRatio));
-    } else if (latest.current.fit && display.current.view === size) fitter.current?.schedule();
-  }
-
-  function applyFixed(width: number, height: number) {
-    const connection = latest.current.connection;
-    if (!connection) return;
-    const before = display.current.remote;
-    const scale = scaleOf();
-    setNotice("");
-    void connection.resize({ width, height, scale }).then((result) => {
-      if (result === "sent") display.current.scale = scale;
-      else if (result === "retry") setNotice(BUSY_NOTICE);
-    });
-    clearTimeout(applyCheck.current);
-    applyCheck.current = setTimeout(() => {
-      const now = display.current.remote;
-      if (now && before && now.width === before.width && now.height === before.height && (now.width !== width || now.height !== height)) {
-        setNotice((current) => current || NOT_APPLIED_NOTICE);
-      }
-    }, APPLY_WAIT_MS);
+    } else if (display.current.view === size) fitter.current?.schedule();
   }
 
   function reset() {
@@ -191,21 +162,17 @@ export function RdpTab({ active, label, source, preset, autoStart, onSecurityMod
     setError("");
     setOpening({ host: draft.source ? draft.host.toLowerCase() : draft.host, port: draft.port, forwardedAddress: forwarded(draft.source), tlsOnly: draft.tlsOnly });
     onSecurityMode?.(draft.tlsOnly);
-    // 창에 맞춤이면 화면 영역을 잰 크기로, 고정이면 직전 원격 크기로 연결한다.
+    // 화면 영역을 잰 크기로 연결한다.
     const initial = Promise.withResolvers<DesktopFit | undefined>();
-    const fixed = display.current.remote;
     display.current.requested = undefined;
     display.current.retries = undefined;
     void initial.promise.then((size) => { display.current.scale = size?.scale; });
-    if (!fit && fixed) initial.resolve(evenSize(fixed));
-    else {
-      display.current.initial = initial.resolve;
-      display.current.wait = setTimeout(() => {
-        if (display.current.initial !== initial.resolve) return;
-        display.current.initial = undefined;
-        initial.resolve(undefined);
-      }, VIEWPORT_WAIT_MS);
-    }
+    display.current.initial = initial.resolve;
+    display.current.wait = setTimeout(() => {
+      if (display.current.initial !== initial.resolve) return;
+      display.current.initial = undefined;
+      initial.resolve(undefined);
+    }, VIEWPORT_WAIT_MS);
     cancel.current = connect(draft, setConnection,
       setChannels, (value, size) => {
         setReady(value);
@@ -282,20 +249,6 @@ export function RdpTab({ active, label, source, preset, autoStart, onSecurityMod
         <button type="button" disabled={!active || !ready || !channels.paste} onClick={(event) => {
           if (event.nativeEvent.isTrusted) { setNotice(""); connection.clipboard("paste"); }
         }}>붙여넣기</button>
-        <form key={remoteSize ? `${remoteSize.width}x${remoteSize.height}` : ""} className="remote-desktop-toolbar" onSubmit={(event) => {
-          event.preventDefault();
-          if (!event.nativeEvent.isTrusted || fit || !active || !ready || !channels.resize) return;
-          const size = new FormData(event.currentTarget);
-          applyFixed(Number(size.get("width")), Number(size.get("height")));
-        }}>
-          <label><input type="checkbox" checked={fit} onChange={(event) => {
-            display.current.requested = undefined;
-            setFit(event.target.checked);
-          }} /> 창에 맞춤</label>
-          <label>너비 <input name="width" type="number" defaultValue={remoteSize?.width ?? 1024} min={200} max={4096} step={2} required disabled={fit} /></label>
-          <label>높이 <input name="height" type="number" defaultValue={remoteSize?.height ?? 768} min={200} max={4096} required disabled={fit} /></label>
-          <button type="submit" disabled={fit || !active || !ready || !channels.resize}>해상도 변경</button>
-        </form>
       </>}
     </div>}
     {closeStatus === "closing" && <div role="status">종료 중</div>}

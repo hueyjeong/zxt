@@ -1,5 +1,5 @@
 mod auth;
-mod compatible;
+pub(crate) mod compatible;
 mod download;
 pub(crate) mod ipc;
 mod object_edit;

@@ -21,16 +21,41 @@ struct Process {
     stop: DropGuard,
     ended: CancellationToken,
     worker: Option<JoinHandle<io::Result<(ExitStatus, String)>>>,
+    // OS 저장소 비밀번호 대상은 askpass 교환을 세션 수명 동안 보관한다.
+    #[cfg(any(windows, target_os = "linux"))]
+    _exchange: Option<crate::local_auth::Exchange>,
 }
 
 impl Session {
     pub(crate) async fn connect(plan: Arc<ConnectionPlan>, cancel: CancellationToken, worker: TaskTrackerToken) -> Result<Self> {
-        let command = Self::command(&plan)?;
+        let mut command = Self::command(&plan)?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if plan.saved_password() {
+            let program = std::path::PathBuf::from(command.as_std().get_program());
+            let askpass = Self::askpass(crate::local_auth::Askpass::prepare(Arc::clone(&plan), &program), &mut command)?;
+            return Self::spawn_with(plan, cancel, worker, command, DEADLINE, Some(askpass)).await;
+        }
         Self::spawn(plan, cancel, worker, command, DEADLINE).await
     }
 
+    /// OS 저장소 비밀번호 대상의 askpass 환경을 SFTP 명령에 붙인다.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn askpass(
+        prepared: std::result::Result<crate::local_auth::Askpass, crate::local_auth::Error>, command: &mut Command,
+    ) -> Result<crate::local_auth::Askpass> {
+        let askpass = prepared.map_err(|error| Error::Terminal(crate::ssh::terminal::stored_error(&error)))?;
+        for (key, value) in askpass.environment() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        Ok(askpass)
+    }
+
     pub(super) fn command(plan: &ConnectionPlan) -> Result<Command> {
-        let invocation = plan.invocation(Client::Sftp).map_err(|error| {
+        let invocation = if plan.saved_password() { plan.saved_invocation(Client::Sftp) } else { plan.invocation(Client::Sftp) };
+        let invocation = invocation.map_err(|error| {
             Error::Terminal(match error {
                 crate::ssh::Error::StoredSftpAskpassRequired =>
                     "SFTP는 저장된 SSH 암호의 별도 승인을 지원하지 않습니다".into(),
@@ -53,13 +78,28 @@ impl Session {
 
     pub(super) async fn spawn(
         plan: Arc<ConnectionPlan>, cancel: CancellationToken, worker: TaskTrackerToken,
+        command: Command, deadline: Duration,
+    ) -> Result<Self> {
+        #[cfg(any(windows, target_os = "linux"))]
+        return Self::spawn_with(plan, cancel, worker, command, deadline, None).await;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Self::spawn_with(plan, cancel, worker, command, deadline).await
+    }
+
+    async fn spawn_with(
+        plan: Arc<ConnectionPlan>, cancel: CancellationToken, worker: TaskTrackerToken,
         mut command: Command, deadline: Duration,
+        #[cfg(any(windows, target_os = "linux"))] askpass: Option<crate::local_auth::Askpass>,
     ) -> Result<Self> {
         if cancel.is_cancelled() {
             return Err(Error::Disconnected);
         }
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .kill_on_drop(true).spawn().map_err(Error::Spawn)?;
+        // 확인한 ssh 자식이 아니면 교환을 시작하지 않고 kill_on_drop으로 자식을 끝낸다.
+        #[cfg(any(windows, target_os = "linux"))]
+        let exchange = askpass.map(|askpass| askpass.start(crate::local_auth::Process::from_tokio_child(&child)))
+            .transpose().map_err(|error| Error::Terminal(crate::ssh::terminal::stored_error(&error)))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -85,7 +125,11 @@ impl Session {
             let _ = timeout(Duration::from_millis(100), drain_stderr(&mut stderr, &mut diagnostics)).await;
             Ok((status, String::from_utf8_lossy(&diagnostics).into_owned()))
         });
-        let mut process = Process { stop: cancel.drop_guard(), ended, worker: Some(worker) };
+        let mut process = Process {
+            stop: cancel.drop_guard(), ended, worker: Some(worker),
+            #[cfg(any(windows, target_os = "linux"))]
+            _exchange: exchange,
+        };
         let result = process.race(deadline, Connection::from_subsystem(plan, stdin, stdout, 60)).await;
         let connection = match result.and_then(|result| result) {
             Ok(connection) => connection,
@@ -130,6 +174,8 @@ impl Session {
                 stop: CancellationToken::new().drop_guard(),
                 ended: CancellationToken::new(),
                 worker: None,
+                #[cfg(any(windows, target_os = "linux"))]
+                _exchange: None,
             },
             deadline: DEADLINE,
         }

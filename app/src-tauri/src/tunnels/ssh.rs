@@ -26,6 +26,7 @@ use windows::Readiness;
 mod tests;
 
 pub(super) type SavedSsh = (std::num::NonZeroU64, Ssh);
+pub(super) const AUTH_REQUIRED: &str = "SSH 전달에는 Agent, 키 파일 또는 저장된 비밀번호 인증이 필요합니다";
 
 pub(crate) struct Start {
     id: TunnelId,
@@ -62,10 +63,10 @@ impl<T: Transport> Tunnels<T> {
             if !matches!(ssh.transport, SshTransport::Direct {}) {
                 return Err("SSH-over-SSM 전달을 사용할 수 없습니다".into());
             }
-            if !matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. }) {
-                return Err("SSH 전달에는 Agent 또는 비대화형 키 인증이 필요합니다".into());
+            if !matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. } | SshAuth::SavedPassword {}) {
+                return Err(AUTH_REQUIRED.into());
             }
-            let (_, connection) = terminal::saved(directory, &ssh, &tokio_util::sync::CancellationToken::new())?.into_parts();
+            let (_, connection) = terminal::saved(directory, server, &ssh, &tokio_util::sync::CancellationToken::new())?.into_parts();
             Ok(connection)
         })??;
         let id = self.begin(owner, route).ok_or("터널 탭이 닫혔습니다")?;
@@ -94,29 +95,46 @@ pub(crate) struct SshChild {
     plan: SshPlan,
     deadline: Instant,
     ready: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    _exchange: Option<crate::local_auth::Exchange>,
     _connection: Arc<ConnectionPlan>,
 }
 
 impl SshChild {
     fn spawn(connection: Arc<ConnectionPlan>, plan: SshPlan) -> Result<Self, String> {
-        let call = connection.invocation(Client::Ssh).map_err(|error| format!("SSH 전달 준비: {error:?}"))?;
-        let mut command = Command::new(call.program);
-        command.args(&call.args[..2]);
-        command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
-        for &(key, value) in call.environment {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
-        }
-        command.env_remove("BW_SESSION");
-        silent(&mut command);
+        let (mut command, call) = base_command(&connection)?;
+        // OS 저장소 비밀번호는 askpass로 한 번만 묻는다. 그 밖의 인증은 입력을 기다리지 않는다.
+        #[cfg(any(windows, target_os = "linux"))]
+        let askpass = connection.saved_password().then(|| {
+            let askpass = crate::local_auth::Askpass::prepare(Arc::clone(&connection), call.program)
+                .map_err(|error| format!("SSH 전달 준비: {}", crate::ssh::terminal::stored_error(&error)))?;
+            for (key, value) in askpass.environment() {
+                match value {
+                    Some(value) => command.env(key, value),
+                    None => command.env_remove(key),
+                };
+            }
+            Ok::<_, String>(askpass)
+        }).transpose()?;
         let readiness = Readiness::configure(&mut command, call.program, &plan)?;
         if local_conflict(plan.listener()) {
             return Err(end(plan.observe(Event::Ended(Failure::BindConflict))));
         }
-        let child = command.args(&call.args[2..]).spawn().map_err(|error| format!("SSH 전달 시작: {error}"))?;
-        Ok(Self { child, readiness, plan, deadline: Instant::now() + Duration::from_secs(15), ready: false, _connection: connection })
+        let mut child = command.args(&call.args[2..]).spawn().map_err(|error| format!("SSH 전달 시작: {error}"))?;
+        #[cfg(any(windows, target_os = "linux"))]
+        let exchange = match askpass.map(|askpass| askpass.start(crate::local_auth::Process::from_std_child(&child))).transpose() {
+            Ok(exchange) => exchange,
+            Err(error) => {
+                let _ = stop(&mut child);
+                return Err(format!("SSH 전달 시작: {}", crate::ssh::terminal::stored_error(&error)));
+            }
+        };
+        Ok(Self {
+            child, readiness, plan, deadline: Instant::now() + Duration::from_secs(15), ready: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            _exchange: exchange,
+            _connection: connection,
+        })
     }
 
     fn poll(&mut self) -> Result<bool, String> {
@@ -133,10 +151,11 @@ impl SshChild {
         if self.ready {
             return Ok(true);
         }
-        if Instant::now() >= self.deadline {
-            return Err("SSH 전달 확인 시간 초과".into());
-        }
+        // 상태 조회가 늦게 와도 이미 수신 중이면 준비다. 기한은 아직 준비되지 않았을 때만 적용한다.
         if !self.readiness.poll(&self.child, &self.plan)? {
+            if Instant::now() >= self.deadline {
+                return Err("SSH 전달 확인 시간 초과".into());
+            }
             return Ok(false);
         }
         self.ready = self.child.try_wait().map_err(|error| format!("SSH 자식 상태: {error}"))?.is_none();
@@ -184,6 +203,25 @@ impl Drop for SshChild {
     fn drop(&mut self) {
         let _ = self.close();
     }
+}
+
+/// 전달 자식의 실행 파일·설정 인자·환경이다. 목적지 인자는 수신 설정 뒤에 붙인다.
+fn base_command(connection: &ConnectionPlan) -> Result<(Command, crate::ssh::Invocation<'_>), String> {
+    let saved = connection.saved_password();
+    let call = if saved { connection.saved_invocation(Client::Ssh) } else { connection.invocation(Client::Ssh) }
+        .map_err(|error| format!("SSH 전달 준비: {error:?}"))?;
+    let mut command = Command::new(call.program);
+    command.args(&call.args[..2]);
+    command.args(["-o", if saved { "NumberOfPasswordPrompts=1" } else { "BatchMode=yes" }, "-o", "ConnectTimeout=10"]);
+    for &(key, value) in call.environment {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    command.env_remove("BW_SESSION");
+    silent(&mut command);
+    Ok((command, call))
 }
 
 pub(super) fn silent(command: &mut Command) {

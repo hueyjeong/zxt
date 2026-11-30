@@ -30,8 +30,11 @@ use windows_sys::Win32::{
 
 use super::TrustedFile;
 
-pub(super) fn check_install(path: &Path) -> io::Result<()> {
-    crate::ssm::windows_acl::protected_executable(path)
+pub(super) fn check_install(path: &Path, trust: super::HelperTrust) -> io::Result<()> {
+    match trust {
+        super::HelperTrust::Strict => crate::ssm::windows_acl::protected_executable(path),
+        super::HelperTrust::CurrentUser => crate::ssm::windows_acl::user_executable(path),
+    }
 }
 
 pub(super) struct Handle(OwnedHandle);
@@ -53,8 +56,8 @@ impl Handle {
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
     }
 
-    pub(super) fn from_child(child: &dyn portable_pty::Child, pid: u32) -> io::Result<Self> {
-        let borrowed = child.as_raw_handle().ok_or(io::ErrorKind::NotFound)?;
+    /// 자식 객체가 빌려준 핸들을 복제해 소유한다. 복제한 핸들의 PID가 다르면 거부한다.
+    pub(super) fn from_raw(borrowed: HANDLE, pid: u32) -> io::Result<Self> {
         let current = unsafe { GetCurrentProcess() };
         let owned = duplicate(current, borrowed)?;
         if unsafe { GetProcessId(owned.as_raw_handle()) } != pid {

@@ -17,7 +17,7 @@ pub(crate) fn register(directory: &Path, draft: profile::ValidatedDraft) -> Resu
         Ok(store::SaveStatus::Saved) => Ok((id, profile::Revision::MIN.to_string())),
         Ok(store::SaveStatus::GroupConflict) => Err(Error::GroupConflict),
         Ok(store::SaveStatus::TargetConflict) => Err(Error::TargetConflict),
-        // 원격 화면의 SSH 경로는 Agent·키 파일 인증의 저장된 직접 SSH 대상만 가리킨다.
+        // 원격 화면의 SSH 경로는 Agent·키 파일·저장 비밀번호 인증의 저장된 직접 SSH 대상만 가리킨다.
         Ok(store::SaveStatus::Referenced(_)) | Err(store::StoreError::DesktopRoute) => Err(Error::InvalidRequest),
         Err(_) => Err(Error::StoreUnavailable),
     }
@@ -87,6 +87,14 @@ pub(crate) fn with_saved_route<T>(directory: &Path, id: &str, read: impl FnOnce(
         });
         read(saved)
     }).map_err(|error| format!("프로필 읽기: {error:?}"))
+}
+
+pub(crate) use store::ConfigFiles;
+
+/// 연결 설정 잠금 아래에서 옆의 설정 파일을 읽고 쓴다. 잠금을 쥔 동안 연결 설정을 읽으면 교착되므로 `change`에서 읽지 않는다.
+pub(crate) fn with_config_files<T>(directory: &Path, change: impl FnOnce(&ConfigFiles<'_>) -> T) -> Result<T, String> {
+    ipc::prepare_config_parent(directory)?;
+    store::Store::new(directory).with_files(change).map_err(|error| format!("설정 잠금: {error:?}"))
 }
 
 #[cfg(test)]

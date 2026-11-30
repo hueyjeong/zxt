@@ -61,7 +61,7 @@ pub(super) enum StoreError {
     MissingGroup,
     GroupCycle,
     GroupDepth,
-    /// 원격 화면의 SSH 경로가 Agent·키 파일 인증의 저장된 직접 SSH 대상을 가리키지 않는다.
+    /// 원격 화면의 SSH 경로가 Agent·키 파일·저장 비밀번호 인증의 저장된 직접 SSH 대상을 가리키지 않는다.
     DesktopRoute,
     RevisionExhausted,
     Replace(io::Error),
@@ -104,6 +104,9 @@ pub(super) struct Store {
     directory: PathBuf,
     #[cfg(test)]
     on_lock_wait: Option<Box<dyn Fn() + Send + Sync>>,
+    /// 시험은 OS 저장소 대신 지운 비밀번호 항목 이름을 여기에 모은다.
+    #[cfg(test)]
+    forgotten: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 impl Store {
@@ -115,13 +118,31 @@ impl Store {
             (Some(parent), Some(name)) => parent.join(name),
             _ => directory.into(),
         };
-        Self { directory, #[cfg(test)] on_lock_wait: None }
+        Self { directory, #[cfg(test)] on_lock_wait: None, #[cfg(test)] forgotten: None }
     }
 
     #[cfg(test)]
     pub(super) fn observe_lock_wait(mut self, on_wait: impl Fn() + Send + Sync + 'static) -> Self {
         self.on_lock_wait = Some(Box::new(on_wait));
         self
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_forgotten(mut self, forgotten: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+        self.forgotten = Some(forgotten);
+        self
+    }
+
+    /// 커밋한 변경으로 쓸모없어진 저장 비밀번호 항목을 지운다. 실패해도 저장 결과는 바꾸지 않는다.
+    fn forget(&self, names: Vec<String>) {
+        #[cfg(test)]
+        if let Some(forgotten) = &self.forgotten {
+            forgotten.lock().unwrap().extend(names);
+            return;
+        }
+        for name in names {
+            let _ = crate::secrets::delete(&name);
+        }
     }
 
     pub(super) fn load(&self) -> Result<ProfileFile, StoreError> {
@@ -185,7 +206,7 @@ impl Store {
         self.save_target(draft, authorize, committed, |_, target| {
             validate_tested_account(tested_account_id.as_deref(), target.method().uses_tested_account())?;
             Ok(tested_account_id)
-        })
+        }, |from, to| fs::rename(from, to))
     }
 
     pub(super) fn register(&self, draft: ValidatedDraft) -> Result<SaveStatus, StoreError> {
@@ -217,7 +238,8 @@ impl Store {
         expected: Vec<Expected>,
         authorize: impl FnMut() -> Result<(), String>,
     ) -> Result<SaveStatus, StoreError> {
-        self.modify(authorize, || {}, |from, to| fs::rename(from, to), |file| {
+        let mut stale = Vec::new();
+        let status = self.modify(authorize, || {}, |from, to| fs::rename(from, to), |file| {
             if !file.groups.iter().any(|entry| entry.profile.id.as_str() == id && entry.revision == revision) {
                 return Ok(SaveStatus::GroupConflict);
             }
@@ -242,10 +264,16 @@ impl Store {
             if expected.len() != count || expected != actual {
                 return Ok(SaveStatus::GroupConflict);
             }
+            stale = file.targets.iter().filter(|entry| in_removed(entry.profile.group_id.as_ref()))
+                .filter_map(|entry| password_name(&entry.profile)).collect();
             file.targets.retain(|entry| !in_removed(entry.profile.group_id.as_ref()));
             file.groups.retain(|entry| !removed.contains(entry.profile.id.as_str()));
             Ok(SaveStatus::Saved)
-        })
+        })?;
+        if status == SaveStatus::Saved {
+            self.forget(stale);
+        }
+        Ok(status)
     }
 
     pub(super) fn delete_target(
@@ -254,15 +282,20 @@ impl Store {
         revision: Revision,
         authorize: impl FnMut() -> Result<(), String>,
     ) -> Result<SaveStatus, StoreError> {
-        self.modify(authorize, || {}, |from, to| fs::rename(from, to), |file| {
+        let mut stale = None;
+        let status = self.modify(authorize, || {}, |from, to| fs::rename(from, to), |file| {
             match file.targets.iter().position(|entry| entry.profile.id.as_str() == id) {
                 Some(index) if file.targets[index].revision == revision => {
-                    file.targets.remove(index);
+                    stale = password_name(&file.targets.remove(index).profile);
                     Ok(SaveStatus::Saved)
                 }
                 _ => Ok(SaveStatus::TargetConflict),
             }
-        })
+        })?;
+        if status == SaveStatus::Saved {
+            self.forget(stale.into_iter().collect());
+        }
+        Ok(status)
     }
 
     /// 연결 시험 없이 입력 검증만 거쳐 대상을 저장한다. SSM과 S3의 계정은 방식, 프로필, 리전이 같으면 저장본을
@@ -281,25 +314,39 @@ impl Store {
             }
             (_, Some((_, profile, region))) => configured_account(profile, region)
                 .filter(|account| validate_tested_account(Some(account), true).is_ok()),
-        }))
+        }), |from, to| fs::rename(from, to))
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_validated_with_rename(
+        &self,
+        draft: ValidatedTarget,
+        rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> Result<SaveStatus, StoreError> {
+        self.save_target(draft, || Ok(()), || {}, |_, _| Ok(None), rename)
     }
 
     /// 대상의 개정이 저장본과 같을 때만 대상을 추가하거나 바꾼다. `account`는 기존 항목을 보고 기록할 계정을 정한다.
+    /// 커밋에 성공한 뒤에만 접속 신원이나 인증 방식이 바뀐 옛 저장 비밀번호 항목을 지운다.
     fn save_target(
         &self,
         draft: ValidatedTarget,
         authorize: impl FnMut() -> Result<(), String>,
         committed: impl FnOnce(),
         account: impl FnOnce(Option<&Entry<Target>>, &Target) -> Result<Option<String>, StoreError>,
+        rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> Result<SaveStatus, StoreError> {
         let (target, revision) = draft.into_parts();
         let id = target.id.clone();
-        self.modify(authorize, committed, |from, to| fs::rename(from, to), |file| {
+        let mut stale = None;
+        let status = self.modify(authorize, committed, rename, |file| {
             let old = file.targets.iter_mut().find(|entry| entry.profile.id == target.id);
             if old.as_ref().map(|entry| entry.revision) != revision {
                 return Ok(SaveStatus::TargetConflict);
             }
             let account = account(old.as_deref(), &target)?;
+            stale = old.as_ref().and_then(|entry| password_name(&entry.profile))
+                .filter(|name| password_name(&target).as_ref() != Some(name));
             let entry = match old {
                 Some(entry) => { entry.update(target)?; entry }
                 None => {
@@ -310,7 +357,11 @@ impl Store {
             entry.tested_account_id = account;
             file.require_route(&id)?;
             Ok(SaveStatus::Saved)
-        })
+        })?;
+        if status == SaveStatus::Saved {
+            self.forget(stale.into_iter().collect());
+        }
+        Ok(status)
     }
 
     fn save_with_rename(
@@ -481,7 +532,60 @@ impl Store {
     }
 }
 
+/// 연결 설정 잠금을 쥔 동안 같은 디렉터리의 다른 설정 파일을 읽고 쓴다. 저장 터널 파일이 쓴다.
+pub(crate) struct ConfigFiles<'a>(&'a Path);
+
+impl ConfigFiles<'_> {
+    pub(crate) fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let mut input = match open_regular(&self.0.join(name), OpenOptions::new().read(true)) {
+            Ok(input) => input,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut contents = Vec::new();
+        input.read_to_end(&mut contents)?;
+        Ok(Some(contents))
+    }
+
+    /// `<name>.tmp`에 끝까지 쓰고 기존 파일의 권한을 옮긴 뒤 원자적으로 교체한다.
+    pub(crate) fn write(&self, name: &str, contents: &[u8]) -> io::Result<()> {
+        let destination = self.0.join(name);
+        let temporary = self.0.join(format!("{name}.tmp"));
+        match fs::symlink_metadata(&temporary) {
+            Ok(metadata) if is_link(&metadata) || !metadata.is_file() => return Err(unsafe_path()),
+            Ok(_) => fs::remove_file(&temporary)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(windows)]
+        options.access_mode(windows_sys::Win32::Foundation::GENERIC_WRITE | windows_sys::Win32::Storage::FileSystem::WRITE_DAC);
+        let mut output = open_regular(&temporary, &mut options)?;
+        let result = (|| {
+            // 기존 파일의 권한을 적용할 때까지 임시 파일은 비워 둔다.
+            #[cfg(windows)]
+            preserve_dacl(&destination, &output)?;
+            output.write_all(contents)?;
+            output.sync_all()
+        })();
+        drop(output);
+        let result = result.and_then(|()| fs::rename(&temporary, &destination));
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+}
+
 impl Store {
+    /// 연결 설정 잠금을 배타적으로 쥔 채 `change`를 실행한다. `change` 안에서 연결 설정을 다시 읽지 않는다.
+    pub(super) fn with_files<T>(&self, change: impl FnOnce(&ConfigFiles<'_>) -> T) -> Result<T, StoreError> {
+        let lock = self.open_lock()?;
+        lock.lock()?;
+        Ok(change(&ConfigFiles(&self.directory)))
+    }
+
     /// v1 원본을 `connections.v1.json`으로 한 번만 복사한다. v1으로 읽히는 백업이 이미 있으면 덮어쓰지 않는다.
     /// 임시 파일을 끝까지 쓴 뒤 덮어쓰지 않는 하드 링크로 확정하므로, 중간에 끝나도 불완전한 백업이 남지 않는다.
     fn backup_v1(&self, source: &Path) -> Result<(), StoreError> {
@@ -640,12 +744,12 @@ impl ProfileFile {
         Ok(())
     }
 
-    /// 원격 화면의 SSH 경로는 자신이 아닌, Agent·키 파일 인증의 저장된 직접 SSH 대상만 가리킨다.
+    /// 원격 화면의 SSH 경로는 자신이 아닌, Agent·키 파일·저장 비밀번호 인증의 저장된 직접 SSH 대상만 가리킨다.
     fn route_ready(&self, target: &Target) -> bool {
         let MethodRef::Desktop { route: DesktopRoute::Ssh { target_id } } = target.method() else { return true };
         self.targets.iter().any(|entry| entry.profile.id.as_str() == target_id && entry.profile.id != target.id
             && matches!(&entry.profile.method, Method::Ssh { ssh } if matches!(ssh.transport, SshTransport::Direct {})
-                && matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. })))
+                && matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. } | SshAuth::SavedPassword {})))
     }
 
     /// 쓰기 전에 기존 파일에 이미 끊겨 있던 경로와 새로 끊긴 경로를 구별하는 데 쓴다.
@@ -659,6 +763,15 @@ impl ProfileFile {
             Some(entry) if !self.route_ready(&entry.profile) => Err(StoreError::DesktopRoute),
             _ => Ok(()),
         }
+    }
+}
+
+/// 저장 비밀번호 대상의 OS 저장소 항목 이름이다. 다른 인증 방식이면 없다.
+fn password_name(target: &Target) -> Option<String> {
+    match &target.method {
+        Method::Ssh { ssh } if matches!(ssh.auth, SshAuth::SavedPassword {}) =>
+            Some(crate::secrets::name(target.id.as_str(), &ssh.host, ssh.port, &ssh.account)),
+        _ => None,
     }
 }
 

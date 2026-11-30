@@ -1,14 +1,17 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "local-ai-review",
-  "description": "Local model chat and review records for the bundled main webview",
+  "description": "Read-only model conversations and separate local review records for the bundled main webview",
   "local": true,
   "webviews": ["main"],
   "permissions": [
     "allow-ai-targets",
     "allow-ai-models",
     "allow-ai-select",
-    "allow-ai-chat",
+    "allow-ai-agent-send",
+    "allow-ai-agent-compact",
+    "allow-ai-agent-cancel",
+    "allow-ai-agent-reset",
     "allow-ai-propose",
     "allow-ai-cancel-proposal",
     "allow-ai-decide",
@@ -23,6 +26,13 @@
     "allow-ai-session-selection",
     "allow-ai-session-select",
     "allow-ai-session-confirm",
-    "allow-ai-session-clear"
+    "allow-ai-session-clear",
+    "allow-ai-settings-load",
+    "allow-ai-provider-save",
+    "allow-ai-provider-delete",
+    "allow-ai-provider-key-set",
+    "allow-ai-provider-models",
+    "allow-ai-model-save",
+    "allow-ai-model-select"
   ]
 }

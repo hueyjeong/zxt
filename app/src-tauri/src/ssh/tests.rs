@@ -209,6 +209,64 @@ fn stored_plan_is_pinned_and_unavailable_to_ordinary_clients() {
     assert!(matches!(manual.stored_ssh_invocation(), Err(Error::StoredAuthenticationUnavailable)));
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn saved_password_plan_uses_one_askpass_prompt_without_batch_mode() {
+    let (_root, store, endpoint) = setup();
+    let approved = approve(&endpoint, SHA);
+    store.register(&approved, KEY).unwrap();
+    let name = crate::secrets::name("ssh-server", "dev.example.invalid", 2222, "dev");
+    let plan = std::sync::Arc::new(ConnectionPlan::prepare(
+        &store, &approved, "dev", Transport::Direct, Authentication::SavedPassword { name: &name },
+    ).unwrap());
+    let stored = plan.stored().unwrap();
+    assert!(stored.keyring && plan.saved_password());
+    assert_eq!(stored.item, name);
+    assert!(matches!(plan.invocation(Client::Ssh), Err(Error::StoredAuthenticationUnavailable)));
+    assert!(matches!(plan.invocation(Client::Sftp), Err(Error::StoredSftpAskpassRequired)));
+
+    let shell = plan.saved_invocation(Client::Ssh).unwrap();
+    assert_eq!(shell.args, [OsStr::new("-F"), plan.config.as_os_str(), OsStr::new("--"), OsStr::new(DESTINATION)]);
+    let sftp = plan.saved_invocation(Client::Sftp).unwrap();
+    assert_eq!(sftp.args[..3], ["-T", "-oNumberOfPasswordPrompts=1", "-s"].map(OsStr::new));
+    for invocation in [&shell, &sftp] {
+        assert!(!invocation.args.iter().any(|arg| arg.to_string_lossy().contains("BatchMode")));
+        assert_eq!(invocation.environment, NO_ASKPASS);
+    }
+    let config = fs::read_to_string(&plan.config).unwrap();
+    assert!(!config.contains(&name));
+    for option in ["PreferredAuthentications password", "PasswordAuthentication yes", "NumberOfPasswordPrompts 1", "BatchMode no"] {
+        assert!(config.lines().any(|line| line == option), "{option}");
+    }
+    // 원격 nano는 배치 공개 키 로그인 전용이다.
+    assert!(plan.editor_invocation(false).is_none());
+
+    // 승인 창이 필요한 금고 계획과 Agent 계획은 이 경로를 쓰지 못하고, Agent의 SFTP 인자는 그대로다.
+    let vault = ConnectionPlan::prepare(&store, &approved, "dev", Transport::Direct, Authentication::StoredPassword { item: ITEM }).unwrap();
+    assert!(!vault.saved_password());
+    assert!(matches!(vault.saved_invocation(Client::Sftp), Err(Error::StoredAuthenticationUnavailable)));
+    let agent = ConnectionPlan::prepare(&store, &approved, "dev", Transport::Direct, Authentication::Agent { public_key: KEY }).unwrap();
+    assert!(matches!(agent.saved_invocation(Client::Ssh), Err(Error::StoredAuthenticationUnavailable)));
+    assert_eq!(agent.invocation(Client::Sftp).unwrap().args[..3], ["-T", "-oBatchMode=yes", "-s"].map(OsStr::new));
+
+    // askpass 환경은 OS 저장소 계획에만 붙고, 강제 askpass와 이 프로세스의 교환 끝점을 가리킨다.
+    let helper = std::env::current_exe().unwrap();
+    tauri::async_runtime::block_on(async {
+        assert!(matches!(crate::local_auth::Askpass::fixture(std::sync::Arc::new(vault), shell.program, &helper),
+            Err(crate::local_auth::Error::InvalidApproval)));
+        let askpass = crate::local_auth::Askpass::fixture(plan.clone(), shell.program, &helper).unwrap();
+        let environment: std::collections::HashMap<_, _> = askpass.environment().into_iter().collect();
+        assert_eq!(environment["SSH_ASKPASS"].as_deref(), Some(helper.as_os_str()));
+        assert_eq!(environment["SSH_ASKPASS_REQUIRE"].as_deref(), Some(OsStr::new("force")));
+        assert!(environment["ZXT_ASKPASS_ENDPOINT"].is_some());
+        assert_eq!(environment["ZXT_ASKPASS_BROKER_PID"].as_deref(), Some(OsStr::new(&std::process::id().to_string())));
+        for removed in ["BW_SESSION", "SSH_AUTH_SOCK", "SUDO_ASKPASS"] {
+            assert_eq!(environment[removed], None, "{removed}");
+        }
+        assert!(!environment.values().flatten().any(|value| value.to_string_lossy().contains(&name)));
+    });
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 #[test]
 fn unsupported_platform_rejects_stored_password() {

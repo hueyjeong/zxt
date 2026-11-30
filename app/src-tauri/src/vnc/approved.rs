@@ -12,6 +12,14 @@ use super::{Auth, Error, Route, Secrets, Tab, Target, SessionId, lifetime::Lifet
 #[cfg(target_os = "linux")]
 use super::vault::Frozen;
 
+#[cfg(windows)]
+pub(super) const PASSWORD_PROMPT: crate::desktop_dialog::PromptSpec = crate::desktop_dialog::PromptSpec {
+    title: "VNC 비밀번호",
+    labels: &["비밀번호 (Latin-1, 1–8자)"],
+    max_len: 8,
+    charset: crate::desktop_dialog::Charset::Latin1,
+};
+
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Draft {
@@ -254,7 +262,7 @@ impl Secrets for Approved {
                 let display = if let Some(lease) = &self.lease {
                     format!("{}\n원격 VNC: [{}]:{}", route_title(lease.route()), verified_target.host, verified_target.port)
                 } else { verified_target.profile_id.clone() };
-                super::password_dialog::read(window, display, &self.life, self.loss()).await
+                super::password_dialog::read(window, &PASSWORD_PROMPT, display, &self.life, self.loss()).await
             },
             #[cfg(all(test, windows))]
             Password::Fixture(input) => input(),

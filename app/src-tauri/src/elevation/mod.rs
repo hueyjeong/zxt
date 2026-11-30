@@ -223,7 +223,7 @@ pub(crate) fn binaries() -> Result<
     Error,
 > {
     Ok((
-        crate::local_auth::installed_helper()?,
+        crate::local_auth::installed_helper(crate::local_auth::HelperTrust::Strict)?,
         crate::local_auth::sudo_program()?,
     ))
 }

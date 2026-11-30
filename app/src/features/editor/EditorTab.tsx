@@ -1,4 +1,5 @@
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { editorLines, registerScreen } from "../ai/screen";
 import type { ApprovedEditorFile, ConfirmEditorDiscard, EditorFileHandle, EditorTransport } from "./contract";
 import { connectEditor, type EditorCloseState, type EditorConnection, type EditorState } from "./editor";
 import { createFileModel, defineEditorTheme, editor, EDITOR_THEME } from "./monaco";
@@ -79,10 +80,12 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
     const model = createFileModel(binding.file);
     defineEditorTheme();
     const view = editor.create(host.current, { ...options, model, ariaLabel: binding.file.label });
+    const unregister = registerScreen(host.current, () => editorLines(view, binding.file.label));
     const buffer = connectEditor(binding.file, model, binding.transport, setState, false);
     mono.current = view;
     connection.current = buffer;
     return () => {
+      unregister();
       connection.current = null;
       mono.current = null;
       buffer.dispose();
@@ -107,7 +110,12 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
     });
     view.setModel({ original, modified });
     diff.current = view;
+    const unregister = registerScreen(diffHost.current, function* () {
+      yield* editorLines(view.getOriginalEditor(), `${binding.file.label} · 현재 원본`);
+      yield* editorLines(view.getModifiedEditor(), `${binding.file.label} · 내 편집본`);
+    });
     return () => {
+      unregister();
       diff.current = null;
       view.dispose();
       original.dispose();
@@ -148,10 +156,10 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
           {comparison !== undefined && <IconButton icon={X} label="비교 닫기" onClick={() => connection.current?.dismissComparison()} />}
         </span>
       </header>
-      <div className="editor-surface" ref={host} hidden={showingDiff} />
+      <div className="editor-surface" data-screen-source="" ref={host} hidden={showingDiff} />
       {showingDiff && <>
         <div className="editor-diff-labels"><span>현재 원본</span><span>내 편집본</span></div>
-        <div className="editor-surface" ref={diffHost} />
+        <div className="editor-surface" data-screen-source="" ref={diffHost} />
       </>}
     </section>
   );

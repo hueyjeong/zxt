@@ -13,6 +13,14 @@ mod presentation;
 pub(crate) mod transport;
 mod wire;
 
+/// 다른 기능이 쓰는 Windows 비밀 입력 창이다. VNC 탭 수명과 무관하게 창을 닫을 때까지 기다린다.
+#[cfg(windows)]
+pub(crate) async fn prompt_secret(
+    window: &tauri::WebviewWindow, spec: &'static crate::desktop_dialog::PromptSpec, description: String,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    password_dialog::read(window, spec, description, &Arc::new(lifetime::Lifetime::default()), None).await
+}
+
 use transport::{Auth, Route, Secrets, Target};
 #[cfg(test)]
 use transport::{TunnelRegistry, VerifiedTunnel};

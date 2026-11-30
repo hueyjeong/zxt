@@ -38,6 +38,7 @@ export type SshAuth =
   | Readonly<{ kind: "agent"; publicKeyPath: string }>
   | Readonly<{ kind: "keyFile"; privateKeyPath: string }>
   | Readonly<{ kind: "manualPassword" }>
+  | Readonly<{ kind: "savedPassword" }>
   | Readonly<{ kind: "storedPassword"; itemId: string }>;
 export type SshSettings = Readonly<{
   host: string;

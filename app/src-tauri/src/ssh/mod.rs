@@ -61,6 +61,8 @@ pub(crate) enum Authentication<'a> {
     KeyFile { private_key: &'a Path },
     ManualPassword,
     StoredPassword { item: &'a str },
+    /// OS 자격 증명 저장소의 비밀번호 항목 이름이다.
+    SavedPassword { name: &'a str },
 }
 
 pub(crate) enum Client {
@@ -92,7 +94,10 @@ pub(crate) struct Stored {
     pub(crate) target: String,
     pub(crate) user: String,
     pub(crate) fingerprint: String,
+    /// Bitwarden 항목 ID 또는 OS 저장소 항목 이름이다.
     pub(crate) item: String,
+    /// 참이면 OS 저장소 항목이다. 승인 창 없이 askpass로 넘긴다.
+    pub(crate) keyring: bool,
     // 승인 화면이 읽은 대상과 접속 시 검증하는 PIN을 계획의 수명 동안 고정한다.
     _snapshot: [fs::File; 2],
     #[cfg(windows)]
@@ -128,12 +133,13 @@ impl ConnectionPlan {
             Transport::Ssm { port: 0, .. } => return Err(Error::InvalidEndpoint),
             Transport::Ssm { port, forward } => ("127.0.0.1", port, Some(std::sync::Mutex::new(forward))),
         };
-        let stored_item = match auth {
-            Authentication::StoredPassword { item } => Some(item),
-            _ => None,
+        let (stored_item, keyring) = match auth {
+            Authentication::StoredPassword { item } => (Some(item), false),
+            Authentication::SavedPassword { name } => (Some(name), true),
+            _ => (None, false),
         };
         #[cfg(not(any(windows, target_os = "linux")))]
-        if stored_item.is_some() {
+        if stored_item.is_some() || keyring {
             return Err(Error::StoredAuthenticationUnavailable);
         }
 
@@ -173,7 +179,7 @@ impl ConnectionPlan {
             Authentication::KeyFile { private_key } => {
                 ("publickey", "yes", "no", Some("none"), "no", config_path(private_key)?)
             }
-            Authentication::ManualPassword | Authentication::StoredPassword { .. } => {
+            Authentication::ManualPassword | Authentication::StoredPassword { .. } | Authentication::SavedPassword { .. } => {
                 ("password", "no", "yes", Some("none"), "no", "none".to_owned())
             }
             Authentication::AgentFile { .. } => unreachable!("Agent 공개 키를 먼저 로드합니다"),
@@ -249,6 +255,7 @@ impl ConnectionPlan {
             user: account.to_owned(),
             fingerprint: approved.fingerprint(),
             item: item.to_owned(),
+            keyring,
             #[cfg(target_os = "linux")]
             _snapshot: [pinned.unwrap(), sealed.unwrap()],
             #[cfg(windows)]
@@ -285,8 +292,25 @@ impl ConnectionPlan {
     /// 승인된 askpass 교환에서만 사용한다. 이 호출 자체는 askpass를 활성화하지 않는다.
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn stored_ssh_invocation(&self) -> Result<Invocation<'_>, Error> {
-        self.stored().ok_or(Error::StoredAuthenticationUnavailable)?;
-        Ok(self.client_invocation(Client::Ssh))
+        self.invocation_with(Client::Ssh, true)
+    }
+
+    /// OS 저장소 비밀번호 계획의 SSH·SFTP 인자다. askpass 환경은 `local_auth::Askpass`가 붙인다.
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+    pub(crate) fn saved_invocation(&self, client: Client) -> Result<Invocation<'_>, Error> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.saved_password() {
+            return self.invocation_with(client, true);
+        }
+        Err(Error::StoredAuthenticationUnavailable)
+    }
+
+    /// OS 저장소 비밀번호로 접속하는 계획인지다.
+    pub(crate) fn saved_password(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux"))]
+        return self.stored().is_some_and(|stored| stored.keyring);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        false
     }
 
     // 원격 nano는 배치 로그인이 가능한 Agent·키 대상에서만 연다.
@@ -304,26 +328,32 @@ impl ConnectionPlan {
 
     /// argv는 셸 문자열로 조합하지 않고, 자식 환경에 지정한 항목을 모두 적용한다.
     pub(crate) fn invocation(&self, client: Client) -> Result<Invocation<'_>, Error> {
-        #[cfg(any(windows, target_os = "linux"))]
-        if self.stored().is_some() {
-            return Err(match client {
-                Client::Ssh => Error::StoredAuthenticationUnavailable,
-                // 별도 자식을 여는 배치 SFTP에는 PTY 승인을 재사용할 수 없다.
-                Client::Sftp => Error::StoredSftpAskpassRequired,
-            });
-        }
-        Ok(self.client_invocation(client))
+        self.invocation_with(client, false)
     }
 
-    fn client_invocation(&self, client: Client) -> Invocation<'_> {
+    /// 모든 SSH·SFTP 인자를 이곳에서 조립한다. `askpass`는 승인된 askpass 교환이 붙는 호출만 참이다.
+    fn invocation_with(&self, client: Client, askpass: bool) -> Result<Invocation<'_>, Error> {
+        #[cfg(any(windows, target_os = "linux"))]
+        let (stored, keyring) = self.stored().map_or((false, false), |stored| (true, stored.keyring));
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let (stored, keyring) = (false, false);
+        match (stored, askpass, &client) {
+            (true, false, Client::Ssh) | (false, true, _) => return Err(Error::StoredAuthenticationUnavailable),
+            // 별도 자식을 여는 배치 SFTP에는 PTY 승인을 재사용할 수 없다. OS 저장소 비밀번호는 SFTP 자식도 askpass로 받는다.
+            (true, false, Client::Sftp) => return Err(Error::StoredSftpAskpassRequired),
+            (true, true, Client::Sftp) if !keyring => return Err(Error::StoredSftpAskpassRequired),
+            _ => {}
+        }
         let config = self.config.as_os_str();
         let tail = [OsStr::new("-F"), config, OsStr::new("--"), OsStr::new(DESTINATION)];
+        // 비밀번호 대상은 askpass 한 번만 묻고, 그 밖의 SFTP는 입력을 기다리지 않는다.
+        let batch = if keyring { "-oNumberOfPasswordPrompts=1" } else { "-oBatchMode=yes" };
         let args = match client {
             Client::Ssh => tail.to_vec(),
-            Client::Sftp => ["-T", "-oBatchMode=yes", "-s"].map(OsStr::new)
+            Client::Sftp => ["-T", batch, "-s"].map(OsStr::new)
                 .into_iter().chain(tail).chain([OsStr::new("sftp")]).collect(),
         };
-        Invocation { program: &self.ssh, args, environment: &NO_ASKPASS }
+        Ok(Invocation { program: &self.ssh, args, environment: &NO_ASKPASS })
     }
 }
 

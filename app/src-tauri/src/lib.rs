@@ -7,10 +7,12 @@ mod editor;
 mod elevation;
 mod local_ipc;
 mod rdp;
+mod secrets;
 mod ssh;
 pub mod ssm;
 mod storage;
 mod terminal;
+mod tray;
 mod tunnels;
 mod vnc;
 mod workspace_window;
@@ -19,18 +21,24 @@ pub mod editor_cli {
     pub use crate::editor::cli::{CliError, run};
 }
 
-#[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+// askpass 코어는 기본 빌드에도 들어간다. Bitwarden과 sudo 경로는 stored-auth에만 있다.
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "auth"]
 pub mod local_auth {
     #[path = "mod.rs"]
+    #[cfg_attr(not(feature = "stored-auth"), allow(dead_code))]
     mod implementation;
     pub use self::implementation::run_askpass;
+    pub(crate) use self::implementation::{Askpass, Error, Exchange, MAX_PASSWORD, Process};
+    #[cfg(feature = "stored-auth")]
     pub(crate) use self::implementation::{
-        Approval, Bitwarden, Document, Error, Exchange, Pending, TrustedFile, installed_helper,
+        Approval, Bitwarden, Document, HelperTrust, Pending, TrustedFile, installed_helper,
     };
+    #[cfg(feature = "stored-auth")]
     pub(crate) use self::implementation::sudo::{
         failure as sudo_failure, program as sudo_program, spawn as spawn_sudo,
     };
+    #[cfg(feature = "stored-auth")]
     pub(crate) use self::implementation::vault::valid_item;
 }
 
@@ -48,6 +56,14 @@ pub fn run() {
         workspace_window,
         ssm::target_login::ssm_target_relogin, ssm::target_login::ssm_target_relogin_cancel,
     ];
+    // tokio 리스너라 런타임 안에서 bind한다.
+    let mut listener = match tauri::async_runtime::block_on(ai::cli::claim(local_ipc::SERVICE)) {
+        ai::cli::Startup::Exit => {
+            eprintln!("ZXT가 이미 실행 중입니다");
+            std::process::exit(0);
+        }
+        ai::cli::Startup::Continue(listener) => listener,
+    };
     tauri::Builder::default()
         .manage(Sessions::default())
         .manage(LocalEditors::default())
@@ -55,6 +71,7 @@ pub fn run() {
         .manage(editor::nano_bridge::NanoBridge::default())
         .manage(StorageIpc::default())
         .manage(ai::ipc::State::default())
+        .manage(ai::agent::State::default())
         .manage(ai::execution::State::default())
         .manage(ai::session_selection::State::default())
         .manage(tunnels::ipc::TunnelTabs::default())
@@ -66,11 +83,14 @@ pub fn run() {
         .plugin(ssm::ipc::lifecycle())
         .plugin(navigation::guard())
         .plugin(navigation::clipboard_read())
-        .setup(|app| {
+        .setup(move |app| {
             if let Ok(registration) = connections::ipc::initialize_ssh_registration(app) {
                 app.manage(registration);
             }
-            ai::cli::start(app.handle().clone());
+            if let Some(listener) = listener.take() {
+                ai::cli::start(app.handle().clone(), listener);
+            }
+            tray::install(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -78,7 +98,10 @@ pub fn run() {
                 && let tauri::WindowEvent::CloseRequested { api, .. } = event
             {
                 api.prevent_close();
-                workspace_window::request_close(window, None);
+                match tray::close_action(tray::installed(window.app_handle())) {
+                    tray::CloseAction::Hide => { let _ = window.hide(); }
+                    tray::CloseAction::Close => workspace_window::request_close(window, None),
+                }
             }
         })
         .on_page_load(|webview, payload| {
@@ -96,6 +119,7 @@ pub fn run() {
                 }
                 let sessions = webview.state::<Sessions>();
                 sessions.navigate(webview.label());
+                if main { webview.state::<ai::agent::State>().navigate(sessions.document(webview.label())); }
                 webview.state::<ai::session_selection::State>()
                     .document_changed(webview.label(), sessions.document(webview.label()));
                 webview.state::<SftpIpc>().navigate(webview.label(), sessions.document(webview.label()));
@@ -175,9 +199,8 @@ pub fn run() {
             }
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 let sessions = app.state::<Sessions>();
-                if let Some(main) = app.get_webview_window(workspace_window::MAIN) {
+                if workspace_window::request_exit(app, code) {
                     api.prevent_exit();
-                    workspace_window::request_close(&main.as_ref().window(), code);
                 } else if !sessions.consume_control_exit_approval(code) && !sessions.close_ssh_probes(None) {
                     api.prevent_exit();
                 }
@@ -193,6 +216,7 @@ pub fn run() {
                 }
                 let sessions = app.state::<Sessions>();
                 let exit_code = sessions.destroy(&label);
+                if label == "main" { app.state::<ai::agent::State>().navigate(sessions.document(&label)); }
                 app.state::<ai::session_selection::State>()
                     .document_changed(&label, sessions.document(&label));
                 app.state::<SftpIpc>().destroy(&label);

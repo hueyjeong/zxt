@@ -8,12 +8,15 @@ fn ipc_rejects_caller_owned_authority_and_non_query_operations() {
     for (command, body) in [
         ("ai_targets", json!({"path":"somewhere"})),
         ("ai_select", json!({"target":{"targetId":"a","generation":"4","nodeId":"forged"}})),
-        ("ai_chat", json!({"model":"fixture","messages":[{"role":"system","content":"x"}]})),
-        ("ai_chat", json!({"model":"fixture","messages":[],"terminal":"secret"})),
+        ("ai_agent_decide", json!({"allow":true})),
+        ("ai_agent_screen", json!({"requestId":1,"screen":"secret"})),
         ("ai_propose", json!({"requestId":1,"model":"fixture","target":{"targetId":"a","generation":"4"},"operation":"anything"})),
         ("ai_cancel_proposal", json!({"requestId":1,"proposalId":"4"})),
         ("ai_decide", json!({"proposalId":"1","decision":"approve","document":4})),
         ("ai_decide", json!({"proposalId":"1","decision":"approve","target":{"targetId":"a","generation":"4"}})),
+        ("ai_settings_load", json!({"apiKey":"secret"})),
+        ("ai_provider_key_set", json!({"providerId":"x","key":"secret"})),
+        ("ai_provider_save", json!({"provider":{"name":"x","kind":"openai","apiKey":"secret"}})),
     ] {
         assert!(parse(command, &InvokeBody::Json(body)).is_err(), "{command}");
     }
@@ -322,4 +325,19 @@ fn policy_change_refuses_the_issued_execution_approval() {
     state.set_policy(true).unwrap();
     let start = start_request(&approval_id);
     assert!(state.start_execution(&local, &targets, &start, &live_session(), 4, &exec, now).is_err());
+}
+
+#[test]
+fn edits_only_change_identity_when_the_normalized_destination_changes() {
+    let provider = settings::Provider { id: "p".into(), name: "이름".into(), kind: settings::Kind::Compatible,
+        base_url: "https://one.example/v1".into(), models: vec![settings::Model { id: "m".into(), context_window: 8192 }] };
+    let mut renamed = settings::Draft { id: Some("p".into()), kind: settings::Kind::Compatible,
+        name: "새 이름".into(), base_url: Some("HTTPS://ONE.EXAMPLE:443/v1/".into()) };
+    assert!(!destination_changed(&provider, &renamed).unwrap());
+    renamed.base_url = Some("invalid".into());
+    assert!(destination_changed(&provider, &renamed).is_err());
+    renamed.base_url = Some("https://two.example/v1".into());
+    assert!(destination_changed(&provider, &renamed).unwrap());
+    renamed.kind = settings::Kind::OpenAi;
+    assert!(destination_changed(&provider, &renamed).unwrap());
 }

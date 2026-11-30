@@ -1,5 +1,7 @@
 mod dialogs;
 
+pub(crate) use dialogs::KeyKind;
+
 use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
 use serde::Serialize;
@@ -84,6 +86,13 @@ impl Registration {
         let ticket: String = random.into_iter().map(|byte| format!("{byte:02x}")).collect();
         *pending = Some(Reservation { ticket: ticket.clone(), cancelled: false });
         Ok(ticket)
+    }
+
+    /// 열려 있는 승인·선택 창이 없을 때만 선택 창을 연다. 창이 닫히면 예약을 푼다.
+    fn pick_key(&self, pick: impl FnOnce() -> Result<Option<PathBuf>, Rejection>) -> Result<Option<PathBuf>, Rejection> {
+        let ticket = self.begin()?;
+        let _reservation = Pending { state: self, ticket: &ticket };
+        pick()
     }
 
     fn register_saved(
@@ -198,9 +207,22 @@ pub(crate) fn register_saved(caller: &Webview, document: u64, target_id: String)
     let state = caller.try_state::<Registration>().ok_or(Rejection::StoreUnavailable.saved_message())?;
     let window = caller.window();
     state.register_saved(&config, target_id, &caller.state::<Sessions>(), document,
-        || dialogs::pick(&window),
+        || dialogs::pick(&window, KeyKind::Public, "SSH 서버 공개 키 선택"),
         |endpoint, fingerprint| dialogs::confirm(&window, HOST_CONFIRM_TITLE, confirmation_message(endpoint, fingerprint)),
     ).map_err(|error| error.saved_message().into())
+}
+
+/// SSH 프로필의 키 파일 경로를 고르는 창이다. 취소하면 None이다.
+pub(crate) fn pick_key_file(window: &tauri::Window, kind: KeyKind) -> Result<Option<PathBuf>, String> {
+    let state = window.try_state::<Registration>().ok_or("SSH 키 파일 선택 창을 열 수 없습니다")?;
+    let title = match kind {
+        KeyKind::Public => "SSH 공개 키 선택",
+        KeyKind::Private => "SSH 개인 키 선택",
+    };
+    state.pick_key(|| dialogs::pick(window, kind, title)).map_err(|error| match error {
+        Rejection::Busy => "열려 있는 창을 먼저 닫으세요".into(),
+        _ => "SSH 키 파일 선택 창을 열 수 없습니다".into(),
+    })
 }
 
 pub(crate) fn confirm_tunnel(window: &tauri::Window, description: String) -> Result<bool, String> {

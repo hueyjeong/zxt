@@ -34,7 +34,7 @@ pub(super) fn run_helper() -> io::Result<()> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     // sudo가 실행한 askpass는 호출 사용자 신원으로 돌고 setuid 부모의 환경을 물려받는다.
-    let sudo_mode = std::env::var_os(super::sudo::MODE_ENV).as_deref() == Some(super::sudo::SUDO_MODE.as_ref());
+    let sudo_mode = std::env::var_os(super::MODE_ENV).as_deref() == Some(super::SUDO_MODE.as_ref());
     let requested = if sudo_mode {
         if std::env::var_os("SSH_ASKPASS").is_some()
             || std::env::var_os("SSH_ASKPASS_REQUIRE").is_some()

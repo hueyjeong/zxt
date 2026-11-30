@@ -197,6 +197,21 @@ fn saved_registration_rejects_a_profile_revision_changed_during_confirmation() {
 }
 
 #[test]
+fn key_picker_is_refused_while_another_window_is_open_and_releases_the_slot_when_done() {
+    let (_root, state) = setup();
+    let opened = Cell::new(0);
+    let pick = |path: Option<&str>| state.pick_key(|| { opened.set(opened.get() + 1); Ok(path.map(PathBuf::from)) });
+
+    assert_eq!(pick(Some("/keys/id")), Ok(Some(PathBuf::from("/keys/id"))));
+    assert_eq!(pick(None), Ok(None));
+    assert!(state.pending.lock().unwrap().is_none());
+
+    let _open = state.begin().unwrap();
+    assert_eq!(pick(Some("/keys/id")), Err(Rejection::Busy));
+    assert_eq!(opened.get(), 2);
+}
+
+#[test]
 fn saved_registration_acl_allows_only_the_local_main_webview() {
     use tauri::ipc::Origin;
 

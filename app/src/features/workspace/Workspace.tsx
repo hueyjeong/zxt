@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent, type SyntheticEvent } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ChevronsDownUp, Columns2, Database, FileText, FolderTree, Maximize2, Monitor, MonitorSmartphone, PanelLeft, PanelRight, Plus, RefreshCw, Search, Server, SquareTerminal } from "lucide-react";
+import { ArrowLeftRight, ChevronsDownUp, Columns2, Database, FileText, FolderTree, Maximize2, Monitor, MonitorSmartphone, PanelLeft, PanelRight, Plus, RefreshCw, Search, Server, SquareTerminal } from "lucide-react";
 import { LocalAiPanel } from "../ai/LocalAiPanel";
+import { captureScreen } from "../ai/screen";
 import { createLocalConnectionIpc, type SavedConnections } from "../connections/connectionIpc";
 import { DeleteDialog } from "../connections/DeleteDialog";
 import { GroupDialog, type GroupRequest } from "../connections/GroupDialog";
@@ -28,7 +29,8 @@ import { StorageTab } from "../storage/StorageTab";
 import { TerminalView } from "../terminal/TerminalView";
 import type { TerminalStatus } from "../terminal/session";
 import { TunnelTab } from "../tunnels/TunnelTab";
-import { tunnelIpc, type DesktopTunnelSource } from "../tunnels/tunnelIpc";
+import { SavedTunnels } from "../tunnels/SavedTunnels";
+import { savedTunnelIpc, tunnelIpc, type DesktopTunnelSource } from "../tunnels/tunnelIpc";
 import { IconButton, ProtocolIcon, type MenuItem, type ProtocolKind } from "../ui/controls";
 import { VncView, type VncTabActions } from "../vnc/VncView";
 import * as L from "./layout";
@@ -53,7 +55,7 @@ type Tab = { id: number; label: string } & (
 );
 type ProfileLoad = { kind: "loading" | "ready"; profiles?: SavedConnections }
   | { kind: "error"; profiles?: SavedConnections; error: string };
-type SideView = "connections" | "files";
+type SideView = "connections" | "files" | "tunnels";
 const connections = createLocalConnectionIpc();
 type EditorSource = "local" | "sftp" | "s3";
 async function confirmEditorDiscard(source: EditorSource, { label, reason }: Parameters<ConfirmEditorDiscard>[0]) {
@@ -187,6 +189,13 @@ export function Workspace() {
     | { kind: "editor"; id: number; message: string }>();
   const active = L.focusedTab(layout) ?? 0;
   const visibleSet = L.visibleTabs(layout);
+  const center = useRef<HTMLDivElement>(null);
+  function readScreen(maxBytes: number) {
+    const tab = liveTabs.current.find(item => item.id === activeId.current);
+    if (!tab || (tab.kind === "editor" && tab.attaching)) return null;
+    const panel = center.current?.querySelector<HTMLElement>(`:scope > .workspace-session[data-tab="${tab.id}"]:not([hidden])`);
+    return captureScreen(panel ?? null, tab.label, tab.kind, maxBytes);
+  }
   useLayoutEffect(() => {
     liveTabs.current = tabs;
     const mountingEditors = pendingEditorMounts.current.size;
@@ -273,6 +282,11 @@ export function Workspace() {
     }, 100);
     return () => window.clearInterval(timer);
   }, [closeBlock]);
+
+  // 저장 터널 자동 시작은 Rust가 문서마다 한 번만 실행한다.
+  useEffect(() => {
+    if (isTauri()) savedTunnelIpc.autostart().catch(error => setWindowError(String(error)));
+  }, []);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -971,8 +985,9 @@ export function Workspace() {
           <IconButton icon={FolderTree} label="SFTP 파일" aria-pressed={sidebarOpen && sideView === "files"} onClick={() => toggleSide("files")}>
             {sftpCandidate && <span className="workspace-rail-badge" aria-hidden="true" />}
           </IconButton>
+          <IconButton icon={ArrowLeftRight} label="터널" aria-pressed={sidebarOpen && sideView === "tunnels"} onClick={() => toggleSide("tunnels")} />
         </nav>
-        <aside className="workspace-sidebar workspace-tree" hidden={!sidebarVisible} aria-label={sideView === "connections" ? "연결" : "SFTP 파일"}>
+        <aside className="workspace-sidebar workspace-tree" hidden={!sidebarVisible} aria-label={{ connections: "연결", files: "SFTP 파일", tunnels: "터널" }[sideView]}>
           <div hidden={sideView !== "connections"} className="workspace-side-body">
             <div className="workspace-side-head">
               <h2>연결</h2>
@@ -1025,8 +1040,9 @@ export function Workspace() {
               </div>;
             })}
           </div>
+          {sidebarVisible && sideView === "tunnels" && <SavedTunnels targets={profileLoad.profiles?.targets.map(({ profile }) => profile)} />}
         </aside>
-        <div className="workspace-center" style={{ gridTemplateColumns: columns }}>
+        <div ref={center} className="workspace-center" style={{ gridTemplateColumns: columns }}>
           {layout.groups.map((group, index) => {
             const views = group.tabs.flatMap(id => {
               const tab = tabs.find(item => item.id === id);
@@ -1179,7 +1195,7 @@ export function Workspace() {
           })}
         </div>
         <aside className="workspace-ai" hidden={focused || !aiOpen} aria-label="AI">
-          <LocalAiPanel profilesVersion={loadVersion} sessionCandidates={aiSessions} focused={focused || !aiOpen} />
+          <LocalAiPanel readScreen={readScreen} profilesVersion={loadVersion} sessionCandidates={aiSessions} focused={focused || !aiOpen} />
         </aside>
         {!focused && <>
           {sidebarOpen && <Splitter edge="left" label="사이드바 너비" value={left} preferred={treeWidth} min={Math.min(160, sideLimit)} max={sideLimit} onChange={setTreeWidth} />}
@@ -1210,7 +1226,7 @@ export function Workspace() {
         openElevation(request);
       }} />}
       {sessionEditor && <SessionEditor key={sessionEditor.key} request={sessionEditor.request}
-        groups={profileLoad.profiles?.groups ?? []} targets={profileLoad.profiles?.targets} capabilities={connections.capabilities}
+        groups={profileLoad.profiles?.groups ?? []} targets={profileLoad.profiles?.targets} capabilities={connections.capabilities} pickKeyFile={connections.pickKeyFile} password={connections}
         test={connections.test} cancelTest={connections.cancelTest} save={connections.save} saveTarget={connections.saveTarget}
         latestRevision={async (id) => (await refreshProfiles()).targets.find(({ profile }) => profile.id === id)?.revision}
         onClose={closeSessionEditor} />}

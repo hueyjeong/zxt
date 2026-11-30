@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, EventTarget, Manager, Url, Webview, Window};
+use tauri::{AppHandle, Emitter, EventTarget, Manager, Url, Webview, Window};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -59,6 +59,14 @@ fn trusted_url(webview: &Webview, url: &Url) -> bool {
     let development = tauri::is_dev() && webview.config().build.dev_url.as_ref()
         .is_some_and(|app| app.origin() == url.origin());
     bundled || development
+}
+
+/// 트레이 종료와 OS 종료 요청은 창을 먼저 보인 뒤 기존 닫기 흐름을 탄다. 숨긴 창 위에는 확인 창이 보이지 않는다.
+pub(crate) fn request_exit(app: &AppHandle, exit_code: Option<i32>) -> bool {
+    let Some(main) = app.get_webview_window(MAIN) else { return false; };
+    crate::tray::show_main(app);
+    request_close(&main.as_ref().window(), exit_code);
+    true
 }
 
 pub(crate) fn request_close(window: &Window, exit_code: Option<i32>) {

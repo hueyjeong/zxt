@@ -139,13 +139,6 @@ export function VncView({ active, source, preset, autoStart, ref }: {
     }
   }
 
-  function resize(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!active || !event.nativeEvent.isTrusted || !session || unconfirmed.current || closing.current || sealed.current) return;
-    const fields = new FormData(event.currentTarget);
-    session.resize(Number(fields.get("width")), Number(fields.get("height")));
-  }
-
   return <section className="remote-desktop-view" aria-label="VNC" hidden={!active} inert={!active}>
     <form className="remote-desktop-toolbar" onSubmit={open}>
       {source ? <span>SSH 터널 · [{source.destination.host}]:{source.destination.port}</span> : <>
@@ -160,13 +153,6 @@ export function VncView({ active, source, preset, autoStart, ref }: {
     </form>
     {connecting && <span role="status">VNC 연결 대기 중</span>}
     {cleanupBlocked ? <span role="alert">{CLOSE_UNCONFIRMED}</span> : notice && <span role="status">{notice}</span>}
-    {session && !cleanupBlocked && <>
-      <form className="remote-desktop-toolbar" onSubmit={resize}>
-        <label>너비 <input name="width" type="number" min={1} max={8192} required /></label>
-        <label>높이 <input name="height" type="number" min={1} max={8192} required /></label>
-        <button type="submit">서버 해상도 변경</button>
-      </form>
-      <RemoteDesktopView session={session} active={active} label="VNC 원격 화면" />
-    </>}
+    {session && !cleanupBlocked && <RemoteDesktopView session={session} active={active} label="VNC 원격 화면" />}
   </section>;
 }

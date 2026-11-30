@@ -27,6 +27,10 @@
 
 연결 트리의 VNC 프로필은 `app/src/features/remoteDesktop/desktopProfile.ts`의 `openDesktopProfile`로 연다. 직접 경로는 입력칸을 채우고 바로 연결한다. SSH 경로는 저장된 직접 SSH 대상으로 서버 루프백 `-L` 전달을 승인받아 열고, Rust가 준비 완료로 확인한 전달을 탭의 터널 출처로 넘긴다. 평문 RFB는 SSH 서버 자신의 서비스에만 쓰므로 SSH·SSM 경로의 호스트는 비워 둔다. 프로필로 연 탭은 경로가 준비된 뒤 VNC 비밀번호 인증으로 한 번 바로 연결한다. Windows 연결 승인 창은 `MessageBoxW`(`MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND`)라 Enter로 승인되지 않는다. macOS는 NSAlert의 Return 기본 단추인 첫 단추를 `취소`로 두고 `연결` 단추로만 승인한다. 전경 처리와 `승인 창 확인 필요` 표시는 RDP와 같다([RDP 입력 전달과 승인 창](02-rdp.md#입력-전달과-승인-창)). 빈 **VNC 연결** 메뉴로 연 탭은 사용자가 **직접 연결** 또는 **SSH 터널로 연결**을 눌러 시작한다. SSM 경로는 프로필 자신을 경로 대상으로 노드 자신의 서비스 포트에 공식 SSM 포트 전달(`AWS-StartPortForwardingSession`)을 승인받아 열고, Rust가 세션 소유권까지 확인한 전달을 같은 방식으로 넘긴다. Linux 금고의 `user` 범위는 `ssm://프로필@리전/노드|vnc://[127.0.0.1]:포트`다. 실제 AWS 경로는 미실행이다([R01 SSM 포트 전달](01-tunnels.md#ssm-포트-전달)).
 
+## 화면 맞춤
+
+탭 위쪽에는 해상도 입력칸과 서버 해상도 변경 버튼이 없다. `RemoteDesktopView`가 화면 영역 크기에 맞춰 canvas 상자를 `containSize`로 비율을 지켜 키우거나 줄이고(`data-fit="contain"`) 가운데에 둔다. 서버 해상도는 바꾸지 않으며, 서버가 정한 크기가 그대로 맞춤의 기준이다. `vnc/session.ts`의 `resize`와 Rust 경로는 남아 있다.
+
 ## 한글·유니코드 입력
 
 RFB에는 유니코드 키 이벤트가 없다. 키보드 입력칸과 IME 처리는 RDP와 같고([RDP 입력 전달과 승인 창](02-rdp.md#입력-전달과-승인-창)), 확정된 글자는 코드 포인트마다 keysym(Latin-1은 코드 포인트, 그 밖은 `0x01000000 + 코드 포인트`)을 누르고 뗀다. 입력 큐(32개)를 넘는 긴 확정 문자열은 연결을 끊지 않고 남은 글자를 버리며 `VNC 입력 일부를 버렸습니다`를 표시한다. 2026-11-25 TigerVNC 1.13(`Xtigervnc`, Ubuntu 24.04)에 이 keysym으로 `한글 테스트 123`, `가나다 😀 é`를 보내 xfce4-terminal에 그대로 입력되는 것을 확인했다. 새 세션의 첫 입력에서 첫 글자가 빠진 적이 한 번 있었고 이후 입력은 모두 그대로였다.
