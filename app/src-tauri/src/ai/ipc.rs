@@ -6,7 +6,7 @@ use tauri::{Manager, Webview, ipc::{Invoke, InvokeBody, InvokeError}};
 use tokio_util::sync::CancellationToken;
 
 use crate::{connections, terminal::Sessions};
-use super::{agent, Ollama, Operation, SelectedTarget, UPTIME,
+use super::{agent, catalog, Ollama, Operation, SelectedTarget, UPTIME,
     approval::{Candidate, Card, Choice, Decision as RecordedDecision, DecisionRequest, LocalReview, Policy, Reviews},
     execution, providers, session_selection, settings};
 use super::ReviewCandidate;
@@ -23,6 +23,10 @@ type Result<T, E = String> = std::result::Result<T, E>;
 pub(crate) struct State(Mutex<ReviewState>);
 
 impl State {
+    pub(super) fn policy(&self) -> Policy {
+        self.0.lock().unwrap().policy
+    }
+
     pub(super) fn receive_proposal(&self, targets: &[SelectedTarget], request: CliProposal, deadline: Instant) -> Result<String, Rejected> {
         let CliProposal { target_id, generation, operation: Query::Uptime } = request;
         let target = TargetRef { target_id, generation };
@@ -445,7 +449,11 @@ struct KeyRequest { provider_id: String, #[serde(default)] remove: bool }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ModelRequest { provider_id: String, model: String, context_window: u32 }
+struct ModelRequest {
+    provider_id: String,
+    #[serde(default)] models: Vec<settings::ModelEdit>,
+    #[serde(default)] remove: Vec<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -647,7 +655,7 @@ fn key_saved(name: &str) -> Result<bool> {
 }
 
 fn settings_view(directory: &std::path::Path) -> Result<Value> {
-    Ok(settings::view(&settings::load_cleaned(directory, forget_key)?, key_saved))
+    Ok(settings::view(&settings::load_cleaned(directory, forget_key)?, catalog::cached(directory).as_deref(), key_saved))
 }
 
 fn provider(directory: &std::path::Path, id: &str) -> Result<settings::Provider> {
@@ -679,7 +687,11 @@ fn forget_key(name: &str) -> Result<()> {
 
 async fn settings_request(caller: Webview, document: u64, request: SettingsRequest) -> Result<Value> {
     match request {
-        SettingsRequest::Load => settings_blocking(&caller, document, settings_view).await,
+        SettingsRequest::Load => {
+            // 카탈로그는 뒤에서 갱신하고 설정은 지금 캐시로 바로 돌려준다.
+            if let Ok(directory) = caller.path().app_config_dir() { tauri::async_runtime::spawn(catalog::refresh(directory)); }
+            settings_blocking(&caller, document, settings_view).await
+        }
         SettingsRequest::SaveProvider(draft) => {
             let app = caller.app_handle().clone();
             settings_blocking(&caller, document, move |directory| {
@@ -737,13 +749,26 @@ async fn settings_request(caller: Webview, document: u64, request: SettingsReque
                 Ok((saved, key))
             }).await?;
             let models = providers::models(&providers::Endpoint::new(&saved, key)?).await?;
-            settings_blocking(&caller, document, move |directory| {
-                settings::merge_models(directory, &saved, models)?;
-                settings_view(directory)
-            }).await
+            let mut infos = Vec::with_capacity(models.len());
+            if saved.kind == settings::Kind::Ollama {
+                let ollama = Ollama::new().map_err(|error| error.to_string())?;
+                for model in &models {
+                    infos.push(ollama.show(&model.id).await.ok().as_ref().and_then(catalog::ollama_info));
+                }
+            } else {
+                let directory = caller.path().app_config_dir().map_err(|_| "앱 설정 디렉터리를 찾을 수 없습니다")?;
+                catalog::refresh(directory.clone()).await;
+                let catalog = catalog::cached(&directory);
+                infos.extend(models.iter().map(|model| catalog.as_deref().and_then(|catalog| catalog.find(saved.kind, &saved.base_url, &model.id))));
+            }
+            // 조회 결과는 저장하지 않는다. 설정 창에서 고른 모델만 `ai_model_save`로 더한다.
+            let listed: Vec<_> = models.iter().zip(infos).map(|(model, info)| json!({
+                "id": model.id, "contextWindow": info.map_or(model.context_window, |info| info.context), "info": info,
+            })).collect();
+            document_check(&caller, document, || Ok(json!({ "models": listed })))
         }
         SettingsRequest::SaveModel(request) => settings_blocking(&caller, document, move |directory| {
-            settings::save_model(directory, &request.provider_id, &request.model, request.context_window)?;
+            settings::edit_models(directory, &request.provider_id, &request.models, &request.remove)?;
             settings_view(directory)
         }).await,
         SettingsRequest::Select(request) => settings_blocking(&caller, document, move |directory| {

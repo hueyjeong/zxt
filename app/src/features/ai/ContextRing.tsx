@@ -14,6 +14,6 @@ export function ContextRing({ used, window, disabled, onCompact }: {
         <circle cx="10" cy="10" r="8" pathLength="100" strokeDasharray={`${Math.min(percent, 100)} 100`} transform="rotate(-90 10 10)" />
       </svg>{percent}%
     </button>
-    {confirm && !disabled && <span role="group" aria-label="compact 하시겠습니까?">compact 하시겠습니까? <button type="button" onClick={() => setConfirm(false)}>취소</button> <button type="button" onClick={() => { setConfirm(false); onCompact(); }}>확인</button></span>}
+    {confirm && !disabled && <span role="group" className="a01-confirm" aria-label="compact 하시겠습니까?">compact 하시겠습니까? <button type="button" className="a01-chip" onClick={() => setConfirm(false)}>취소</button> <button type="button" className="a01-chip action" onClick={() => { setConfirm(false); onCompact(); }}>확인</button></span>}
   </>;
 }

@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import {
   Activity, ArrowUp, Ban, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, ClipboardPaste, Cloud, Copy, Crosshair, Ellipsis,
-  Globe, Inbox, LoaderCircle, Play, RefreshCw, Scissors, Server, ShieldAlert, ShieldCheck, ShieldOff, Sparkles, Square, SquarePen,
+  Folder, Globe, Inbox, LoaderCircle, Play, RefreshCw, Scissors, Server, ShieldAlert, ShieldCheck, ShieldOff, Sparkles, Square, SquarePen,
   SquareTerminal, TextCursorInput, TextSelect, X,
 } from "lucide-react";
 import { copyText, readText } from "../ui/clipboard";
@@ -9,9 +9,10 @@ import { IconButton, type MenuItem } from "../ui/controls";
 import { useContextMenu } from "../ui/useContextMenu";
 import { AnchoredMenu, useAnchoredMenu } from "./AnchoredMenu";
 import { AiSettingsDialog } from "./AiSettingsDialog";
+import { ModelPicker, type PickerModel } from "./ModelPicker";
 import { ContextRing } from "./ContextRing";
 import { refersToScreen } from "./screen";
-import type { AgentEvent, AgentRequest } from "./contracts";
+import type { AgentEvent, AgentRequest, CommandCard } from "./contracts";
 import {
   executionActive, type AiPanelProps, type ChatMessage, type ExecutionPhase, type ExecutionStatus, type Proposal,
   type ProposalTarget, type RecordedDecision,
@@ -20,10 +21,11 @@ import { SessionSelection, type SessionSelectionProps } from "./SessionSelection
 import "./ai.css";
 
 let nextAgentId = 0;
-type ChatState = { kind: "idle" } | { kind: "sending"; content: string } | { kind: "failed"; message: string };
+type ChatState = { kind: "idle" } | { kind: "sending"; content: string; seq: number } | { kind: "failed"; message: string };
 type ProposalState = { kind: "idle" } | { kind: "requesting" } | { kind: "failed" };
 type DecisionState = RecordedDecision | "reviewing" | "failed";
 type Entry = Readonly<{ seq: number; message: ChatMessage }>;
+type CommandEntry = Readonly<{ seq: number; conversationId: number; card: CommandCard }>;
 type ConversationMenu = Readonly<{ kind: "card"; id: string } | { kind: "message"; seq: number; selection: string }>;
 
 const EXECUTION_LABEL: Record<ExecutionPhase, string> = {
@@ -44,6 +46,25 @@ const EXECUTION_STEP: Record<ExecutionPhase, number> = {
   starting: 0, pairing: 1, waitingClaim: 2, awaitingStart: 3, running: 3, stopRequested: 3,
   exited: 4, unconfirmed: 4, failed: 4,
 };
+
+function commandLabel({ status, code, detail }: CommandCard) {
+  switch (status) {
+    case "pending": return "승인 대기";
+    case "queued": return "대기";
+    case "running": return "실행 중";
+    case "exited": return `종료 코드 ${code}`;
+    case "failed": return "실패";
+    case "rejected": return "거부됨";
+    case "skipped": return `실행 안 함(${detail ?? ""})`;
+  }
+}
+
+function commandTone({ status, code }: CommandCard) {
+  if (status === "pending") return "reviewing";
+  if (status === "exited" && code === 0) return "approved";
+  if (status === "exited" || status === "failed") return "failed";
+  return status === "rejected" ? "rejected" : undefined;
+}
 
 const DECISION_LABEL: Record<DecisionState | "closed", string> = {
   reviewing: "기록 중", approved: "승인됨", rejected: "거절됨", cancelled: "취소됨", failed: "기록 실패", closed: "검토 종료",
@@ -111,6 +132,9 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   const [usage, setUsage] = useState<{ used: number; window: number }>();
   const [notice, setNotice] = useState("");
   const [compacting, setCompacting] = useState(false);
+  const [commands, setCommands] = useState<readonly CommandEntry[]>([]);
+  const [autoRun, setAutoRun] = useState(false);
+  const screenBytes = Math.floor(windowSize * 4 * (windowSize < 16000 ? .15 : .25));
   const reset = props.onReset;
   useEffect(() => () => {
     active.current = latest.current = null;
@@ -133,6 +157,15 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
       else if (event.kind === "compacted") {
         setUsage({ used: event.after, window: windowSize });
         setNotice(`compact: ${event.before} → ${event.after}`);
+      } else if (event.kind === "screenRequest") {
+        void props.onScreen?.(request.conversationId, event.requestId, props.readScreen?.(screenBytes) ?? null).catch(() => {});
+      } else if (event.kind === "command") {
+        const { kind: _, ...card } = event;
+        setCommands((previous) => {
+          const index = previous.findIndex((entry) => entry.conversationId === request.conversationId && entry.card.callId === card.callId);
+          if (index < 0) return [...previous, { seq: ++sequence.current, conversationId: request.conversationId, card }];
+          return previous.map((entry, i) => i === index ? { ...entry, card } : entry);
+        });
       } else setNotice(`compact 실패: ${event.message}`);
     };
   }
@@ -180,6 +213,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
     setUsage(undefined);
     setNotice("");
     setEntries([]);
+    setCommands([]);
     setChat({ kind: "idle" });
     stick.current = true;
     input.current?.focus();
@@ -252,7 +286,8 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
       onKeyDown={(event) => context.open(event, "log", "대화 기록 메뉴")}>
         <Conversation key={JSON.stringify([selected, !!target, target && props.policyVersion])} model={option ? (option.ollama ? option.model : "") : model} target={target}
           entries={entries} chat={chat} order={order.current} nextSeq={() => ++sequence.current} fallbackFocus={input}
-          onInsertDraft={insertDraft}
+          onInsertDraft={insertDraft} commands={commands} onDecideCommand={props.onDecideCommand && ((entry, allow) =>
+            props.onDecideCommand!(entry.conversationId, entry.card.callId, allow))}
           proposals={props.proposals} history={props.history} attempted={attempted.current}
           execution={props.execution} onExecuteProposal={props.onExecuteProposal} onStopExecution={props.onStopExecution}
           onRequestProposal={props.onRequestProposal} onDecideProposal={props.onDecideProposal} onReadDecision={props.onReadDecision} />
@@ -266,20 +301,21 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
           if (name !== model) newChat();
           setModelName(name);
           props.onChooseModel?.(name);
-        }} refresh={props.onRefresh} compacting={compacting} input={input} chat={chat}
+        }} refresh={props.onRefresh} compacting={compacting} input={input} chat={chat} autoRun={autoRun} onAutoRun={setAutoRun}
           onSend={async (content, attach) => {
             if (active.current) return false;
             const request = begin();
             setModelName(model);
             stick.current = true;
-            setChat({ kind: "sending", content });
+            // 이번 턴의 명령 카드가 사용자 메시지 뒤에 오도록 순번을 먼저 잡는다.
+            const user = ++sequence.current;
+            setChat({ kind: "sending", content, seq: user });
             try {
-              const screen = attach ? props.readScreen?.(Math.floor(windowSize * 4 * (windowSize < 16000 ? .15 : .25))) : null;
+              const screen = attach ? props.readScreen?.(screenBytes) : null;
               if (attach && !screen) throw new Error("첨부할 활성 화면이 없습니다");
-              const reply = await props.onSendChat({ ...request, text: content, ...(screen && { screen }) }, events(request));
+              const reply = await props.onSendChat({ ...request, text: content, ...(screen && { screen }), ...(autoRun && { autoRun }) }, events(request));
               if (active.current !== request) return false;
               if (reply.kind === "reply") {
-                const user = ++sequence.current;
                 const assistant = ++sequence.current;
                 setEntries([...entries, { seq: user, message: { role: "user", content, ...(screen && { screen }) } },
                   { seq: assistant, message: { role: "assistant", content: reply.content } }]);
@@ -320,7 +356,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   );
 }
 
-function Composer({ models, options, refresh, compacting, model, onModelChange, input, chat, onSend, children }: {
+function Composer({ models, options, refresh, compacting, model, onModelChange, input, chat, autoRun, onAutoRun, onSend, children }: {
   options: AiPanelProps["modelOptions"];
   refresh?: () => void;
   compacting: boolean;
@@ -329,6 +365,8 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
   onModelChange: (model: string) => void;
   input: RefObject<HTMLTextAreaElement | null>;
   chat: ChatState;
+  autoRun: boolean;
+  onAutoRun: (value: boolean) => void;
   onSend: (content: string, attach: boolean) => Promise<boolean>;
   children: ReactNode;
 }) {
@@ -336,6 +374,8 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
   const [attachment, setAttachment] = useState<boolean | null>(null);
   const attach = attachment ?? refersToScreen(draft);
   const label = options?.get(model)?.label ?? model;
+  // 좁은 도구줄에서는 프로바이더와 조직 경로를 빼고 모델 이름만 보인다. 전체 이름은 title과 aria-label에 둔다.
+  const shortModel = options?.get(model)?.model.split("/").pop() || undefined;
   const sending = useRef(false);
   const pasting = useRef(false);
   const context = useContextMenu<null>();
@@ -393,14 +433,12 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
     return items;
   }
 
-  const modelItems: MenuItem[] = models.map((name) => ({
-    label: options?.get(name)?.label ?? name,
-    icon: name === model ? Check : undefined,
-    onSelect: () => {
-      onModelChange(name);
-      input.current?.focus();
-    },
-  }));
+  const pickerModels: PickerModel[] = models.map((key) => {
+    const option = options?.get(key);
+    return option
+      ? { key, id: option.model, label: option.label, group: option.provider ?? (option.ollama ? "Ollama" : "외부 모델"), contextWindow: option.contextWindow, info: option.info }
+      : { key, id: key, label: key, group: "로컬 Ollama" };
+  });
 
   return <><form className="a01-composer" aria-label="메시지 작성" data-busy={busy || undefined} onSubmit={(event) => {
     event.preventDefault();
@@ -423,17 +461,19 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
     <div className="a01-toolbar">
       <button type="button" className="a01-chip" aria-pressed={attach} data-active={attach || undefined} disabled={busy}
         onClick={() => setAttachment(!attach)}>화면 첨부</button>
+      <button type="button" className="a01-chip" aria-pressed={autoRun} data-active={autoRun || undefined}
+        onClick={() => onAutoRun(!autoRun)}>자동 실행</button>
       <button type="button" ref={modelMenu.anchor} className="a01-model" data-error={models.length === 0 || undefined}
-        aria-label={`모델: ${models.length === 0 ? "없음" : label || "선택 안 함"}`} aria-haspopup="menu"
+        aria-label={`모델: ${models.length === 0 ? "없음" : label || "선택 안 함"}`} aria-haspopup="dialog"
         aria-expanded={modelMenu.open} disabled={busy}
         onClick={modelMenu.toggle} onKeyDown={menuKeys(modelMenu.show)}>
         {models.length === 0 ? <CircleAlert aria-hidden="true" /> : <Sparkles aria-hidden="true" />}
-        <span>{models.length === 0 ? "모델 없음" : label || "모델 선택"}</span>
+        <span title={label || undefined}>{models.length === 0 ? "모델 없음" : shortModel ?? (label || "모델 선택")}</span>
         <ChevronDown className="a01-chip-caret" aria-hidden="true" />
       </button>
-      {modelMenu.open && <AnchoredMenu anchor={modelMenu.anchor} placement="above"
-        items={[{ kind: "label", label: "모델" }, ...modelItems, { kind: "separator" },
-          { label: "모델 설정", onSelect: () => setSettingsOpen(true) }]} label="모델" onClose={modelMenu.close} />}
+      {modelMenu.open && <ModelPicker anchor={modelMenu.anchor} models={pickerModels} selected={model}
+        onSelect={(key) => { onModelChange(key); input.current?.focus(); }}
+        onSettings={() => setSettingsOpen(true)} onClose={modelMenu.close} />}
       <button type="submit" className="a01-send" aria-label="전송" aria-busy={busy || undefined}
         disabled={!model || !draft.trim() || busy}>
         {busy ? <LoaderCircle className="a01-spin" aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}
@@ -443,7 +483,7 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
   </form>{settingsOpen && <AiSettingsDialog onClose={() => { setSettingsOpen(false); refresh?.(); modelMenu.anchor.current?.focus(); }} />}</>;
 }
 
-function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, proposals, history,
+function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, commands, onDecideCommand, proposals, history,
   attempted, execution, onExecuteProposal, onStopExecution, onRequestProposal, onDecideProposal, onReadDecision }:
   Pick<AiPanelProps, "proposals" | "history" | "execution" | "onExecuteProposal" | "onStopExecution" | "onRequestProposal" | "onDecideProposal" | "onReadDecision"> & {
     model: string;
@@ -454,12 +494,16 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     nextSeq: () => number;
     fallbackFocus: RefObject<HTMLTextAreaElement | null>;
     onInsertDraft: (text: string) => void;
+    commands: readonly CommandEntry[];
+    onDecideCommand?: (entry: CommandEntry, allow: boolean) => Promise<void>;
     attempted: Set<string>;
   }) {
   const [request, setRequest] = useState<ProposalState>({ kind: "idle" });
   const [created, setCreated] = useState<Proposal[]>([]);
   const [decisions, setDecisions] = useState<ReadonlyMap<string, DecisionState>>(new Map());
   const [executing, setExecuting] = useState<string>();
+  const [deciding, setDeciding] = useState<ReadonlySet<number>>(new Set());
+  const [commandError, setCommandError] = useState("");
   const pending = useRef<AbortController | null>(null);
   const mounted = useRef(false);
   const proposeButton = useRef<HTMLButtonElement>(null);
@@ -479,9 +523,14 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
   for (const id of cards.keys()) if (!order.has(id)) order.set(id, nextSeq());
 
   const timeline = [
-    ...entries.map((entry) => ({ seq: entry.seq, entry, proposal: undefined })),
-    ...[...cards.values()].map((proposal) => ({ seq: order.get(proposal.id)!, entry: undefined, proposal })),
+    ...entries.map((entry) => ({ seq: entry.seq, entry, proposal: undefined, command: undefined })),
+    ...[...cards.values()].map((proposal) => ({ seq: order.get(proposal.id)!, entry: undefined, proposal, command: undefined })),
+    ...commands.map((command) => ({ seq: command.seq, entry: undefined, proposal: undefined, command })),
   ].sort((a, b) => a.seq - b.seq);
+  // 전송 중인 사용자 메시지 뒤에 이번 턴의 명령 카드를 둔다.
+  const pendingSeq = chat.kind === "sending" ? chat.seq : Infinity;
+  const before = timeline.filter(({ seq }) => seq < pendingSeq);
+  const after = timeline.filter(({ seq }) => seq > pendingSeq);
   const offerProposal = !!target && (!!model || request.kind === "requesting");
 
   function keepRequestFocus() {
@@ -656,25 +705,73 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     </article>;
   }
 
+  async function decideCommand(command: CommandEntry, allow: boolean) {
+    if (!onDecideCommand || deciding.has(command.seq)) return;
+    const batch = commands.filter((entry) => entry.conversationId === command.conversationId && entry.card.status === "pending").map(({ seq }) => seq);
+    setDeciding((previous) => new Set([...previous, ...batch]));
+    setCommandError("");
+    try {
+      await onDecideCommand(command, allow);
+    } catch (error) {
+      if (!mounted.current) return;
+      setCommandError(String(error));
+      setDeciding((previous) => new Set([...previous].filter((seq) => !batch.includes(seq))));
+    }
+  }
+
+  function commandCard(command: CommandEntry) {
+    const { card } = command;
+    const busy = deciding.has(command.seq);
+    return <article key={`c${command.seq}`} className="a01-card" data-kind="command" aria-label="명령" tabIndex={-1}>
+      <header className="a01-card-head">
+        <SquareTerminal className="a01-card-icon" aria-hidden="true" />
+        <span className="a01-card-command" data-field="target" title="대상">{visibleText(card.target)}</span>
+        <span className="a01-badge" data-state={commandTone(card)} role="status">{commandLabel(card)}</span>
+      </header>
+      <pre className="a01-command-text" data-field="command">{blockText(card.command)}</pre>
+      {card.status === "failed" && card.detail && <p className="a01-inline-alert" data-field="detail">{visibleText(card.detail)}</p>}
+      {card.cwd && <div className="a01-card-target">
+        <span className="a01-tag" title="작업 위치"><Folder aria-hidden="true" /><span data-field="cwd">{visibleText(card.cwd)}</span></span>
+      </div>}
+      {card.status === "pending" && onDecideCommand && <div className="a01-card-actions">
+        <button type="button" className="ui-button primary" disabled={busy} onClick={() => void decideCommand(command, true)}>
+          <Play aria-hidden="true" />실행</button>
+        <button type="button" className="ui-button" disabled={busy} onClick={() => void decideCommand(command, false)}>
+          <X aria-hidden="true" />거부</button>
+      </div>}
+      {!!card.output && <details className="a01-fold">
+        <summary>출력</summary>
+        <pre className="a01-execution-output">{blockText(card.output)}</pre>
+      </details>}
+    </article>;
+  }
+
+  function item({ entry, proposal, command }: (typeof timeline)[number]) {
+    if (command) return commandCard(command);
+    if (proposal) return card(proposal);
+    const message = entry!;
+    return <div key={`m${message.seq}`} className="a01-msg" data-role={message.message.role} tabIndex={-1}
+      onContextMenu={(event) => openMessageMenu(event, message)} onKeyDown={(event) => openMessageMenu(event, message)}>
+      {message.message.role === "assistant" && <span className="a01-avatar" aria-hidden="true"><Sparkles /></span>}
+      <span className="a01-sr-only">{message.message.role === "user" ? "나" : "AI"}</span>
+      <p className="a01-msg-body">{message.message.content}</p>
+      {message.message.screen && <details><summary>화면 참조 · {visibleText(message.message.screen.tab)} · {message.message.screen.text.split("\n").length}줄</summary><pre>{blockText(message.message.screen.text)}</pre></details>}
+    </div>;
+  }
+
   const empty = timeline.length === 0 && chat.kind !== "sending";
   return <>
     {empty && <div className="a01-empty">
       <span className="a01-empty-mark" aria-hidden="true"><Sparkles /></span>
     </div>}
     <div className="a01-log" role="log" aria-label="대화 기록" hidden={empty}>
-      {timeline.map(({ entry, proposal }) => entry
-        ? <div key={`m${entry.seq}`} className="a01-msg" data-role={entry.message.role} tabIndex={-1}
-          onContextMenu={(event) => openMessageMenu(event, entry)} onKeyDown={(event) => openMessageMenu(event, entry)}>
-          {entry.message.role === "assistant" && <span className="a01-avatar" aria-hidden="true"><Sparkles /></span>}
-          <span className="a01-sr-only">{entry.message.role === "user" ? "나" : "AI"}</span>
-          <p className="a01-msg-body">{entry.message.content}</p>
-          {entry.message.screen && <details><summary>화면 참조 · {visibleText(entry.message.screen.tab)} · {entry.message.screen.text.split("\n").length}줄</summary><pre>{blockText(entry.message.screen.text)}</pre></details>}
-        </div>
-        : card(proposal!))}
-      {chat.kind === "sending" && <>
-        <div className="a01-msg" data-role="user" data-pending="true">
+      {[...before.map(item), ...(chat.kind === "sending" ? [
+        <div key="pending" className="a01-msg" data-role="user" data-pending="true">
           <p className="a01-msg-body">{chat.content}</p>
-        </div>
+        </div>,
+        ...after.map(item),
+      ] : [])]}
+      {chat.kind === "sending" && <>
         <div className="a01-msg" data-role="assistant" aria-hidden="true">
           <span className="a01-avatar"><Sparkles /></span>
           <span className="a01-typing"><i /><i /><i /></span>
@@ -693,6 +790,7 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
         }}>요청 취소</button>
       </div>}
       {request.kind === "failed" && <p className="a01-inline-alert" role="alert">제안 요청 실패</p>}
+      {commandError && <p className="a01-inline-alert" role="alert">{commandError}</p>}
       {offerProposal && <div className="a01-suggestions">
         <button type="button" className="a01-suggestion" ref={proposeButton} disabled={!model}
           aria-disabled={request.kind === "requesting" || undefined} onClick={propose}>

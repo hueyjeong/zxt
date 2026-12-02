@@ -18,6 +18,8 @@ const sendChat: AiPanelProps["onSendChat"] = async (request, receive) => {
 const compact: NonNullable<AiPanelProps["onCompact"]> = (request, receive) => invoke("ai_agent_compact", { ...request, onEvent: channel(receive) });
 const cancel: NonNullable<AiPanelProps["onCancel"]> = (conversationId, requestId) => invoke("ai_agent_cancel", { conversationId, requestId });
 const reset: NonNullable<AiPanelProps["onReset"]> = (conversationId) => invoke("ai_agent_reset", { conversationId });
+const decideCommand: NonNullable<AiPanelProps["onDecideCommand"]> = (conversationId, callId, allow) => invoke("ai_agent_decide", { conversationId, callId, allow });
+const screen: NonNullable<AiPanelProps["onScreen"]> = (conversationId, requestId, screen) => invoke("ai_agent_screen", { conversationId, requestId, screen });
 
 let nextRequestId = 0;
 
@@ -72,7 +74,7 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
       const next = new Map<string, ModelOption>();
       for (const provider of providers) for (const model of provider.models) {
         next.set(JSON.stringify([provider.id, model.id]), { providerId: provider.id, model: model.id, contextWindow: model.contextWindow,
-          label: `${provider.name} · ${model.id}`, ollama: provider.kind === "ollama" });
+          label: `${provider.name} · ${model.id}`, ollama: provider.kind === "ollama", provider: provider.name, info: model.info });
       }
       setOptions(next);
       setDefaultModel(selected ? JSON.stringify([selected.providerId, selected.model]) : undefined);
@@ -254,5 +256,5 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
     policyStatus={policyError ? <p role="alert">{policyError}</p> : savingPolicy ? <p role="status">설정 저장 중</p> : undefined}
     modelError={[options.size ? "" : modelError, settingsError].filter(Boolean).join(" · ")} targetError={targetError} onRefresh={() => setRetry((value) => value + 1)}
     execution={execution} onExecuteProposal={executeProposal} onStopExecution={stopExecution}
-    onSendChat={sendChat} onCompact={compact} onCancel={cancel} onReset={reset} onRequestProposal={propose} onDecideProposal={decide} />;
+    onSendChat={sendChat} onCompact={compact} onCancel={cancel} onReset={reset} onDecideCommand={decideCommand} onScreen={screen} onRequestProposal={propose} onDecideProposal={decide} />;
 }

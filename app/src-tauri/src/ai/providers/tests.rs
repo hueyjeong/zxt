@@ -286,17 +286,17 @@ fn model_lists_use_provider_context_lengths_or_defaults() {
         {"id": "router", "context_length": 200_000}, {"id": "vllm", "max_model_len": 32_768}, {"id": "plain"},
         {"id": "zero", "context_length": 0},
     ]})).unwrap(), [
-        Model { id: "router".into(), context_window: 200_000 }, Model { id: "vllm".into(), context_window: 32_768 },
-        Model { id: "plain".into(), context_window: 128_000 }, Model { id: "zero".into(), context_window: 128_000 },
+        Model { id: "router".into(), context_window: 200_000, manual: false }, Model { id: "vllm".into(), context_window: 32_768, manual: false },
+        Model { id: "plain".into(), context_window: 128_000, manual: false }, Model { id: "zero".into(), context_window: 128_000, manual: false },
     ]);
     assert_eq!(chat_completions::parse_models(Kind::OpenAi, &json!({"data": [{"id": "gpt", "context_length": 5}]})).unwrap(),
-        [Model { id: "gpt".into(), context_window: 128_000 }]);
+        [Model { id: "gpt".into(), context_window: 128_000, manual: false }]);
     assert_eq!(anthropic::parse_models(&json!({"data": [{"id": "a", "max_input_tokens": 1_000_000}, {"id": "b", "max_input_tokens": null}]})).unwrap(),
-        [Model { id: "a".into(), context_window: 1_000_000 }, Model { id: "b".into(), context_window: 200_000 }]);
+        [Model { id: "a".into(), context_window: 1_000_000, manual: false }, Model { id: "b".into(), context_window: 200_000, manual: false }]);
     assert_eq!(gemini::parse_models(&json!({"models": [
         {"name": "models/gemini-x", "inputTokenLimit": 1_048_576, "supportedGenerationMethods": ["generateContent", "countTokens"]},
         {"name": "models/embedding", "inputTokenLimit": 2048, "supportedGenerationMethods": ["embedContent"]},
-    ]})).unwrap(), [Model { id: "gemini-x".into(), context_window: 1_048_576 }]);
+    ]})).unwrap(), [Model { id: "gemini-x".into(), context_window: 1_048_576, manual: false }]);
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn anthropic_sends_the_key_and_version_headers() {
     assert_eq!(seen.header("authorization"), None);
 
     let (endpoint, server) = serve(Kind::Anthropic, Some("ak-secret"), OK, json!({"data": [{"id": "claude-x"}]}).to_string());
-    assert_eq!(run(models(&endpoint)).unwrap(), [Model { id: "claude-x".into(), context_window: 200_000 }]);
+    assert_eq!(run(models(&endpoint)).unwrap(), [Model { id: "claude-x".into(), context_window: 200_000, manual: false }]);
     assert_eq!(server.join().unwrap().line, "GET /v1/models?limit=1000 HTTP/1.1");
 }
 

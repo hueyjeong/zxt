@@ -72,6 +72,7 @@ pub(super) fn parse_models(value: &Value) -> Option<Vec<Model>> {
     Some(value.get("data")?.as_array()?.iter().filter_map(|model| Some(Model {
         id: model.get("id")?.as_str()?.into(),
         context_window: window(model.get("max_input_tokens")).unwrap_or(Kind::Anthropic.default_window()),
+        manual: false,
     })).collect())
 }
 

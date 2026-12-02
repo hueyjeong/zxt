@@ -7,6 +7,7 @@ use thiserror::Error;
 
 const CHAT_URL: &str = "http://127.0.0.1:11434/api/chat";
 const MODELS_URL: &str = "http://127.0.0.1:11434/api/tags";
+const SHOW_URL: &str = "http://127.0.0.1:11434/api/show";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_MODEL_BYTES: usize = 256;
 const MAX_MESSAGES: usize = 256;
@@ -150,6 +151,18 @@ impl Ollama {
             return Err(OllamaError::ModelNotInstalled);
         }
         Ok(names)
+    }
+
+    /// 모델의 `/api/show` 응답이다. 컨텍스트 길이와 기능 목록을 읽는 데 쓴다.
+    pub(crate) async fn show(&self, model: &str) -> Result<Value, OllamaError> {
+        if !valid_model(model) {
+            return Err(OllamaError::InvalidModel);
+        }
+        let url = SHOW_URL;
+        #[cfg(test)]
+        let url = self.test_url.as_deref().unwrap_or(url);
+        let response = self.client.post(url).json(&json!({ "model": model })).send().await.map_err(transport_error)?;
+        read_response(response).await
     }
 
     pub async fn chat(

@@ -6,6 +6,11 @@ fn directory() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, directory)
 }
 
+/// 윈도우를 정해 모델 하나를 저장한다. 카탈로그가 없는 시험에서는 저장한 값이 그대로 쓰인다.
+fn save_model(directory: &Path, provider_id: &str, model: &str, context_window: u32) -> Result<(), String> {
+    edit_models(directory, provider_id, &[ModelEdit { id: model.into(), context_window: Some(context_window), manual: false }], &[])
+}
+
 fn draft(id: Option<&str>, kind: Kind, base_url: Option<&str>) -> Draft {
     Draft { id: id.map(str::to_owned), kind, name: " 공급자 ".into(), base_url: base_url.map(str::to_owned) }
 }
@@ -99,8 +104,8 @@ fn settings_round_trip_through_ai_json() {
     assert_eq!(save_model(&directory, &id, "bad model", 1).unwrap_err(), "모델 이름이 올바르지 않습니다");
     assert!(!directory.join("ai.json.tmp").exists());
     // 키 상태만 보내고, 키 항목 이름이나 키는 보내지 않는다.
-    let shown = view(&settings, |_| Ok(true));
-    assert!(view(&settings, |_| Err("잠김".into()))["providers"][0]["keySaved"].is_null());
+    let shown = view(&settings, None, |_| Ok(true));
+    assert!(view(&settings, None, |_| Err("잠김".into()))["providers"][0]["keySaved"].is_null());
     assert_eq!(shown["providers"][0]["keySaved"], json!(true));
     assert!(!shown.to_string().contains(KEY_PREFIX));
 }
@@ -140,7 +145,7 @@ fn changing_kind_or_url_forgets_the_old_key_after_commit() {
     let second = moved.providers[0].key_name().unwrap();
     assert_ne!(first, second);
     assert_eq!(*deleted.borrow(), [second.clone(), first.clone()]);
-    assert_eq!(view(&moved, |name| Ok(name == first))["providers"][0]["keySaved"], json!(false));
+    assert_eq!(view(&moved, None, |name| Ok(name == first))["providers"][0]["keySaved"], json!(false));
     // 종류를 바꿔도 옛 키를 지운다.
     save_provider(&directory, draft(Some(&id), Kind::OpenAi, None), |_| Ok(true), forget).unwrap();
     load_cleaned(&directory, forget).unwrap();
@@ -162,7 +167,7 @@ fn failed_cleanup_is_reported_and_revisiting_an_address_requires_a_clean_key_slo
     let locked = |name: &str| if name == first { Err("키 삭제 실패".into()) } else { Ok(()) };
     save_provider(&directory, draft(Some(&id), Kind::Compatible, Some(b)), |_| Ok(true), locked).unwrap();
     let state = load_cleaned(&directory, locked).unwrap();
-    assert_eq!(view(&state, |_| Ok(false))["keyCleanupPending"], true);
+    assert_eq!(view(&state, None, |_| Ok(false))["keyCleanupPending"], true);
     assert_eq!(save_provider(&directory, draft(Some(&id), Kind::Compatible, Some(a)), |_| Ok(true), locked).unwrap_err(), "키 삭제 실패");
     assert_eq!(load(&directory).unwrap().providers[0].base_url, b);
     save_provider(&directory, draft(Some(&id), Kind::Compatible, Some(a)), |_| Ok(true), |_| Ok(())).unwrap();
@@ -192,7 +197,7 @@ fn deleting_a_provider_persists_cleanup_and_clears_the_selection() {
     delete_provider(&directory, &id).unwrap();
     let pending = load_cleaned(&directory, |_| Err("잠김".into())).unwrap();
     assert!(pending.providers.is_empty() && pending.selected.is_none());
-    let wire = view(&pending, |_| Ok(false));
+    let wire = view(&pending, None, |_| Ok(false));
     assert_eq!(wire["keyCleanupPending"], true);
     assert!(!wire.to_string().contains(KEY_PREFIX));
     assert_eq!(load(&directory).unwrap(), pending);
@@ -202,21 +207,22 @@ fn deleting_a_provider_persists_cleanup_and_clears_the_selection() {
 }
 
 #[test]
-fn fetched_models_keep_saved_windows_and_are_dropped_after_a_change() {
+fn model_edits_keep_old_files_compatible_and_mark_manual_windows() {
     let (_dir, directory) = directory();
     let id = save_provider(&directory, draft(None, Kind::Compatible, Some("https://a.example/v1")), |_| Ok(false), |_| Ok(())).unwrap();
-    save_model(&directory, &id, "kept", 4096).unwrap();
-    let provider = load(&directory).unwrap().providers[0].clone();
-    merge_models(&directory, &provider, vec![
-        Model { id: "kept".into(), context_window: 128_000 },
-        Model { id: "new".into(), context_window: 32_000 },
-        Model { id: "bad id".into(), context_window: 32_000 },
-    ]).unwrap();
+    edit_models(&directory, &id, &[
+        ModelEdit { id: "auto".into(), context_window: None, manual: true },
+        ModelEdit { id: "fixed".into(), context_window: Some(4096), manual: true },
+    ], &[]).unwrap();
     assert_eq!(load(&directory).unwrap().providers[0].models, [
-        Model { id: "kept".into(), context_window: 4096 }, Model { id: "new".into(), context_window: 32_000 }]);
-    save_provider(&directory, draft(Some(&id), Kind::Compatible, Some("https://b.example/v1")), |_| Ok(false), |_| Ok(())).unwrap();
-    assert_eq!(merge_models(&directory, &provider, vec![Model { id: "x".into(), context_window: 1 }]).unwrap_err(),
-        "프로바이더 설정이 바뀌었습니다");
+        Model { id: "auto".into(), context_window: 128_000, manual: false },
+        Model { id: "fixed".into(), context_window: 4096, manual: true },
+    ]);
+    let stored: Value = serde_json::from_slice(&std::fs::read(directory.join(FILE)).unwrap()).unwrap();
+    assert_eq!(stored["providers"][0]["models"], json!([{"id": "auto", "contextWindow": 128_000}, {"id": "fixed", "contextWindow": 4096, "manual": true}]));
+    edit_models(&directory, &id, &[], &["auto".into(), "missing".into()]).unwrap();
+    assert_eq!(load(&directory).unwrap().providers[0].models.len(), 1);
+    assert_eq!(edit_models(&directory, "fedcba9876543210fedcba9876543210", &[], &[]).unwrap_err(), MISSING);
 }
 
 #[test]

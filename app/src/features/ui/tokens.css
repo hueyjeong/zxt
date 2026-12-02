@@ -116,6 +116,9 @@ select.ui-field { padding-inline-end: 4px; }
   display: grid;
   min-width: 200px;
   max-width: min(360px, 100vw);
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px;
   border-radius: var(--radius);
   background: var(--bg-elevated);

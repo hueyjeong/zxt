@@ -150,9 +150,14 @@
 .a01-card[data-kind="unregistered"] .a01-card-icon { color: var(--warning); }
 .a01-card-command { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 code.a01-card-command { font: 600 13px var(--font-mono); color: var(--text); }
+.a01-command-text { margin: 0; font: 600 13px/1.45 var(--font-mono); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .a01-badge {
   flex: none;
+  max-width: 60%;
   margin-inline-start: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 1px 8px;
   border-radius: 999px;
   background: var(--bg-active);
@@ -180,6 +185,11 @@ code.a01-card-command { font: 600 13px var(--font-mono); color: var(--text); }
 }
 .a01-tag > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .a01-tag svg { flex: none; width: 12px; height: 12px; stroke-width: 1.75; }
+/* 명령 카드는 승인 판단에 쓰므로 대상과 작업 위치를 자르지 않고 줄바꿈한다. */
+.a01-card[data-kind="command"] .a01-card-command { white-space: normal; overflow-wrap: anywhere; }
+.a01-card[data-kind="command"] .a01-tag { align-items: flex-start; height: auto; min-height: 20px; padding-block: 2px; }
+.a01-card[data-kind="command"] .a01-tag svg { margin-block-start: 2px; }
+.a01-card[data-kind="command"] .a01-tag > span { white-space: normal; overflow-wrap: anywhere; }
 .a01-card-text { color: var(--text); overflow-wrap: anywhere; }
 .a01-card-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-block-start: 2px; }
 
@@ -306,6 +316,8 @@ code.a01-card-command { font: 600 13px var(--font-mono); color: var(--text); }
 }
 .a01-chat .a01-composer textarea::placeholder { color: var(--text-faint); }
 .a01-toolbar { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.a01-toolbar > .a01-chip { flex: none; white-space: nowrap; }
+.a01-toolbar > .a01-model > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .a01-chip, .a01-model {
   display: inline-flex;
@@ -347,6 +359,7 @@ code.a01-card-command { font: 600 13px var(--font-mono); color: var(--text); }
 .a01-chip-group:has(> .a01-chip[data-value]:not([data-value=""])) > .a01-chip { color: var(--text); border-color: var(--border-strong); }
 .a01-chip-group:has(> .a01-chip[data-value]:not([data-value=""])) .a01-chip-clear { border-color: var(--border-strong); }
 .a01-chip-group:has(> .a01-chip[data-value]:not([data-value=""])) > .a01-chip > svg:first-child { color: var(--proto-ssm); }
+.a01-confirm { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .a01-session { display: contents; }
 .a01-session[hidden] { display: none; }
 .a01-context .a01-inline-alert { flex-basis: 100%; padding-inline: 4px; }
@@ -391,14 +404,149 @@ code.a01-card-command { font: 600 13px var(--font-mono); color: var(--text); }
   .a01-composer, .a01-suggestion, .a01-send { transition: none; }
 }
 
-.ai-settings { width: min(32rem, 90vw); max-height: 85vh; overflow: auto; color: var(--text); background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: 8px; }
+/* 높이를 고정해 프로바이더를 바꿀 때 창이 다시 가운데로 움직이지 않게 한다. */
+.ai-settings {
+  box-sizing: border-box;
+  width: min(56rem, 94vw);
+  height: min(40rem, 88vh);
+  padding: 14px 16px;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+}
+.ai-settings[open] { display: flex; flex-direction: column; gap: 10px; }
 .ai-settings::backdrop { background: rgb(0 0 0 / 45%); }
 .ai-settings header, .ai-settings footer, .ai-settings-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ai-settings header { justify-content: space-between; }
 .ai-settings h2, .ai-settings h3 { margin: 0; font-size: 1em; }
-.ai-settings fieldset, .ai-settings form { display: grid; gap: 12px; }
-.ai-settings fieldset { margin: 12px 0 0; padding: 0; border: 0; min-width: 0; }
+.ai-settings h3 small { color: var(--text-faint); font-weight: 400; }
+.ai-settings form { display: grid; gap: 12px; }
 .ai-settings label { display: grid; gap: 4px; flex: 1; min-width: 0; }
 .ai-settings-row > :first-child { flex: 1; overflow-wrap: anywhere; }
 .ai-settings footer { justify-content: end; }
-.ai-settings [role="alert"] { color: var(--danger); overflow-wrap: anywhere; }
+.ai-settings [role="alert"] { margin: 0; color: var(--danger); overflow-wrap: anywhere; }
+/* 창 안 단추는 ui-button과 같은 모양이다. 제출 단추는 주 동작 색을 쓴다. */
+.ai-settings button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--control-height);
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ai-settings button:hover:not(:disabled) { background: var(--bg-hover); }
+.ai-settings button:disabled { opacity: .45; cursor: default; }
+.ai-settings button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.ai-settings button[type="submit"] { border-color: transparent; background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+.ai-settings button[type="submit"]:hover:not(:disabled) { background: var(--accent-strong); }
+.ai-settings input[type="checkbox"] { flex: none; margin: 0; accent-color: var(--accent); }
+.ai-settings-body {
+  display: grid;
+  grid-template-columns: minmax(10rem, 14rem) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  flex: 1;
+}
+.ai-settings-providers { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; padding-inline-end: 10px; border-inline-end: 1px solid var(--border); }
+.ai-settings-providers ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.ai-settings-providers li > button {
+  display: grid;
+  justify-content: stretch;
+  gap: 0;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: start;
+  cursor: pointer;
+}
+.ai-settings-providers li > button:hover:not(:disabled) { background: var(--bg-hover); }
+.ai-settings-providers li > button[aria-current] { background: var(--bg-active); box-shadow: inset 2px 0 0 var(--accent); }
+.ai-settings-providers li > button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-settings-providers small { color: var(--text-faint); font-size: 11px; }
+.ai-settings-detail { display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; overflow-y: auto; padding-inline-end: 2px; }
+.ai-settings-title h3 { flex: 1; overflow-wrap: anywhere; }
+.ai-settings-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 0; }
+.ai-settings-facts dt { color: var(--text-faint); }
+.ai-settings-facts dd { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; overflow-wrap: anywhere; }
+.ai-model-list { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--border); }
+.ai-model-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 0; border-bottom: 1px solid var(--border); }
+.ai-model-row[data-registered] { color: var(--text-faint); }
+.ai-model-id { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono, monospace); font-size: 12px; }
+.ai-settings label.ai-model-id { display: flex; align-items: center; gap: 6px; }
+.ai-model-context { flex: none; min-width: 3.5em; color: var(--text-muted); font-variant-numeric: tabular-nums; text-align: end; }
+.ai-model-context small { color: var(--warning); }
+.ai-model-window { flex: none; width: 7.5em; }
+.ai-model-window[aria-invalid="true"], .ai-settings input[aria-invalid="true"] { border-color: var(--danger); outline-color: var(--danger); }
+/* 조회 목록이 남는 높이만 쓰고 줄어들어 아래 입력과 단추가 늘 보인다. */
+.ai-model-choices { flex: 0 1 auto; min-height: 8rem; overflow-y: auto; }
+.ai-add-models { display: flex; flex-direction: column; flex: 1 1 auto; gap: 10px; min-height: 0; }
+.ai-add-models > :not(.ai-model-choices) { flex: none; }
+.ai-settings form.ai-add-direct { display: flex; flex-wrap: wrap; align-items: end; }
+.ai-add-direct label + label { flex: 0 0 9em; }
+.ai-add-direct > span { flex-basis: 100%; color: var(--danger); }
+
+@media (max-width: 640px) {
+  .ai-settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .ai-settings-providers { max-height: 30vh; padding: 0 0 8px; border-inline-end: 0; border-bottom: 1px solid var(--border); }
+}
+
+.model-badges { display: inline-flex; flex: none; gap: 3px; }
+.model-badge { padding: 0 5px; border: 1px solid var(--border-strong); border-radius: 999px; color: var(--text-muted); font-size: 10.5px; line-height: 16px; }
+
+.model-picker {
+  position: fixed;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: min(380px, calc(100vw - 8px));
+  padding: 6px;
+  gap: 6px;
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-popover);
+}
+.model-picker > input { flex: none; }
+.model-picker-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.model-picker-group { position: sticky; top: 0; padding: 6px 8px 2px; background: var(--bg-elevated); color: var(--text-faint); font-size: 11px; font-weight: 600; }
+.model-picker-option { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 0 8px; border-radius: var(--radius-sm); color: var(--text); cursor: pointer; }
+.model-picker-option[data-active] { background: var(--bg-active); }
+.model-picker-check { flex: none; width: 14px; height: 14px; color: var(--accent); visibility: hidden; }
+.model-picker-option[aria-selected="true"] .model-picker-check { visibility: visible; }
+.model-picker-id { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-picker-context { flex: none; color: var(--text-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.model-picker-empty { padding: 8px; color: var(--text-faint); }
+.model-picker-settings {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: start;
+  cursor: pointer;
+}
+.model-picker-settings:is(:hover, :focus-visible) { background: var(--bg-active); outline: none; }
+.model-picker-settings svg { width: 15px; height: 15px; color: var(--text-muted); }

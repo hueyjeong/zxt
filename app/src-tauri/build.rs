@@ -29,7 +29,7 @@ fn main() {
         "editor_sftp_attach", "editor_sftp_list", "editor_sftp_open", "editor_sftp_compare",
         "editor_sftp_reload", "editor_sftp_save", "editor_sftp_close", "editor_sftp_detach",
         "ai_targets", "ai_models", "ai_select", "ai_propose", "ai_decide",
-        "ai_agent_send", "ai_agent_compact", "ai_agent_cancel", "ai_agent_reset",
+        "ai_agent_send", "ai_agent_compact", "ai_agent_cancel", "ai_agent_reset", "ai_agent_decide", "ai_agent_screen",
         "ai_cancel_proposal",
         "ai_decisions",
         "ssm_discovery",

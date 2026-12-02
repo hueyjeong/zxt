@@ -113,6 +113,7 @@ pub(super) fn parse_models(value: &Value) -> Option<Vec<Model>> {
         Some(Model {
             id: id.strip_prefix("models/").unwrap_or(id).into(),
             context_window: window(model.get("inputTokenLimit")).unwrap_or(Kind::Google.default_window()),
+            manual: false,
         })
     }).collect())
 }

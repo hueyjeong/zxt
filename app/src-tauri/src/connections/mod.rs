@@ -129,6 +129,36 @@ pub(crate) fn with_ai_targets<T>(
         .map_err(|_| "저장된 조회 대상을 읽을 수 없습니다".into())
 }
 
+/// 에이전트가 고를 수 있는 저장 대상이다. 실행 경로는 로컬과 SSH만 남기고 나머지는 종류만 알린다.
+pub(crate) struct AgentTarget {
+    pub(crate) id: String,
+    pub(crate) display_name: String,
+    pub(crate) kind: &'static str,
+    pub(crate) revision: std::num::NonZeroU64,
+    pub(crate) route: AgentRoute,
+}
+
+pub(crate) enum AgentRoute {
+    Local { start_directory: std::path::PathBuf },
+    Ssh(Box<profile::Ssh>),
+    Other,
+}
+
+pub(crate) fn agent_targets(directory: &Path) -> Result<Vec<AgentTarget>, String> {
+    ipc::prepare_config_parent(directory)?;
+    store::Store::new(directory).with_loaded(|file| file.targets.into_iter().map(|entry| {
+        let (kind, route) = match entry.profile.method {
+            profile::Method::Local { local } => ("local", AgentRoute::Local { start_directory: local.start_directory }),
+            profile::Method::Ssh { ssh } => ("ssh", AgentRoute::Ssh(Box::new(ssh))),
+            profile::Method::Ssm { .. } => ("ssm", AgentRoute::Other),
+            profile::Method::S3 { .. } => ("s3", AgentRoute::Other),
+            profile::Method::Rdp { .. } => ("rdp", AgentRoute::Other),
+            profile::Method::Vnc { .. } => ("vnc", AgentRoute::Other),
+        };
+        AgentTarget { id: entry.profile.id.as_str().to_owned(), display_name: entry.profile.display_name, kind, revision: entry.revision, route }
+    }).collect()).map_err(|_| "저장된 연결을 읽을 수 없습니다".into())
+}
+
 pub(crate) fn ai_aliases(directory: &Path) -> Result<Vec<crate::ai::cli::Alias>, String> {
     ipc::prepare_config_parent(directory)?;
     let file = store::Store::new(directory).load()
