@@ -1,5 +1,6 @@
 //! AI 프로바이더 설정(`ai.json`)과 API 키 항목이다.
 //! 파일에는 프로바이더·모델·모델별 컨텍스트 윈도우·선택 모델만 두고, API 키는 OS 자격 증명 저장소에만 둔다.
+//! 사용자가 직접 정하지 않은(`manual`이 거짓인) 모델은 읽을 때 models.dev 카탈로그의 컨텍스트 길이를 윈도우로 쓴다.
 
 use std::{collections::HashSet, fmt::Write as _, net::IpAddr, path::Path};
 
@@ -9,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::catalog::Catalog;
 use crate::{connections::with_config_files, storage::compatible::KeyAccessError};
 
 const FILE: &str = "ai.json";
@@ -59,6 +61,9 @@ impl Kind {
 pub(crate) struct Model {
     pub(crate) id: String,
     pub(crate) context_window: u32,
+    /// 사용자가 윈도우를 직접 정했다. 거짓이면 카탈로그 값이 저장된 값보다 앞선다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) manual: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -263,13 +268,28 @@ pub(crate) fn modify<T>(directory: &Path, change: impl FnOnce(&mut Settings) -> 
     })?
 }
 
+/// 수동으로 정하지 않은 모델의 윈도우를 카탈로그 값으로 바꾼다. 파일에는 쓰지 않는다.
+fn resolve(mut settings: Settings, catalog: Option<&Catalog>) -> Settings {
+    let Some(catalog) = catalog else { return settings };
+    for provider in &mut settings.providers {
+        for model in provider.models.iter_mut().filter(|model| !model.manual) {
+            if let Some(info) = catalog.find(provider.kind, &provider.base_url, &model.id) {
+                model.context_window = info.context;
+            }
+        }
+    }
+    settings
+}
+
+/// 카탈로그 규칙을 적용한 설정이다. 에이전트는 이 값의 윈도우를 쓴다.
 pub(crate) fn load(directory: &Path) -> Result<Settings, String> {
-    with_config_files(directory, |files| read_settings(files).map_err(file_error))?
+    let settings = with_config_files(directory, |files| read_settings(files).map_err(file_error))??;
+    Ok(resolve(settings, super::catalog::cached(directory).as_deref()))
 }
 
 /// 설정을 커밋한 뒤 남은 키 삭제를 재시도한다. 성공한 항목만 대기열에서 지운다.
 pub(crate) fn load_cleaned(directory: &Path, delete_key: impl Fn(&str) -> Result<(), String>) -> Result<Settings, String> {
-    with_config_files(directory, |files| {
+    let settings = with_config_files(directory, |files| {
         let mut settings = read_settings(files).map_err(file_error)?;
         let pending = std::mem::take(&mut settings.pending);
         for name in &pending {
@@ -279,8 +299,9 @@ pub(crate) fn load_cleaned(directory: &Path, delete_key: impl Fn(&str) -> Result
         if settings.pending.len() != pending.len() && files.write(FILE, &encode(&settings)).is_err() {
             settings.pending = pending;
         }
-        Ok(settings)
-    })?
+        Ok::<_, String>(settings)
+    })??;
+    Ok(resolve(settings, super::catalog::cached(directory).as_deref()))
 }
 
 #[derive(Deserialize)]
@@ -347,39 +368,42 @@ pub(crate) fn delete_provider(directory: &Path, id: &str) -> Result<(), String> 
     })
 }
 
-/// 모델의 컨텍스트 윈도우를 저장한다. 목록에 없는 모델이면 추가한다.
-pub(crate) fn save_model(directory: &Path, provider_id: &str, model: &str, context_window: u32) -> Result<(), String> {
-    if !valid_model_id(model) {
-        return Err("모델 이름이 올바르지 않습니다".into());
-    }
-    if !valid_window(context_window) {
-        return Err("컨텍스트 윈도우가 올바르지 않습니다".into());
-    }
-    modify(directory, |settings| {
-        let provider = settings.provider_mut(provider_id)?;
-        match provider.models.iter().position(|saved| saved.id == model) {
-            Some(index) => provider.models[index].context_window = context_window,
-            None if provider.models.len() >= MAX_MODELS => return Err("모델 수 한도를 초과했습니다".into()),
-            None => provider.models.push(Model { id: model.into(), context_window }),
-        }
-        Ok(())
-    })
+/// 모델 추가·윈도우 변경 한 건이다. 윈도우가 없으면 카탈로그, 저장된 값, 종류 기본값 순으로 정하고 수동 표시를 지운다.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ModelEdit {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) context_window: Option<u32>,
+    #[serde(default)]
+    pub(crate) manual: bool,
 }
 
-/// 조회한 모델 목록을 더한다. 저장된 모델과 윈도우는 그대로 두고 새 모델만 기본 윈도우로 붙인다.
-/// 조회하는 동안 프로바이더의 종류나 주소가 바뀌었으면 버린다.
-pub(crate) fn merge_models(directory: &Path, fetched_from: &Provider, fetched: Vec<Model>) -> Result<(), String> {
+/// 모델을 추가하거나 고치고 `remove`의 모델을 지운다. 하나라도 올바르지 않으면 아무것도 바꾸지 않는다.
+pub(crate) fn edit_models(directory: &Path, provider_id: &str, edits: &[ModelEdit], remove: &[String]) -> Result<(), String> {
+    if edits.iter().any(|edit| !valid_model_id(&edit.id)) {
+        return Err("모델 이름이 올바르지 않습니다".into());
+    }
+    if edits.iter().any(|edit| edit.context_window.is_some_and(|window| !valid_window(window))) {
+        return Err("컨텍스트 윈도우가 올바르지 않습니다".into());
+    }
+    let catalog = super::catalog::cached(directory);
     modify(directory, |settings| {
-        let provider = settings.provider_mut(&fetched_from.id)?;
-        if provider.kind != fetched_from.kind || provider.base_url != fetched_from.base_url {
-            return Err("프로바이더 설정이 바뀌었습니다".into());
-        }
-        for model in fetched {
-            if provider.models.len() >= MAX_MODELS { break; }
-            if valid_model_id(&model.id) && valid_window(model.context_window)
-                && !provider.models.iter().any(|saved| saved.id == model.id)
-            {
-                provider.models.push(model);
+        let provider = settings.provider_mut(provider_id)?;
+        provider.models.retain(|model| !remove.contains(&model.id));
+        for edit in edits {
+            let index = provider.models.iter().position(|saved| saved.id == edit.id);
+            let context_window = match edit.context_window {
+                Some(window) => window,
+                None => catalog.as_deref().and_then(|catalog| catalog.find(provider.kind, &provider.base_url, &edit.id)).map(|info| info.context)
+                    .or_else(|| index.map(|index| provider.models[index].context_window))
+                    .unwrap_or(provider.kind.default_window()),
+            };
+            let model = Model { id: edit.id.clone(), context_window, manual: edit.manual && edit.context_window.is_some() };
+            match index {
+                Some(index) => provider.models[index] = model,
+                None if provider.models.len() >= MAX_MODELS => return Err("모델 수 한도를 초과했습니다".into()),
+                None => provider.models.push(model),
             }
         }
         Ok(())
@@ -396,11 +420,15 @@ pub(crate) fn select(directory: &Path, selected: Option<Selected>) -> Result<(),
     })
 }
 
-/// 설정 창에 보내는 값이다. 키는 넣지 않고 `keySaved` 상태만 넣는다.
-pub(crate) fn view(settings: &Settings, key_saved: impl Fn(&str) -> Result<bool, String>) -> Value {
+/// 설정 창에 보내는 값이다. 키는 넣지 않고 `keySaved` 상태만 넣는다. 모델마다 `manual`과 카탈로그 `info`(없으면 null)를 붙인다.
+pub(crate) fn view(settings: &Settings, catalog: Option<&Catalog>, key_saved: impl Fn(&str) -> Result<bool, String>) -> Value {
     let providers: Vec<_> = settings.providers.iter().map(|provider| {
         let mut value = serde_json::to_value(provider).expect("AI 설정 직렬화");
         value["keySaved"] = provider.key_name().map_or(Some(false), |name| key_saved(&name).ok()).into();
+        value["models"] = provider.models.iter().map(|model| json!({
+            "id": model.id, "contextWindow": model.context_window, "manual": model.manual,
+            "info": catalog.and_then(|catalog| catalog.find(provider.kind, &provider.base_url, &model.id)),
+        })).collect();
         value
     }).collect();
     let mut value = json!({ "providers": providers, "selected": settings.selected });

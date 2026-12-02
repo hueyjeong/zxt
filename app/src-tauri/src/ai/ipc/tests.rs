@@ -330,7 +330,7 @@ fn policy_change_refuses_the_issued_execution_approval() {
 #[test]
 fn edits_only_change_identity_when_the_normalized_destination_changes() {
     let provider = settings::Provider { id: "p".into(), name: "이름".into(), kind: settings::Kind::Compatible,
-        base_url: "https://one.example/v1".into(), models: vec![settings::Model { id: "m".into(), context_window: 8192 }] };
+        base_url: "https://one.example/v1".into(), models: vec![settings::Model { id: "m".into(), context_window: 8192, manual: false }] };
     let mut renamed = settings::Draft { id: Some("p".into()), kind: settings::Kind::Compatible,
         name: "새 이름".into(), base_url: Some("HTTPS://ONE.EXAMPLE:443/v1/".into()) };
     assert!(!destination_changed(&provider, &renamed).unwrap());

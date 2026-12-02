@@ -100,6 +100,7 @@ pub(super) fn parse_models(kind: Kind, value: &Value) -> Option<Vec<Model>> {
             .then(|| window(model.get("context_length")).or_else(|| window(model.get("max_model_len"))))
             .flatten()
             .unwrap_or(kind.default_window()),
+        manual: false,
     })).collect())
 }
 

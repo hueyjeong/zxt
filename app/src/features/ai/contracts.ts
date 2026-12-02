@@ -1,10 +1,21 @@
 import type { ScreenAttachment } from "./screen";
+import type { ModelInfo } from "./settingsIpc";
 
 export type ChatMessage = Readonly<{ role: "user" | "assistant"; content: string; screen?: ScreenAttachment }>;
-export type ModelOption = { providerId: string; model: string; label: string; contextWindow: number; ollama: boolean };
-export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string };
+export type ModelOption = {
+  providerId: string; model: string; label: string; contextWindow: number; ollama: boolean;
+  /** 모델 선택에서 묶는 프로바이더 이름과 카탈로그 정보다. */
+  provider?: string; info?: ModelInfo | null;
+};
+export type CommandStatus = "pending" | "queued" | "running" | "exited" | "failed" | "rejected" | "skipped";
+export type CommandCard = Readonly<{
+  callId: string; target: string; command: string; cwd: string | null; status: CommandStatus;
+  code: number | null; detail: string | null; output: string | null;
+}>;
+export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string }
+  | { kind: "screenRequest"; requestId: number } | ({ kind: "command" } & CommandCard);
 export type AgentRequest = { conversationId: number; requestId: number; providerId: string | null; model: string };
-export type ChatRequest = AgentRequest & { text: string; screen?: ScreenAttachment };
+export type ChatRequest = AgentRequest & { text: string; screen?: ScreenAttachment; autoRun?: boolean };
 export type ChatReply =
   | Readonly<{ kind: "reply"; content: string }>
   | Readonly<{ kind: "error"; message: string }>;
@@ -87,6 +98,8 @@ export type AiPanelProps = Readonly<{
   onCompact?: (request: AgentRequest, onEvent: (event: AgentEvent) => void) => Promise<void>;
   onCancel?: (conversationId: number, requestId: number) => Promise<void>;
   onReset?: (conversationId: number) => Promise<void>;
+  onDecideCommand?: (conversationId: number, callId: string, allow: boolean) => Promise<void>;
+  onScreen?: (conversationId: number, requestId: number, screen: ScreenAttachment | null) => Promise<void>;
   onRequestProposal: (request: ProposalRequest, signal: AbortSignal) => Promise<Proposal>;
   onDecideProposal: (decision: ProposalDecision) => Promise<RecordedDecision>;
   execution?: ExecutionStatus;

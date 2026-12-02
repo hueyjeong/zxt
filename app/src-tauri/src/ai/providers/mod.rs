@@ -275,7 +275,7 @@ pub(crate) async fn models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
         Kind::Google => gemini::models(endpoint).await?,
         Kind::Ollama => super::Ollama::new().map_err(|error| error.to_string())?.models().await
             .map_err(|error| error.to_string())?
-            .into_iter().map(|id| Model { id, context_window: Kind::Ollama.default_window() }).collect(),
+            .into_iter().map(|id| Model { id, context_window: Kind::Ollama.default_window(), manual: false }).collect(),
     };
     if let Some(key) = &endpoint.key && models.iter().any(|model| model.id.contains(key.as_str())) {
         return Err(INVALID.into());

@@ -98,9 +98,10 @@ const render = (profilesVersion = 0, sessionCandidates?: readonly SessionSelecti
     sessionCandidates={sessionCandidates} focused={focused} />));
 const button = (name: string) => [...host.querySelectorAll("button")]
   .find((item) => item.textContent === name || item.getAttribute("aria-label") === name);
-const chip = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')]
+const chip = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('button[aria-haspopup]')]
   .find((item) => item.getAttribute("aria-label")?.startsWith(`${label}: `));
-const menuItems = () => [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+// 모델 선택 팝오버의 옵션도 메뉴 항목처럼 고른다.
+const menuItems = () => [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"], [role="option"]')];
 
 async function openMenu(trigger: HTMLButtonElement | undefined) {
   expect(trigger).toBeDefined();

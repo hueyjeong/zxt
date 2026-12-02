@@ -1,5 +1,6 @@
 pub(crate) mod agent;
 pub mod approval;
+pub(crate) mod catalog;
 #[doc(hidden)]
 pub mod cli;
 pub(crate) mod control;

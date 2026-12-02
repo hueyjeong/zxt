@@ -229,6 +229,9 @@ impl CommandSpec {
     fn command(&self) -> Command {
         let mut cmd = Command::new(self.program());
         cmd.args(self.args());
+        // GUI 앱이 콘솔 프로그램(aws.exe, 플러그인)을 띄울 때 콘솔 창이 나타나지 않게 한다.
+        #[cfg(windows)]
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         for key in self.env_remove() {
             cmd.env_remove(key);
         }

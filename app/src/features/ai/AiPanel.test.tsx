@@ -39,17 +39,19 @@ async function click(label: string) {
   await act(async () => { element!.click(); });
 }
 
-const chip = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')]
+const chip = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('button[aria-haspopup]')]
   .find((element) => element.getAttribute("aria-label")?.startsWith(`${label}: `));
 
 async function select(label: string, option: string) {
   const trigger = chip(label);
   expect(trigger, label).toBeDefined();
   await act(async () => { trigger!.click(); });
-  const item = [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((element) => element.textContent === option);
+  // 모델은 선택 팝오버의 옵션(접근성 이름)으로, 나머지는 메뉴 항목으로 고른다.
+  const item = [...host.querySelectorAll<HTMLElement>('[role="menuitem"], [role="option"]')].find((element) =>
+    (element.getAttribute("role") === "option" ? element.getAttribute("aria-label") : element.textContent) === option);
   expect(item, option).toBeDefined();
   await act(async () => { item!.click(); });
-  expect(host.querySelector('[role="menu"]')).toBeNull();
+  expect(host.querySelector('[role="menu"], [role="listbox"]')).toBeNull();
 }
 
 const fields = (article: Element | null | undefined) =>
@@ -868,5 +870,70 @@ describe("우클릭 메뉴", () => {
     await choose("선택 영역 복사");
     expect(clipboard.writeText.mock.calls).toEqual([["up 2 days"]]);
     document.getSelection()!.removeAllRanges();
+  });
+});
+
+describe("에이전트 명령", () => {
+  const pending = { kind: "command", callId: "1", target: "웹 서버", command: "df -h\n", cwd: "/srv", status: "pending", code: null, detail: null, output: null } as const;
+
+  it("승인 대기 카드는 실행과 거부를 대화 ID와 카드 ID로만 보내고 결과를 접어 둔다", async () => {
+    const props = setup();
+    const end = Promise.withResolvers<ChatReply>();
+    const onDecideCommand = vi.fn<NonNullable<AiPanelProps["onDecideCommand"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => { event(pending); return end.promise; });
+    await render({ ...props, onDecideCommand });
+    await type("디스크 확인해 줘"); await click("전송");
+    const article = host.querySelector('article[aria-label="명령"]');
+    expect(fields(article)).toEqual(["웹 서버", "df -h\n", "/srv"]);
+    expect(article?.querySelector('[role="status"]')?.textContent).toBe("승인 대기");
+    const log = [...host.querySelectorAll(".a01-log > *")];
+    expect(log.indexOf(article!)).toBeGreaterThan(log.findIndex((element) => element.textContent === "디스크 확인해 줘"));
+    await click("실행");
+    const [[conversationId]] = props.onSendChat.mock.calls.map(([request]) => [request.conversationId]);
+    expect(onDecideCommand).toHaveBeenCalledWith(conversationId, "1", true);
+    expect(button("실행")?.disabled).toBe(true);
+    const event = props.onSendChat.mock.calls[0][1];
+    await act(async () => { event({ ...pending, status: "exited", code: 0, output: "/dev/sda1 50%" }); end.resolve({ kind: "reply", content: "여유 50%" }); });
+    expect(button("실행")).toBeUndefined();
+    expect(article?.querySelector('[role="status"]')?.textContent).toBe("종료 코드 0");
+    expect(article?.querySelector("details")?.open).toBe(false);
+    expect(article?.querySelector("details pre")?.textContent).toBe("/dev/sda1 50%");
+  });
+
+  it("거부 실패는 버튼을 다시 켜고 자동 실행은 켠 다음 전송부터 보낸다", async () => {
+    const props = setup();
+    const onDecideCommand = vi.fn<NonNullable<AiPanelProps["onDecideCommand"]>>().mockRejectedValue("승인 대기 중인 명령이 없습니다");
+    props.onSendChat.mockImplementationOnce(async (_, event) => {
+      event(pending);
+      return { kind: "reply", content: "대기" };
+    });
+    await render({ ...props, onDecideCommand });
+    await type("확인"); await click("전송");
+    expect(props.onSendChat.mock.calls[0][0]).not.toHaveProperty("autoRun");
+    await click("거부");
+    expect(onDecideCommand).toHaveBeenCalledWith(expect.any(Number), "1", false);
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("승인 대기 중인 명령이 없습니다");
+    expect(button("거부")?.disabled).toBe(false);
+    expect(button("자동 실행")?.getAttribute("aria-pressed")).toBe("false");
+    await click("자동 실행");
+    expect(button("자동 실행")?.getAttribute("aria-pressed")).toBe("true");
+    await type("다시"); await click("전송");
+    expect(props.onSendChat.mock.calls[1][0]).toMatchObject({ autoRun: true });
+  });
+
+  it("화면 요청에는 활성 탭 화면을 요청 ID와 함께 돌려준다", async () => {
+    const props = setup();
+    const screen = { tab: "셸", kind: "terminal", text: "$ ls" };
+    const readScreen = vi.fn(() => screen);
+    const onScreen = vi.fn<NonNullable<AiPanelProps["onScreen"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (request, event) => {
+      event({ kind: "screenRequest", requestId: 7 });
+      expect(onScreen).toHaveBeenCalledWith(request.conversationId, 7, screen);
+      return { kind: "reply", content: "ls 결과" };
+    });
+    await render({ ...props, readScreen, onScreen });
+    await type("이거 봐 줘"); await click("전송");
+    expect(onScreen).toHaveBeenCalledTimes(1);
+    expect(readScreen).toHaveBeenCalledWith(Math.floor(8192 * 4 * .15));
   });
 });
