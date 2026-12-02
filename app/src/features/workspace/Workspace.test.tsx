@@ -2162,6 +2162,38 @@ describe("현재 SSH 세션의 SFTP", () => {
     expect(find(".workspace-center .workspace-session.workspace-desktop").closest("[hidden]")).toBeNull();
   });
 
+  it("SSH-over-SSM 탭에도 SFTP를 붙인다", async () => {
+    loadProfiles = async () => ({
+      version: 2,
+      groups: [{ revision: 1, profile: { id: "work", displayName: "작업" } }],
+      targets: [{
+        revision: 1,
+        profile: {
+          id: "ssh-ssm", groupId: "work", displayName: "SSM 서버", defaultMethod: "ssh",
+          ssh: {
+            host: "10.0.0.5", port: 22, account: "deploy", hostKeyFingerprint: `SHA256:${"B".repeat(43)}`,
+            transport: { kind: "ssm", profile: "dev", region: "ap-northeast-2", instanceId: "i-0123456789abcdef0" },
+            auth: { kind: "keyFile", privateKeyPath: "/fixture/id_ed25519" },
+          },
+        },
+      }],
+    });
+    await restartWorkspace();
+    runSftp = async (command, args) => {
+      const { sessionId } = args as { sessionId: string };
+      if (command === "editor_sftp_attach") return {
+        entries: [{ entryId: "file", name: `${sessionId}.txt`, isDirectory: false }], parentEntryId: null,
+      };
+      if (command === "editor_sftp_detach") return;
+      throw new Error(command);
+    };
+    const session = await openSsh("SSM 서버");
+    await press("SFTP 파일");
+    expect(host.querySelector(".workspace-file-status")).toBeNull();
+    expect(fileRow(host, `${session.id}.txt`).closest("[hidden]")).toBeNull();
+    expect(connectionCalls("editor_sftp_attach")).toEqual([["editor_sftp_attach", { sessionId: session.id }]]);
+  });
+
   it("채팅과 중앙 탭을 전환해도 SSH별 목록과 초안을 유지하고 종료된 세션만 분리한다", async () => {
     runSftp = async (command, args) => {
       const { sessionId } = args as { sessionId: string };

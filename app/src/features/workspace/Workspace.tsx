@@ -882,7 +882,8 @@ export function Workspace() {
     ? [{ id: tab.sessionId, label: tab.label, region: tab.ssm.region, node: tab.ssm.instanceId }]
     : []);
   const sidebarVisible = sidebarOpen && !focused;
-  const sftpCandidate = current?.kind === "terminal" && current.ssh === "direct" &&
+  // SSH-over-SSM 탭도 같은 SSH 연결 계획(SSM 포트 포워딩)으로 SFTP를 연다.
+  const sftpCandidate = current?.kind === "terminal" && (current.ssh === "direct" || current.ssh === "ssm") &&
     !current.closeStatus && current.status.kind === "running" ? current.sessionId : undefined;
   const activeSftp = sidebarVisible && sideView === "files" ? sftpCandidate : undefined;
   const attachedSftp = current?.kind === "terminal" ? current.sftpSessionId : undefined;
