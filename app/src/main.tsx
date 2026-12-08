@@ -10,7 +10,8 @@ import { suppressDefaultContextMenu } from "./features/ui/contextMenu";
 for (const type of ["dragover", "drop"] as const) {
   window.addEventListener(type, (event) => {
     const types = event.dataTransfer?.types ?? [];
-    if (types.includes(TAB_DRAG_TYPE) || !(types.includes("Files") || types.includes("text/uri-list"))) return;
+    // SFTP·원격 데스크톱처럼 파일 놓기를 받은 컴포넌트가 정한 효과는 덮어쓰지 않는다.
+    if (event.defaultPrevented || types.includes(TAB_DRAG_TYPE) || !(types.includes("Files") || types.includes("text/uri-list"))) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
   });

@@ -19,6 +19,10 @@ const errors = {
   atomicReplaceUnavailable: "서버에서 원자적 교체를 지원하지 않습니다",
   reopenRequired: "원격 파일을 다시 읽어야 합니다",
   remoteFailure: "원격 작업 실패",
+  unsupported: "지원하지 않는 기능",
+  dropMissing: "놓은 파일을 받지 못했습니다",
+  clipboardEmpty: "클립보드에 파일 없음",
+  localFailure: "로컬 파일 작업 실패",
 } as const;
 
 type SftpError = { readonly kind: keyof typeof errors };
@@ -40,7 +44,7 @@ type SaveResult = { readonly status: "saved" }
   };
 
 type Listing = {
-  readonly entries: readonly { readonly entryId: string; readonly name: string; readonly isDirectory: boolean }[];
+  readonly entries: readonly { readonly entryId: string; readonly name: string; readonly isDirectory: boolean; readonly bytes?: number | null }[];
   readonly parentEntryId: string | null;
 };
 
@@ -51,10 +55,21 @@ export type SftpListing = {
   readonly parentEntryId: string | null;
 };
 
+export type UploadSource = { readonly kind: "drop"; readonly token: string } | { readonly kind: "clipboard" };
+export type UploadResult = { readonly status: "conflict"; readonly names: readonly string[] }
+  | { readonly status: "done"; readonly files: number; readonly bytes: number };
+
 export interface SftpSession {
   attach(): Promise<SftpListing>;
   list(entryId: string | null): Promise<SftpListing>;
   open(entryId: string): Promise<ApprovedEditorFile>;
+  /** entryId가 null이면 시작 폴더에 올린다. */
+  upload(entryId: string | null, source: UploadSource, overwrite: boolean): Promise<UploadResult>;
+  copy(entryIds: readonly string[]): Promise<void>;
+  /** 이 창 안에서 놓으면 놓은 위치(창 기준 물리 픽셀)를 돌려준다. */
+  drag(entryIds: readonly string[]): Promise<readonly [number, number] | null>;
+  move(entryIds: readonly string[], targetEntryId: string | null): Promise<void>;
+  remove(entryIds: readonly string[]): Promise<void>;
   close(handle: EditorFileHandle): Promise<void>;
   detach(): Promise<void>;
   disconnect(message: string): void;
@@ -78,9 +93,9 @@ function cleanupMessage(cleanup?: Cleanup | null) {
 }
 
 function listing(result: Listing): SftpListing {
-  const entries = result.entries.map<NamedEntry>(({ entryId, name, isDirectory }) => isDirectory
+  const entries = result.entries.map<NamedEntry>(({ entryId, name, isDirectory, bytes }) => isDirectory
     ? { kind: "folder", key: entryId, name }
-    : { kind: "file", key: entryId, name, bytes: null });
+    : { kind: "file", key: entryId, name, bytes: bytes ?? null });
   return { entries, parentEntryId: result.parentEntryId };
 }
 
@@ -151,6 +166,11 @@ export function sftpSession(sessionId: string, { trackDisconnect = false } = {})
       const { handle, name, text } = await invoke<{ handle: EditorFileHandle; name: string; text: string }>("editor_sftp_open", { ...args, entryId });
       return { handle, label: name, text };
     },
+    upload: (entryId, source, overwrite) => invoke<UploadResult>("editor_sftp_upload", { ...args, entryId, source, overwrite }),
+    copy: (entryIds) => invoke<void>("editor_sftp_copy", { ...args, entryIds }),
+    drag: (entryIds) => invoke<[number, number] | null>("editor_sftp_drag", { ...args, entryIds }),
+    move: (entryIds, targetEntryId) => invoke<void>("editor_sftp_move", { ...args, entryIds, targetEntryId }),
+    remove: (entryIds) => invoke<void>("editor_sftp_delete", { ...args, entryIds }),
     async close(handle) {
       try {
         await invoke<void>("editor_sftp_close", { ...args, handle });

@@ -11,7 +11,7 @@ use crate::ssh::ConnectionPlan;
 use super::nano_wire::MAX_CONTENT;
 
 mod pipe;
-pub(crate) use pipe::Session;
+pub(crate) use pipe::{RemoteItem, Session, Upload};
 
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
 const FILE_LIMIT: usize = 16 * 1024 * 1024;
@@ -46,6 +46,7 @@ pub(crate) enum Error {
     ReopenRequired,
     AtomicReplaceUnavailable,
     Random(getrandom::Error),
+    Local(std::io::Error),
 }
 
 impl From<ProtocolError> for Error {
@@ -58,12 +59,21 @@ pub(crate) struct Entry {
     name: String,
     path: String,
     is_directory: bool,
+    size: Option<u64>,
     directory: Arc<ListedDirectory>,
 }
 
 impl Entry {
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn size(&self) -> Option<u64> {
+        self.size
     }
 
     pub(crate) fn is_directory(&self) -> bool {
@@ -288,6 +298,7 @@ impl Connection {
                                 name,
                                 path,
                                 is_directory,
+                                size: if is_directory { None } else { entry.attrs.size },
                                 directory: Arc::clone(directory),
                             });
                         }

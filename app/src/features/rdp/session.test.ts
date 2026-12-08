@@ -563,3 +563,50 @@ it("확정된 글자는 스캔코드 대신 유니코드 입력으로 묶어 보
   expect(f.calls("rdp_input_batch")).toHaveLength(1);
   view.dispose();
 });
+
+it("Ctrl+V는 로컬 클립보드 알림의 응답을 받은 뒤에 V 키를 보낸다", async () => {
+  const f = await fixture();
+  const view = await f.live();
+  const ctrl = { ...input, code: "ControlLeft", key: "Control" };
+  const v = { ...input, code: "KeyV", key: "v" };
+  view.send(ctrl);
+  await vi.waitFor(() => expect(f.inputs()).toHaveLength(2));
+  const offered = Promise.withResolvers<string>();
+  f.sendInput.mockReturnValueOnce(offered.promise);
+  view.send(v);
+  view.send({ ...v, down: false });
+  await vi.waitFor(() => expect(f.inputs()).toHaveLength(3));
+  expect(f.inputs()[2]).toMatchObject({ sequence: 3, action: { kind: "offer", text: "격리 문자열" } });
+  expect(Object.keys(f.inputs()[2])).toEqual(["action", "epoch", "displayGeneration", "sequence"]);
+  offered.resolve("ok");
+  await vi.waitFor(() => expect(f.inputs()).toHaveLength(5));
+  expect(f.inputs().slice(3).map((item) => [item.action.code, item.action.down])).toEqual([[scanCode("KeyV")?.code, true], [scanCode("KeyV")?.code, false]]);
+
+  // Ctrl 없이 누른 V와 반복 입력은 알리지 않는다. 서버가 거부하면 알림만 띄우고 V는 보낸다.
+  view.send({ ...ctrl, down: false });
+  view.send(v);
+  await vi.waitFor(() => expect(f.inputs()).toHaveLength(7));
+  expect(f.inputs().filter((item) => item.action.kind === "offer")).toHaveLength(1);
+  view.send(ctrl);
+  f.clipboard.readText.mockRejectedValueOnce(new Error("denied"));
+  f.sendInput.mockResolvedValueOnce({ error: "RDP 클립보드 교환 실패" });
+  view.send(v);
+  await vi.waitFor(() => expect(f.inputs()).toHaveLength(10));
+  expect(f.inputs()[8]).toMatchObject({ action: { kind: "offer", text: null } });
+  expect(f.inputs()[9]).toMatchObject({ action: { kind: "key", code: scanCode("KeyV")?.code, down: true } });
+  expect(f.notice).toHaveBeenCalledWith("RDP 클립보드 교환 실패");
+  expect(f.ended).not.toHaveBeenCalled();
+  view.dispose();
+});
+
+it("화면에 놓은 파일 토큰을 drop 입력으로 보내고 Rust 상태 알림을 띄운다", async () => {
+  const f = await fixture();
+  const view = await f.live();
+  view.dropFiles("drop-token");
+  await vi.waitFor(() => expect(f.inputs()).toHaveLength(2));
+  expect(f.inputs()[1]).toMatchObject({ sequence: 2, action: { kind: "drop", token: "drop-token" } });
+  f.packet({ kind: "notice", sequence: 3, message: "원격 파일을 로컬 클립보드에 올리지 못했습니다" });
+  await vi.waitFor(() => expect(f.notice).toHaveBeenCalledWith("원격 파일을 로컬 클립보드에 올리지 못했습니다"));
+  expect(f.ended).not.toHaveBeenCalled();
+  view.dispose();
+});

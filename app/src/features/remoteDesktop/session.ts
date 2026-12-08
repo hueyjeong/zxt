@@ -50,12 +50,15 @@ export interface RemoteDesktopSession extends RemoteDesktopIdentity {
   send(input: RemoteDesktopInput): void;
   setActive(active: boolean): void;
   requestClipboard?(request: RemoteDesktopIdentity & { readonly action: "copy" | "paste" }): void;
+  /** 화면에 놓은 OS 파일의 토큰을 넘긴다. 어댑터가 원격 클립보드에 알리고 붙여넣는다. */
+  dropFiles?(request: RemoteDesktopIdentity & { readonly token: string }): void;
 }
 
 export interface RemoteDesktopViewSession {
   readonly size: RemoteDesktopSize | undefined;
   send(input: Input): void;
   clipboard(action: "copy" | "paste"): void;
+  dropFiles(token: string): void;
   dispose(): void;
 }
 
@@ -131,6 +134,9 @@ export function createRemoteDesktopViewSession(
     },
     clipboard(action: "copy" | "paste") {
       if (size) session.requestClipboard?.({ ...identity, action });
+    },
+    dropFiles(token: string) {
+      if (size) session.dropFiles?.({ ...identity, token });
     },
     dispose() {
       closed = true;

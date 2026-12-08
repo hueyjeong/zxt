@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, useState, type PointerEvent } from "react";
+import { useLayoutEffect, useRef, useState, type DragEvent, type PointerEvent } from "react";
+import { hasOsFiles, sendDroppedFiles } from "../files/nativeFiles";
 import { createRemoteDesktopViewSession, type RemoteDesktopSession, type RemoteDesktopSize, type RemoteDesktopStatus, type RemoteDesktopViewSession } from "./session";
 import { imeKeyDown, modifierEvents, releasedModifiers, textCharacters, type ModifierState } from "./input";
 import { containSize } from "./fit";
@@ -322,6 +323,13 @@ export function RemoteDesktopView({ session, active, label, onViewport }: Remote
     connection.send({ kind: "pointer", x, y, buttons: event.buttons });
   }
 
+  /** OS 파일 끌기만 받는다. 놓으면 경로 토큰을 세션에 넘겨 원격에 붙여넣는다. */
+  function dropTarget(event: DragEvent<HTMLDivElement>) {
+    if (!active || !connected || !session.dropFiles || !hasOsFiles(event)) return false;
+    event.preventDefault();
+    return true;
+  }
+
   return (
     <section className="remote-desktop-view" aria-label={label} hidden={!active} inert={!active}>
       <div className="remote-desktop-toolbar">
@@ -332,7 +340,13 @@ export function RemoteDesktopView({ session, active, label, onViewport }: Remote
           }}>{action === "copy" ? "복사" : "붙여넣기"}</button>
         ))}
       </div>
-      <div className="remote-desktop-screen" data-fit="contain" ref={screen}>
+      <div className="remote-desktop-screen" data-fit="contain" ref={screen}
+        onDragOver={(event) => { if (dropTarget(event)) event.dataTransfer.dropEffect = "copy"; }}
+        onDrop={(event) => {
+          if (!dropTarget(event)) return;
+          const token = sendDroppedFiles(event);
+          if (token) bound.current?.dropFiles(token);
+        }}>
         <textarea
           ref={keyboard}
           className="remote-desktop-keyboard"

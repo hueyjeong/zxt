@@ -4,6 +4,7 @@ pub(crate) mod accounts;
 mod clipboard;
 mod connect;
 mod display;
+mod drive;
 mod frame;
 pub(crate) mod ipc;
 mod native;
@@ -48,6 +49,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 const INPUT_WAIT: Duration = Duration::from_millis(500);
+/// 클립보드 잠금과 오래된 파일 내용 요청을 정리하는 주기다.
+const CLIPBOARD_TICK: Duration = Duration::from_secs(5);
 static SLOTS: Semaphore = Semaphore::const_new(4);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -109,6 +112,8 @@ pub enum Error {
     StaleDisplay,
     Transport,
     Timeout,
+    /// 놓거나 복사한 로컬 파일을 읽지 못했다.
+    LocalFiles,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,6 +131,8 @@ pub enum Event {
     Frame(Frame),
     Channels(Channels),
     ClipboardText(Result<String, Error>),
+    /// 원격에서 복사한 파일이다. 로컬 클립보드에 가상 파일로 올린다.
+    RemoteFiles(clipboard::RemoteFiles),
 }
 
 pub enum Input {
@@ -143,6 +150,8 @@ pub enum Input {
     Unicode(char),
     OfferClipboardText(String),
     ReadClipboardText,
+    /// 로컬 클립보드나 놓은 파일을 원격 클립보드에 알린다. 서버 응답이나 기한까지 ACK를 미룬다.
+    OfferLocal(clipboard::Offer),
     Resize {
         width: u16,
         height: u16,
@@ -252,6 +261,10 @@ impl Session {
         let (tx, mut rx) = mpsc::channel::<Command>(1);
         let (event_tx, events) = mpsc::channel(1);
         let task = tokio::spawn(async move {
+            // 원격 파일을 읽는 쪽(탐색기)이 보내는 파일 내용 요청이다. 세션이 끝나면 받는 쪽이 닫혀 요청이 실패한다.
+            let (file_tx, mut file_rx) = mpsc::unbounded_channel();
+            let mut clipboard_timer = tokio::time::interval(CLIPBOARD_TICK);
+            clipboard_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let _permit = permit;
             timeout(MAX_LIFETIME, async {
                 let mut channels = Channels::default();
@@ -284,7 +297,14 @@ impl Session {
                             permit.send((display_generation, event));
                         }
                         command = rx.recv() => {
-                            let Some((generation, command, ack)) = command else { return Ok(()) };
+                            let Some((generation, command, ack)) = command else {
+                                // 탭이 입력을 모두 놓으면 붙여 둔 드라이브를 떼고 끝낸다.
+                                if ended.is_none() {
+                                    let messages = drive::redirect(&mut active).map(drive::detach).unwrap_or_default();
+                                    let _ = write(&mut transport, &drive::encode(&mut active, messages).unwrap_or_default()).await;
+                                }
+                                return Ok(());
+                            };
                             if ack.is_closed() { continue; }
                             // 서버가 끝낸 세션에는 입력을 쓰지 않는다. 쓰기 실패가 정상 종료 결과(`Ok`)를 덮는다.
                             if ended.is_some() {
@@ -301,17 +321,29 @@ impl Session {
                                 continue;
                             }
                             let resize = match command { Input::Resize { width, height, .. } => Some((width, height)), _ => None };
+                            let offer = matches!(command, Input::OfferLocal(_));
                             let data = encode(&mut active, &graphics, channels, command);
                             let outcome = match data {
                                 Ok(data) => write(&mut transport, &data).await,
                                 Err(error) => Err(error),
                             };
                             if let (Some((width, height)), Ok(())) = (resize, outcome) { resizing.requested(width, height); }
-                            let _ = ack.send(outcome);
+                            if offer && outcome.is_ok() { clipboard::hold(&mut active, ack); } else { let _ = ack.send(outcome); }
                             if matches!(outcome, Err(Error::Transport | Error::Timeout)) { outcome?; }
                         }
                         () = wait_deadline(clipboard_deadline) => {
-                            if let Some(event) = clipboard::expire(&mut active) { pending.push_back(event); }
+                            let (data, event) = clipboard::expire(&mut active)?;
+                            write(&mut transport, &data).await?;
+                            if let Some(event) = event { pending.push_back(event); }
+                        }
+                        Some(read) = file_rx.recv() => {
+                            if ended.is_some() { continue; }
+                            let data = clipboard::request_file(&mut active, read);
+                            write(&mut transport, &data).await?;
+                        }
+                        _ = clipboard_timer.tick(), if ended.is_none() => {
+                            let data = clipboard::drive(&mut active)?;
+                            write(&mut transport, &data).await?;
                         }
                         next = connect::read_bounded(&mut transport, &ironrdp::pdu::RDP_HINT, Error::Transport, None), if pending.is_empty() && ended.is_none() => {
                             let pdu = match next {
@@ -359,6 +391,9 @@ impl Session {
                             let (reply, event) = clipboard::received(&mut active)?;
                             write(&mut transport, &reply).await?;
                             if let Some(event) = event { pending.push_back(event); }
+                            if let Some(list) = clipboard::remote_files(&mut active) {
+                                pending.push_back(Event::RemoteFiles(clipboard::RemoteFiles::new(list, file_tx.clone())));
+                            }
                         }
                     }
                 }
@@ -418,7 +453,7 @@ impl InputHandle {
         if id != self.id {
             return Err(Error::Closed);
         }
-        if let Input::OfferClipboardText(text) = &input {
+        if let Input::OfferClipboardText(text) | Input::OfferLocal(clipboard::Offer::Text(text)) = &input {
             if text.len() > clipboard::MAX_TEXT || text.contains('\0') {
                 return Err(Error::Bounds);
             }
@@ -612,7 +647,7 @@ fn encode(
             display::check(width, height, area)?;
             return display::encode_resize(active, width, height, scale);
         }
-        command @ (Input::OfferClipboardText(_) | Input::ReadClipboardText) => {
+        command @ (Input::OfferClipboardText(_) | Input::ReadClipboardText | Input::OfferLocal(_)) => {
             return clipboard::command(active, command);
         }
     };

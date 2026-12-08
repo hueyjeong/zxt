@@ -24,6 +24,7 @@ const BUSY_RETRY_MS = 15;
 const BUSY_LIMIT_MS = 3000;
 export const DROPPED_NOTICE = "RDP 입력 일부를 버렸습니다";
 export const BUSY_NOTICE = "RDP 세션이 작업 중입니다";
+const RANGE_NOTICE = "RDP 클립보드 텍스트 범위 오류";
 export const STALLED_MESSAGE = "RDP 세션이 입력 활성화를 받지 않아 연결을 닫았습니다";
 /** `transport`는 전송 연결이 끊긴 종료다. 터널 경로는 경로를 다시 열어야 재연결할 수 있다. */
 export type EndKind = "transport";
@@ -39,14 +40,17 @@ const record = (value: unknown): value is Record<string, unknown> => typeof valu
 type Action = { kind: "active"; active: boolean } | { kind: "release" } | { kind: "copy" } |
 { kind: "key"; code: number; extended: boolean; down: boolean } | { kind: "unicode"; text: string } |
 { kind: "pointer"; x: number; y: number; buttons: number } |
-{ kind: "paste"; text: string } | { kind: "resize"; width: number; height: number; scale: number };
+{ kind: "paste"; text: string } | { kind: "resize"; width: number; height: number; scale: number } |
+{ kind: "offer"; text: string | null } | { kind: "drop"; token: string };
 type Frame = Extract<RemoteDesktopEvent, { kind: "full" | "patch" }>;
-type Queued = { action: Action; epoch: number; displayGeneration: number };
+/** `read`는 알림(offer)에 실을 로컬 텍스트다. 읽기가 끝날 때까지 뒤 입력도 보내지 않는다. */
+type Queued = { action: Action; epoch: number; displayGeneration: number; read?: Promise<string | null> };
 /** 입력 한 건의 결과다. busy는 Rust가 순번을 쓰지 않았으므로 같은 순번으로 다시 보낸다. */
 type Reply = "ok" | "stale" | "busy" | { error: string; kind?: string };
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 /** 사용자 동작이라 묶음에 넣지 않고, busy여도 다시 보내지 않는다. */
-const control = (action: Action) => action.kind === "copy" || action.kind === "paste" || action.kind === "resize";
+const control = (action: Action) => ["copy", "paste", "resize", "offer", "drop"].includes(action.kind);
+const validText = (text: string) => text.length <= MAX_CLIPBOARD_BYTES && !text.includes("\0") && new TextEncoder().encode(text).length <= MAX_CLIPBOARD_BYTES;
 /** Rust 실패 값 `{ kind?, message }`와 문자열 거부를 함께 읽는다. */
 function failure(error: unknown): { message: string; kind?: EndKind } {
   if (record(error) && typeof error.message === "string") return { message: error.message, kind: error.kind === "transport" ? "transport" : undefined };
@@ -84,6 +88,8 @@ export function connect(draft: Draft, opened: (connection: Connection) => void,
   let lastFrame = 0;
   let lastSize: RemoteDesktopSize | undefined;
   const queue: Queued[] = [];
+  /** 눌린 Ctrl 키 코드다. Ctrl+V 누름을 원격에 보내기 전에 로컬 클립보드를 알린다. */
+  const ctrl = new Set<string>();
   /** 해상도 요청의 결과를 기다리는 쪽이다. 큐에서 빠졌는데 보내는 중도 아니면 `retry`로 끝낸다. */
   const results = new Map<Queued, (result: ResizeResult) => void>();
   let inFlight: readonly Queued[] = [];
@@ -143,11 +149,20 @@ export function connect(draft: Draft, opened: (connection: Connection) => void,
           dropped = false;
           queue.push({ action: { kind: "release" }, epoch, displayGeneration });
         }
+        const first = queue[0];
+        if (first.read) {
+          // Ctrl+V는 로컬 텍스트를 읽은 뒤 알림을 보내고, 그 응답 뒤에 V 키를 보낸다.
+          const text = await first.read;
+          if (done) return;
+          if (queue[0] !== first) continue;
+          first.read = undefined;
+          first.action = { kind: "offer", text };
+        }
         // copy·paste·resize는 단건으로만 보내 한 항목의 형식 오류가 묶음 전체를 실패시키지 않게 한다.
         let count = 1;
         if (!control(queue[0].action)) while (count < queue.length && count < MAX_BATCH && !control(queue[count].action)) count++;
         const batch = inFlight = queue.splice(0, count);
-        const inputs = batch.map((next, index) => ({ ...next, sequence: serial + index + 1 }));
+        const inputs = batch.map(({ action, epoch, displayGeneration }, index) => ({ action, epoch, displayGeneration, sequence: serial + index + 1 }));
         let replies: unknown;
         try {
           replies = inputs.length === 1
@@ -230,7 +245,7 @@ export function connect(draft: Draft, opened: (connection: Connection) => void,
     }
     return false;
   }
-  function send(action: Action, result?: (result: ResizeResult) => void) {
+  function send(action: Action, result?: (result: ResizeResult) => void, read?: Promise<string | null>) {
     if (done || !displayGeneration || (action.kind !== "active" && !active)) { result?.(done ? "failed" : "retry"); return; }
     const last = queue[queue.length - 1];
     if (action.kind === "pointer" && last?.action.kind === "pointer" && last.action.buttons === action.buttons) {
@@ -241,7 +256,7 @@ export function connect(draft: Draft, opened: (connection: Connection) => void,
         result?.("retry");
         return;
       }
-      const item = { action, epoch, displayGeneration };
+      const item: Queued = { action, epoch, displayGeneration, read };
       if (result) results.set(item, result);
       queue.push(item);
     }
@@ -250,6 +265,7 @@ export function connect(draft: Draft, opened: (connection: Connection) => void,
   function setActive(next: boolean) {
     if (active === next) return;
     active = next;
+    ctrl.clear();
     epoch++;
     queue.length = 0;
     sweep();
@@ -262,12 +278,22 @@ export function connect(draft: Draft, opened: (connection: Connection) => void,
     const previous = epoch;
     void clipboard.readText().then((text) => {
       if (done || epoch !== previous) return;
-      if (text.length > MAX_CLIPBOARD_BYTES || text.includes("\0") || new TextEncoder().encode(text).length > MAX_CLIPBOARD_BYTES) {
-        notice("RDP 클립보드 텍스트 범위 오류");
+      if (!validText(text)) {
+        notice(RANGE_NOTICE);
         return;
       }
       send({ kind: "paste", text });
     }).catch(() => { if (!done && epoch === previous) notice("로컬 클립보드 읽기 실패"); });
+  }
+  /** 파일 여부는 Rust가 OS 클립보드에서 확인한다. 파일이 없을 때 알릴 텍스트만 여기서 읽는다. */
+  function offerLocal() {
+    const read = clipboard ? clipboard.readText().then((text) => {
+      if (!text) return null;
+      if (validText(text)) return text;
+      notice(RANGE_NOTICE);
+      return null;
+    }, () => null) : Promise.resolve(null);
+    send({ kind: "offer", text: null }, undefined, read);
   }
 
   async function packet(ticket: unknown) {
@@ -330,6 +356,10 @@ export function connect(draft: Draft, opened: (connection: Connection) => void,
             if (typeof value.copy !== "boolean" || typeof value.paste !== "boolean" || typeof value.resize !== "boolean") throw new Error();
             caps({ copy: value.copy, paste: value.paste, resize: value.resize });
             break;
+          case "notice":
+            if (typeof value.message !== "string") throw new Error();
+            notice(value.message);
+            break;
           case "clipboard":
             if (displayGeneration && positive(value.epoch) && value.epoch === epoch && active && clipboard) {
               if (typeof value.text === "string" && value.text.length <= MAX_CLIPBOARD_BYTES &&
@@ -371,11 +401,16 @@ export function connect(draft: Draft, opened: (connection: Connection) => void,
         send(input) {
           if (input.sessionId !== id?.sessionId || input.generation !== id.generation) return;
           switch (input.kind) {
-            case "release-input": send({ kind: "release" }); break;
+            case "release-input": ctrl.clear(); send({ kind: "release" }); break;
             case "pointer": send({ kind: "pointer", x: input.x, y: input.y, buttons: input.buttons & 7 }); break;
             case "key": {
+              if (input.code === "ControlLeft" || input.code === "ControlRight") {
+                if (input.down) ctrl.add(input.code); else ctrl.delete(input.code);
+              }
               const scan = scanCode(input.code);
-              if (scan) send({ kind: "key", ...scan, down: input.down });
+              if (!scan) break;
+              if (input.code === "KeyV" && input.down && !input.repeat && ctrl.size) offerLocal();
+              send({ kind: "key", ...scan, down: input.down });
               break;
             }
             // 글자 하나를 Rust가 TS_UNICODE_KEYBOARD_EVENT 누름·뗌으로 보낸다. 눌린 상태가 남지 않아 해제할 것이 없다.
@@ -383,6 +418,9 @@ export function connect(draft: Draft, opened: (connection: Connection) => void,
           }
         },
         clipboard: clipboardAction,
+        dropFiles(request) {
+          if (request.sessionId === id?.sessionId && request.generation === id.generation) send({ kind: "drop", token: request.token });
+        },
         resize({ width, height, scale }) {
           return new Promise<ResizeResult>((resolve) => send({ kind: "resize", width, height, scale }, resolve));
         },

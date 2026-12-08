@@ -8,6 +8,9 @@ use crate::ssh::{Client, ConnectionPlan};
 
 use super::{Connection, Entry, Error, File, Result, SaveOutcome};
 
+mod transfer;
+pub(crate) use transfer::{RemoteItem, Upload};
+
 const DEADLINE: Duration = Duration::from_secs(10);
 const STDERR_LIMIT: usize = 4096;
 

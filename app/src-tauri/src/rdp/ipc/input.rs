@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::rdp::{Channels, Error, Input, InputHandle, MouseButton, Pointer, SessionId};
+use crate::{rdp::{Channels, Error, Input, InputHandle, MouseButton, Pointer, SessionId, clipboard::Offer}, shell_files};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -25,6 +25,10 @@ enum Action {
     Release,
     Copy,
     Paste { text: String },
+    /// Ctrl+V 직전에 로컬 클립보드를 알린다. 파일이 있으면 파일을, 없으면 `text`를 알린다.
+    Offer { text: Option<String> },
+    /// 화면에 놓은 파일을 알린 뒤 원격으로 Ctrl+V를 보낸다.
+    Drop { token: String },
     Resize { width: u16, height: u16, scale: u32 },
 }
 
@@ -43,6 +47,13 @@ pub(super) struct Controls {
 }
 
 const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
+const CTRL: u8 = 0x1D;
+const V: u8 = 0x2F;
+
+/// 로컬 경로를 하위 항목까지 펼친다. 디스크를 읽으므로 블로킹 작업으로 돌린다.
+async fn local_tree(paths: Vec<std::path::PathBuf>) -> Result<Vec<shell_files::LocalItem>, Error> {
+    tokio::task::spawn_blocking(move || shell_files::local_tree(&paths)).await.map_err(|_| Error::LocalFiles)?.map_err(|_| Error::LocalFiles)
+}
 
 impl Controls {
     pub(super) fn display(&mut self, id: SessionId, handle: InputHandle, size: (u16, u16), generation: u64) {
@@ -110,6 +121,21 @@ impl Controls {
                     if !self.channels.cliprdr_ready { return Err(Error::ChannelUnavailable); }
                     self.write(Input::OfferClipboardText(text)).await?;
                 }
+                Action::Offer { text } => {
+                    if !self.channels.cliprdr_ready { return Err(Error::ChannelUnavailable); }
+                    let files = tokio::task::spawn_blocking(shell_files::clipboard_paths).await.map_err(|_| Error::LocalFiles)?;
+                    let offer = match files {
+                        Ok(Some(paths)) if !paths.is_empty() => Some(Offer::Files(local_tree(paths).await?)),
+                        _ => text.filter(|text| !text.is_empty()).map(Offer::Text),
+                    };
+                    if let Some(offer) = offer { self.write(Input::OfferLocal(offer)).await?; }
+                }
+                Action::Drop { token } => {
+                    if !self.channels.cliprdr_ready { return Err(Error::ChannelUnavailable); }
+                    let paths = shell_files::take_dropped(&token).await.map_err(|_| Error::LocalFiles)?;
+                    self.write(Input::OfferLocal(Offer::Files(local_tree(paths).await?))).await?;
+                    self.paste().await?;
+                }
                 Action::Resize { width, height, scale } => self.write(Input::Resize { width, height, scale }).await?,
             }
             Ok(())
@@ -126,6 +152,19 @@ impl Controls {
     async fn write(&self, input: Input) -> Result<(), Error> {
         let (id, handle, _) = self.display.as_ref().ok_or(Error::Busy)?;
         handle.send(*id, Some(self.display_generation), input).await
+    }
+
+    /// 원격으로 Ctrl+V를 누르고 뗀다. 사용자가 Ctrl을 누르고 있으면 Ctrl은 건드리지 않는다.
+    async fn paste(&self) -> Result<(), Error> {
+        let key = |code, released| Input::ScanCode { code, extended: false, released };
+        let ctrl = !self.keys.contains(&(CTRL, false));
+        if ctrl { self.write(key(CTRL, false)).await?; }
+        let pasted = match self.write(key(V, false)).await {
+            Ok(()) => self.write(key(V, true)).await,
+            error => error,
+        };
+        // V 전송이 실패해도 Ctrl이 원격에 눌린 채 남지 않게 뗀다.
+        if ctrl { let released = self.write(key(CTRL, true)).await; pasted?; released } else { pasted }
     }
 
     async fn release(&mut self) -> Result<(), Error> {
@@ -233,6 +272,26 @@ mod tests {
         assert_eq!(controls.send(&life, command(3, 1, Action::Copy)).await, Err(Error::CopyPending));
         assert_eq!(controls.send(&life, command(4, 1, Action::Key { code: 0x1e, extended: false, down: true })).await, Ok(()));
     }
+    #[tokio::test]
+    async fn offer_sends_local_text_before_the_paste_key_and_drop_paste_presses_ctrl_v() {
+        let (mut controls, log) = scripted(Vec::new());
+        controls.channels(Channels { cliprdr_ready: true, ..Default::default() });
+        let life = CancellationToken::new();
+        assert_eq!(controls.send(&life, command(1, 1, Action::Active { active: true })).await, Ok(()));
+        // 알림(파일 또는 텍스트) 한 건을 보낸 뒤에 붙여넣기 키가 간다.
+        assert_eq!(controls.send(&life, command(2, 1, Action::Offer { text: Some("abc".into()) })).await, Ok(()));
+        assert_eq!(controls.send(&life, command(3, 1, Action::Release)).await, Ok(()));
+        assert_eq!(controls.send(&life, command(4, 1, Action::Key { code: V, extended: false, down: true })).await, Ok(()));
+        assert_eq!(controls.send(&life, command(5, 1, Action::Key { code: V, extended: false, down: false })).await, Ok(()));
+        controls.paste().await.unwrap();
+        assert_eq!(controls.send(&life, command(6, 1, Action::Key { code: CTRL, extended: false, down: true })).await, Ok(()));
+        controls.paste().await.unwrap();
+        drop(controls);
+        assert_eq!(log.await.unwrap(), ["other", "key 47 down", "key 47 up",
+            "key 29 down", "key 47 down", "key 47 up", "key 29 up",
+            "key 29 down", "key 47 down", "key 47 up"]);
+    }
+
     #[tokio::test]
     async fn unicode_accepts_exactly_one_character_and_keeps_no_pressed_state() {
         let (mut controls, log) = scripted(Vec::new());

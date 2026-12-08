@@ -467,3 +467,28 @@ it("해상도 조작 요소 없이 상태 문구와 복사·붙여넣기 버튼�
   expect([...host.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["복사", "붙여넣기"]);
   expect(host.querySelectorAll("input, select, form")).toHaveLength(0);
 });
+
+it("OS 파일을 끌어 놓으면 복사 효과를 보이고 경로 토큰을 세션에 넘긴다", () => {
+  const { session, emit } = fakeSession();
+  const dropFiles = vi.fn<NonNullable<RemoteDesktopSession["dropFiles"]>>();
+  const post = vi.fn();
+  vi.stubGlobal("chrome", { webview: { postMessageWithAdditionalObjects: post } });
+  act(() => root.render(<RemoteDesktopView session={{ ...session, dropFiles }} active label="원격 데스크톱" />));
+  const screen = host.querySelector(".remote-desktop-screen")!;
+  const drag = (type: string, types: string[]) => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    const dataTransfer = { types, files: [new File(["x"], "a.txt")], dropEffect: "none" };
+    Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+    act(() => { screen.dispatchEvent(event); });
+    return { prevented: event.defaultPrevented, dataTransfer };
+  };
+  expect(drag("drop", ["Files"]).prevented).toBe(false);
+  act(() => { emit(full(1)); });
+  expect(drag("dragover", ["text/plain"]).prevented).toBe(false);
+  const over = drag("dragover", ["Files"]);
+  expect([over.prevented, over.dataTransfer.dropEffect]).toEqual([true, "copy"]);
+  expect(drag("drop", ["Files"]).prevented).toBe(true);
+  expect(post).toHaveBeenCalledOnce();
+  const token = JSON.parse(post.mock.calls[0][0]).zxtDrop;
+  expect(dropFiles.mock.calls).toEqual([[{ sessionId: "desktop", generation: 1, token }]]);
+});

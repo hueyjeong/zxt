@@ -12,6 +12,7 @@ use super::*;
 use crate::ssh::{ApprovedHost, Authentication, Endpoint, Transport, TrustStore};
 
 mod pipes;
+mod transfer;
 
 const DIR: &str = "/workspace";
 const FILE: &str = "/workspace/한글.txt";

@@ -1,7 +1,7 @@
 use russh_sftp::{client::error::Error as ProtocolError, protocol::StatusCode};
 use serde::Serialize;
 
-use crate::editor::sftp;
+use crate::{editor::sftp, shell_files};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -22,6 +22,20 @@ pub(super) enum Error {
     AtomicReplaceUnavailable,
     ReopenRequired,
     RemoteFailure,
+    Unsupported,
+    DropMissing,
+    ClipboardEmpty,
+    LocalFailure,
+}
+
+impl From<shell_files::Error> for Error {
+    fn from(error: shell_files::Error) -> Self {
+        match error {
+            shell_files::Error::Unsupported => Self::Unsupported,
+            shell_files::Error::DropMissing => Self::DropMissing,
+            shell_files::Error::Clipboard(_) | shell_files::Error::Drag(_) | shell_files::Error::Io(_) => Self::LocalFailure,
+        }
+    }
 }
 
 impl From<sftp::Error> for Error {
@@ -46,6 +60,7 @@ impl From<&sftp::Error> for Error {
             Core::ReadChanged => Self::ReadChanged,
             Core::AtomicReplaceUnavailable => Self::AtomicReplaceUnavailable,
             Core::ReopenRequired => Self::ReopenRequired,
+            Core::Local(_) => Self::LocalFailure,
             Core::Protocol(ProtocolError::Status(status)) => match status.status_code {
                 StatusCode::NoSuchFile => Self::Missing,
                 StatusCode::PermissionDenied => Self::PermissionDenied,
