@@ -494,6 +494,8 @@ where
         .attach_static_channel(ironrdp::cliprdr::CliprdrClient::new(
             Box::<TextClipboard>::default(),
         ));
+    verified.connector.attach_static_channel(super::drive::channel());
+    verified.connector.attach_static_channel(super::drive::sound());
     verified
         .connector
         .attach_static_channel(ironrdp::dvc::DrdynvcClient::new().with_dynamic_channel(super::display::DisplayControl::default()));

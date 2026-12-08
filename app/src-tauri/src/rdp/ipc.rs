@@ -578,6 +578,11 @@ async fn run(window: &WebviewWindow, slot: &Slot, notify: &Channel<String>, draf
                         slot.json(notify, sequence, body).await?;
                     }
                 }
+                Event::RemoteFiles(files) => {
+                    if crate::shell_files::set_clipboard(window.app_handle(), Arc::new(files)).await.is_err() {
+                        slot.json(notify, sequence, serde_json::json!({"sequence": sequence, "kind": "notice", "message": "원격 파일을 로컬 클립보드에 올리지 못했습니다"})).await?;
+                    }
+                }
             }
         }
     };
@@ -697,6 +702,7 @@ pub(super) fn message(error: Error) -> &'static str {
         Error::StaleDisplay => "RDP 화면 세대가 교체되었습니다",
         Error::Transport => "RDP 전송 연결이 끊겼습니다",
         Error::Timeout => "RDP 응답 시간 초과",
+        Error::LocalFiles => "로컬 파일을 가져오지 못했습니다",
     }
 }
 

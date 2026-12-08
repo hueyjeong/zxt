@@ -8,6 +8,7 @@ mod elevation;
 mod local_ipc;
 mod rdp;
 mod secrets;
+mod shell_files;
 mod ssh;
 pub mod ssm;
 mod storage;
@@ -83,6 +84,7 @@ pub fn run() {
         .plugin(ssm::ipc::lifecycle())
         .plugin(navigation::guard())
         .plugin(navigation::clipboard_read())
+        .plugin(shell_files::plugin())
         .setup(move |app| {
             if let Ok(registration) = connections::ipc::initialize_ssh_registration(app) {
                 app.manage(registration);

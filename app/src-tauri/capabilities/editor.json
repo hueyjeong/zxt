@@ -26,6 +26,11 @@
     "allow-editor-sftp-reload",
     "allow-editor-sftp-save",
     "allow-editor-sftp-close",
-    "allow-editor-sftp-detach"
+    "allow-editor-sftp-detach",
+    "allow-editor-sftp-upload",
+    "allow-editor-sftp-copy",
+    "allow-editor-sftp-drag",
+    "allow-editor-sftp-move",
+    "allow-editor-sftp-delete"
   ]
 }

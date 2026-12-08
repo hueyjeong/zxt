@@ -19,6 +19,7 @@ use super::{
 
 mod response;
 use response::{Error, SaveResult, SaveStage};
+mod transfer;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 type Slot = Arc<AttachmentSlot>;
@@ -28,6 +29,7 @@ struct AttachmentSlot {
     lifetime: CancellationToken,
     owners: Mutex<Owners>,
     state: AsyncMutex<Attachment>,
+    dropped: transfer::Dropped,
 }
 
 #[derive(Default)]
@@ -233,6 +235,7 @@ struct Listed {
     entry_id: String,
     name: String,
     is_directory: bool,
+    bytes: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -477,7 +480,7 @@ impl Browser {
                     break id;
                 }
             };
-            listed.push(Listed { entry_id: id.clone(), name: entry.name().into(), is_directory: entry.is_directory() });
+            listed.push(Listed { entry_id: id.clone(), name: entry.name().into(), is_directory: entry.is_directory(), bytes: entry.size() });
             new_entries.insert(id, entry);
         }
         match (entry_id, ancestor) {
@@ -688,6 +691,11 @@ pub(crate) fn dispatch(invoke: Invoke) -> bool {
         "editor_sftp_save" => "editor_sftp_save",
         "editor_sftp_close" => "editor_sftp_close",
         "editor_sftp_detach" => "editor_sftp_detach",
+        "editor_sftp_upload" => "editor_sftp_upload",
+        "editor_sftp_copy" => "editor_sftp_copy",
+        "editor_sftp_drag" => "editor_sftp_drag",
+        "editor_sftp_move" => "editor_sftp_move",
+        "editor_sftp_delete" => "editor_sftp_delete",
         _ => return false,
     };
     let label = webview.label();
@@ -793,6 +801,27 @@ pub(crate) fn dispatch(invoke: Invoke) -> bool {
                 // 교체를 시도한 뒤에는 세션이 닫혀도 코어가 확인한 저장 결과를 돌려준다.
                 attached.save(&handle, &text, |offer_id| webview.state::<NanoBridge>().is_mounted(webview.label(), generation, &id, offer_id, &handle)).await.map_err(Into::into)
             });
+        }
+        "editor_sftp_upload" | "editor_sftp_copy" | "editor_sftp_drag" | "editor_sftp_move" | "editor_sftp_delete" => {
+            let token = get!(slot.owners.lock().unwrap().panel.clone().ok_or(Error::Unavailable), reject);
+            let panel = transfer::Panel { webview: webview.clone(), generation, id, slot, token };
+            if command == "editor_sftp_upload" {
+                let entry = arg!(Option<String>, "entryId");
+                let source = arg!(transfer::Source, "source");
+                let overwrite = arg!(bool, "overwrite");
+                resolver.respond_async(async move { panel.upload(entry, source, overwrite).await.map_err(Into::into) });
+            } else if command == "editor_sftp_move" {
+                let entry_ids = arg!(Vec<String>, "entryIds");
+                let target = arg!(Option<String>, "targetEntryId");
+                resolver.respond_async(async move { panel.move_into(entry_ids, target).await.map_err(Into::into) });
+            } else if command == "editor_sftp_delete" {
+                let entry_ids = arg!(Vec<String>, "entryIds");
+                resolver.respond_async(async move { panel.remove(entry_ids).await.map_err(Into::into) });
+            } else {
+                let entry_ids = arg!(Vec<String>, "entryIds");
+                let drag = command == "editor_sftp_drag";
+                resolver.respond_async(async move { panel.share(entry_ids, drag).await.map_err(Into::into) });
+            }
         }
         "editor_sftp_close" => {
             let handle = arg!(String, "handle");
