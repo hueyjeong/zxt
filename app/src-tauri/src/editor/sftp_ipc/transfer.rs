@@ -139,7 +139,11 @@ impl Panel {
             app: app.clone(), label: self.webview.label().into(), id: self.id, selected, state: AsyncMutex::default(),
         });
         if drag {
+            #[cfg(windows)]
             let window = self.webview.window().hwnd().map_err(|_| Error::Unavailable)?.0 as isize;
+            // Windows 밖에서는 start_drag가 Unsupported를 돌려주므로 창 핸들이 쓰이지 않는다.
+            #[cfg(not(windows))]
+            let window = 0;
             if let shell_files::DragOutcome::Inside { x, y } = shell_files::start_drag(&app, source, window).await? {
                 return Ok(Some((x, y)));
             }
