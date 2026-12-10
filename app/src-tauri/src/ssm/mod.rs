@@ -301,6 +301,68 @@ impl AwsCli {
     fn nodes_command(&self, scope: &Scope) -> CommandSpec {
         scope.command(&self.0, "ssm", "describe-instance-information", &[])
     }
+
+    fn instances_command(&self, scope: &Scope, ids: &[String]) -> CommandSpec {
+        let mut extras = vec!["--instance-ids"];
+        extras.extend(ids.iter().map(String::as_str));
+        scope.command(&self.0, "ec2", "describe-instances", &extras)
+    }
+
+    /// EC2 노드 이름을 Name 태그로 바꾼다. 태그 조회가 실패하면 SSM 응답의 호스트 이름을 그대로 둔다.
+    pub async fn apply_name_tags(&self, nodes: &mut [OnlineNode], cancel: &CancellationToken) -> Result<(), CliError> {
+        let ids: Vec<String> = nodes.iter().map(|node| node.instance_id.clone()).filter(|id| id.starts_with("i-")).collect();
+        for chunk in ids.chunks(TAG_LOOKUP_BATCH) {
+            let spec = self.instances_command(&nodes[0].scope, chunk).with_credentials(&nodes[0].scope, &nodes[0].credentials);
+            match spec.capture(cancel).await {
+                Err(CliError::Cancelled) => return Err(CliError::Cancelled),
+                result => merge_name_tags(nodes, result),
+            }
+        }
+        Ok(())
+    }
+}
+
+const TAG_LOOKUP_BATCH: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Reservations {
+    reservations: Vec<Reservation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Reservation {
+    instances: Vec<Ec2Instance>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Ec2Instance {
+    instance_id: String,
+    #[serde(default)]
+    tags: Vec<Tag>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Tag {
+    key: String,
+    value: String,
+}
+
+fn merge_name_tags(nodes: &mut [OnlineNode], result: Result<Captured, CliError>) {
+    let Ok(response) = result.and_then(Captured::success).and_then(|stdout| decode::<Reservations>(&stdout)) else {
+        return;
+    };
+    for instance in response.reservations.into_iter().flat_map(|reservation| reservation.instances) {
+        let Some(name) = instance.tags.into_iter().find(|tag| tag.key == "Name").map(|tag| tag.value).filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        if let Some(node) = nodes.iter_mut().find(|node| node.instance_id == instance.instance_id) {
+            node.name = Some(name);
+        }
+    }
 }
 
 fn filter_profiles(profiles: &Profiles, output: &[u8], login: bool) -> Result<Vec<String>, CliError> {
@@ -388,6 +450,9 @@ fn parse_region(captured: Captured) -> Result<Option<String>, CliError> {
 pub struct OnlineNode {
     scope: Scope,
     instance_id: String,
+    name: Option<String>,
+    ip: Option<String>,
+    platform: Option<String>,
     owner: Arc<str>,
     role: Option<Arc<AssumedRole>>,
     credentials: Arc<Credentials>,
@@ -397,6 +462,18 @@ pub struct OnlineNode {
 impl OnlineNode {
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn ip(&self) -> Option<&str> {
+        self.ip.as_deref()
+    }
+
+    pub fn platform(&self) -> Option<&str> {
+        self.platform.as_deref()
     }
 }
 
@@ -412,6 +489,12 @@ struct InstanceInformation {
 struct InstanceRecord {
     instance_id: String,
     ping_status: PingStatus,
+    computer_name: Option<String>,
+    #[serde(rename = "IPAddress")]
+    ip_address: Option<String>,
+    platform_name: Option<String>,
+    /// 하이브리드 활성화(`mi-`) 노드에만 있는 이름이다.
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -440,8 +523,13 @@ impl AwsCli {
                 return Err(CliError::InvalidResponse);
             }
             if matches!(node.ping_status, PingStatus::Online) {
+                let present = |value: Option<String>| value.filter(|value| !value.is_empty());
+                let ssm_name = present(node.name).filter(|_| node.instance_id.starts_with("mi-"));
                 nodes.push(OnlineNode {
                     scope: scope.clone(),
+                    name: ssm_name.or(present(node.computer_name)),
+                    ip: present(node.ip_address),
+                    platform: present(node.platform_name),
                     instance_id: node.instance_id,
                     owner: owner.clone(),
                     role: role.clone(),

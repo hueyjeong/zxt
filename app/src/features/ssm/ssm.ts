@@ -2,8 +2,20 @@ import { useEffect, useRef, useState } from "react";
 
 export type SsmScope = Readonly<{ profile: string; region: string }>;
 export type SsmTarget = SsmScope & Readonly<{ instanceId: string }>;
-export type SsmOnlineNode = Readonly<{ instanceId: string; name?: string }>;
-type Failure = "SsoLoginRequired" | "AccessDenied" | "PluginMissing" | "InvalidConfiguration" | "Unknown";
+export type SsmOnlineNode = Readonly<{ instanceId: string; name?: string; ip?: string; platform?: string }>;
+/** Rust `ssm::ipc::Code`와 같은 목록이다. */
+export const ssmFailures = [
+  "InvalidRequest", "RequestLimit", "Cancelled", "AwsCliMissing", "AwsCliNotV2", "AwsCliUpgradeRequired",
+  "PluginMissing", "CallerChanged", "InvalidProfile", "ProfileNotFound", "UnsupportedProfile", "InvalidRegion",
+  "InvalidConfiguration", "CredentialsUnavailable", "CredentialsExpired", "SsoLoginRequired", "SsoLoginNotApplicable",
+  "AccessDenied", "EndpointUnavailable", "TimedOut", "Unknown",
+] as const;
+export type SsmFailure = typeof ssmFailures[number];
+type Failure = SsmFailure;
+/** 노드 조회가 이 오류로 끝나면 백엔드가 같은 조회 ID로 재로그인을 허용한다. */
+export type ReloginCause = "SsoLoginRequired" | "CredentialsExpired";
+export const reloginCause = (error: SsmFailure): error is ReloginCause =>
+  error === "SsoLoginRequired" || error === "CredentialsExpired";
 export type SsmResult<T> = { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: Failure };
 
@@ -11,7 +23,7 @@ export type SsmDiscovery = Readonly<{
   listProfiles: (signal: AbortSignal) => Promise<SsmResult<readonly string[]>>;
   configuredRegion: (profile: string, signal: AbortSignal) => Promise<SsmResult<string | null>>;
   listOnlineNodes: (scope: SsmScope, signal: AbortSignal) => Promise<SsmResult<readonly SsmOnlineNode[]>>;
-  relogin: (scope: SsmScope, cause: "SsoLoginRequired", signal: AbortSignal) => Promise<SsmResult<void>>;
+  relogin: (scope: SsmScope, cause: ReloginCause, signal: AbortSignal) => Promise<SsmResult<void>>;
 }>;
 
 type Profiles = { kind: "loading" }
@@ -40,6 +52,7 @@ export type SsmSelection = Readonly<{
   chooseRegion: (region: string) => void;
   chooseNode: (instanceId: string) => void;
   requestRelogin: () => void;
+  retry: () => void;
 }>;
 
 async function resultOf<T>(request: () => Promise<SsmResult<T>>): Promise<SsmResult<T>> {
@@ -55,6 +68,7 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
   const [profiles, setProfiles] = useState<Profiles>({ kind: "loading" });
   const [step, setStep] = useState<Step>({ kind: "idle" });
   const [regionEdit, setRegionEdit] = useState<string | null>(null);
+  const [profileAttempt, setProfileAttempt] = useState(0);
   const login = useRef<AbortController | null>(null);
   const nodeLookup = useRef<AbortController | null>(null);
 
@@ -79,7 +93,7 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
       setProfiles(result.ok ? { kind: "ready", values: result.value } : { kind: "error", error: result.error });
     });
     return () => controller.abort();
-  }, [enabled, listProfiles]);
+  }, [enabled, listProfiles, profileAttempt]);
 
   useEffect(() => {
     if (!enabled || (step.kind !== "region-loading" && step.kind !== "nodes-loading")) return;
@@ -102,7 +116,7 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
       nodeLookup.current = controller;
       void resultOf(() => listOnlineNodes(scope, signal)).then((result) => {
         if (signal.aborted) return;
-        retainExpired = !result.ok && result.error === "SsoLoginRequired";
+        retainExpired = !result.ok && reloginCause(result.error);
         advance(result.ok
           ? { kind: "nodes-ready", scope, nodes: result.value, selectedId: null }
           : { kind: "nodes-error", scope, error: result.error });
@@ -164,18 +178,26 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
       });
     },
     requestRelogin() {
-      if (login.current || step.kind !== "nodes-error" || step.error !== "SsoLoginRequired") return;
+      if (login.current || step.kind !== "nodes-error" || !reloginCause(step.error)) return;
       const controller = new AbortController();
-      const { scope } = step;
+      const { scope, error: cause } = step;
       login.current = controller;
       setStep({ kind: "logging-in", scope });
-      void resultOf(() => relogin(scope, "SsoLoginRequired", controller.signal)).then((result) => {
+      void resultOf(() => relogin(scope, cause, controller.signal)).then((result) => {
         if (controller.signal.aborted) return;
         login.current = null;
         setStep(result.ok ? { kind: "nodes-loading", scope } : { kind: "nodes-error", scope, error: result.error });
       });
       nodeLookup.current?.abort();
       nodeLookup.current = null;
+    },
+    retry() {
+      if (step.kind === "region-error") setStep({ kind: "region-loading", profile: step.profile });
+      else if (step.kind === "nodes-error") {
+        nodeLookup.current?.abort();
+        nodeLookup.current = null;
+        setStep({ kind: "nodes-loading", scope: step.scope });
+      } else if (profiles.kind === "error") setProfileAttempt((attempt) => attempt + 1);
     },
   };
 }

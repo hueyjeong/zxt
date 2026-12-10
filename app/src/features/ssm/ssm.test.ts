@@ -2,8 +2,8 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SsmSelectionView } from "./SsmSelectionView";
-import { useSsmSelection, type SsmDiscovery, type SsmOnlineNode, type SsmResult } from "./ssm";
+import { failureText, rankNodes, SsmSelectionView } from "./SsmSelectionView";
+import { ssmFailures, useSsmSelection, type SsmDiscovery, type SsmOnlineNode, type SsmResult } from "./ssm";
 import { createSsmDiscovery } from "./ssmDiscovery";
 
 const invokeSsm = vi.hoisted(() => vi.fn());
@@ -51,8 +51,20 @@ function regionField() {
   return input;
 }
 
+function button(text: string) {
+  return [...host.querySelectorAll("button")].find((item) => item.textContent === text);
+}
+
 function reloginButton() {
-  return [...host.querySelectorAll("button")].find((button) => button.textContent === "AWS 재로그인");
+  return button("다시 로그인");
+}
+
+function nodeRadios() {
+  return [...host.querySelectorAll<HTMLInputElement>('[role="radiogroup"] input[type="radio"]')];
+}
+
+function nodeRows() {
+  return [...host.querySelectorAll('[role="radiogroup"] label')].map((label) => [...label.querySelectorAll("span")].map((span) => span.textContent));
 }
 
 async function choose(label: string, value: string) {
@@ -66,6 +78,12 @@ async function choose(label: string, value: string) {
     const apply = [...host.querySelectorAll("button")].find((button) => button.textContent === "리전 적용");
     expect(apply?.disabled).toBe(false);
     await act(async () => apply?.click());
+    return;
+  }
+  if (label === "온라인 노드") {
+    const radio = nodeRadios().find((item) => item.value === value);
+    expect(radio?.disabled).toBe(false);
+    await act(async () => radio?.click());
     return;
   }
   const control = field(label);
@@ -116,7 +134,7 @@ describe("SSM 선택", () => {
     ]);
     expect(adapter.listOnlineNodes.mock.calls[0][1].aborted).toBe(true);
     expect(regionField().value).toBe(west);
-    expect(Array.from(field("온라인 노드").options, (option) => option.value)).toEqual(["", two.instanceId]);
+    expect(nodeRadios().map((radio) => radio.value)).toEqual([two.instanceId]);
   });
 
   it("기본 리전이 없으면 수동 선택을 기다리고 동명 노드를 ID와 조회 범위로 구별한다", async () => {
@@ -127,8 +145,7 @@ describe("SSM 선택", () => {
     expect(status()).toBe("선택된 리전 없음");
     expect(adapter.listOnlineNodes).not.toHaveBeenCalled();
     await choose("리전", west);
-    expect(field("온라인 노드").textContent).toContain(`공용 (${one.instanceId})`);
-    expect(field("온라인 노드").textContent).toContain(`공용 (${two.instanceId})`);
+    expect(nodeRows()).toEqual([["공용", one.instanceId], ["공용", two.instanceId]]);
     expect(selected()).toBeNull();
     await choose("온라인 노드", two.instanceId);
     expect(selected()).toEqual({ profile: "alpha", region: west, instanceId: two.instanceId });
@@ -152,7 +169,7 @@ describe("SSM 선택", () => {
     expect(error()).toBe("alpha: AWS 로그인 만료");
     expect(adapter.relogin).not.toHaveBeenCalled();
     const button = reloginButton();
-    expect(button?.textContent).toBe("AWS 재로그인");
+    expect(button?.textContent).toBe("다시 로그인");
     await act(async () => { button?.click(); button?.click(); });
     expect(status()).toBe("alpha: AWS 재로그인 중");
     expect(adapter.relogin.mock.calls.map(([scope, cause]) => [scope, cause])).toEqual([
@@ -197,7 +214,8 @@ describe("SSM 선택", () => {
     await choose("프로필", "alpha");
     expect(status()).toBe("온라인 노드 없음");
     expect(error()).toBeUndefined();
-    expect(field("온라인 노드").disabled).toBe(true);
+    expect(nodeRadios()).toEqual([]);
+    expect(host.querySelector<HTMLInputElement>('input[type="search"]')?.disabled).toBe(true);
     expect(adapter.listOnlineNodes).toHaveBeenCalledTimes(1);
     await choose("리전", west);
     expect(error()).toBe("alpha: IAM 권한 거부");
@@ -212,6 +230,69 @@ describe("SSM 선택", () => {
     expect(adapter.listOnlineNodes.mock.calls.map(([scope]) => scope.region)).toEqual([east, west, east, west]);
     expect(adapter.relogin).not.toHaveBeenCalled();
     expect(selected()).toBeNull();
+  });
+
+  it("오류 코드마다 다른 문구와 표의 동작 버튼을 둔다", async () => {
+    expect(new Set(Object.values(failureText)).size).toBe(ssmFailures.length);
+    expect(ssmFailures.filter((code) => failureText[code] === "분류되지 않은 오류")).toEqual(["Unknown"]);
+    const action = (code: string) => code === "SsoLoginRequired" || code === "CredentialsExpired" ? "다시 로그인"
+      : code === "InvalidRegion" ? "리전 입력" : code === "CallerChanged" ? "프로필 다시 선택" : "다시 시도";
+    for (const code of ssmFailures) {
+      const adapter = discovery();
+      adapter.listOnlineNodes.mockResolvedValueOnce({ ok: false, error: code });
+      await render(adapter);
+      await choose("프로필", "alpha");
+      expect(error()).toBe(`alpha: ${failureText[code]}`);
+      expect([...host.querySelectorAll("button")].map((item) => item.textContent).filter((text) => text !== "리전 적용"))
+        .toEqual([action(code)]);
+      await act(async () => button(action(code))?.click());
+      if (code === "InvalidRegion") expect(document.activeElement).toBe(regionField());
+      else if (code === "CallerChanged") expect(document.activeElement).toBe(field("프로필"));
+      else if (action(code) === "다시 시도") expect(adapter.listOnlineNodes).toHaveBeenCalledTimes(2);
+      else expect(adapter.relogin.mock.calls[0][1]).toBe(code);
+      await act(async () => root.render(null));
+    }
+  });
+
+  it("프로필 조회 실패에서 다시 시도하면 목록을 다시 읽는다", async () => {
+    const adapter = discovery();
+    adapter.listProfiles.mockResolvedValueOnce({ ok: false, error: "AwsCliMissing" });
+    await render(adapter);
+    expect(error()).toBe("프로필 조회: AWS CLI 없음");
+    await act(async () => button("다시 시도")?.click());
+    expect(adapter.listProfiles).toHaveBeenCalledTimes(2);
+    expect(error()).toBeUndefined();
+    await choose("프로필", "beta");
+  });
+
+  it("노드를 이름순으로 두고 이름, ID, IP, 플랫폼으로 검색한다", async () => {
+    const nodes = [
+      { instanceId: "i-00000003", name: "web", ip: "10.0.0.3", platform: "Amazon Linux" },
+      { instanceId: "i-00000001", name: "batch", ip: "10.0.0.1", platform: "Ubuntu" },
+      { instanceId: "i-00000002", ip: "10.0.0.2", platform: "Microsoft Windows Server 2022" },
+    ];
+    expect(rankNodes(nodes, "").map((node) => node.instanceId)).toEqual(["i-00000001", "i-00000002", "i-00000003"]);
+    expect(rankNodes(nodes, "windows").map((node) => node.instanceId)).toEqual(["i-00000002"]);
+    expect(rankNodes(nodes, "10.0.0.3").map((node) => node.instanceId)).toEqual(["i-00000003"]);
+    expect(rankNodes(nodes, "0001")[0].instanceId).toBe("i-00000001");
+    const adapter = discovery();
+    adapter.listOnlineNodes.mockResolvedValueOnce(ok(nodes));
+    await render(adapter);
+    await choose("프로필", "alpha");
+    expect(nodeRows()).toEqual([
+      ["batch", "i-00000001", "10.0.0.1", "Ubuntu"],
+      ["i-00000002", "10.0.0.2", "Microsoft Windows Server 2022"],
+      ["web", "i-00000003", "10.0.0.3", "Amazon Linux"],
+    ]);
+    const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "web");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(nodeRadios().map((radio) => radio.value)).toEqual(["i-00000003"]);
+    await choose("온라인 노드", "i-00000003");
+    expect(selected()).toEqual({ profile: "alpha", region: east, instanceId: "i-00000003" });
+    expect(host.querySelector("datalist")?.querySelector(`option[value="${east}"]`)).not.toBeNull();
   });
 });
 
@@ -268,10 +349,28 @@ describe("SSM 검색 IPC", () => {
       ["2", { code: "AccessDenied" }, "AccessDenied"],
       ["3", { code: "PluginMissing" }, "PluginMissing"],
       ["4", "SsoLoginRequired", "Unknown"],
+      ["5", { code: "InvalidRegion" }, "InvalidRegion"],
+      ["6", { code: "AwsCliUpgradeRequired" }, "AwsCliUpgradeRequired"],
+      ["7", { code: "NotACode" }, "Unknown"],
     ] as const) {
       invokeSsm.mockResolvedValueOnce(id).mockRejectedValueOnce(rejection);
       await expect(adapter.listOnlineNodes(scope, new AbortController().signal)).resolves.toEqual({ ok: false, error });
     }
+  });
+
+  it("자격 증명 만료도 같은 조회 ID로 재로그인하고 노드의 IP와 플랫폼을 받는다", async () => {
+    window.__ZXT_SSM_DOCUMENT__ = "document";
+    const adapter = createSsmDiscovery();
+    const scope = { profile: "alpha", region: east };
+    const node = { instanceId: "i-00000001", name: "web", ip: "10.0.0.1", platform: "Ubuntu" };
+    invokeSsm.mockResolvedValueOnce("1").mockRejectedValueOnce({ code: "CredentialsExpired" }).mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("2").mockResolvedValueOnce([node])
+      .mockResolvedValueOnce("3").mockResolvedValueOnce([{ instanceId: "i-00000002", ip: 10 }]);
+    await expect(adapter.listOnlineNodes(scope, new AbortController().signal)).resolves.toEqual({ ok: false, error: "CredentialsExpired" });
+    await expect(adapter.relogin(scope, "CredentialsExpired", new AbortController().signal)).resolves.toEqual({ ok: true, value: undefined });
+    await expect(adapter.listOnlineNodes(scope, new AbortController().signal)).resolves.toEqual({ ok: true, value: [node] });
+    await expect(adapter.listOnlineNodes(scope, new AbortController().signal)).resolves.toEqual({ ok: false, error: "Unknown" });
+    expect(invokeSsm.mock.calls[2][1].request).toEqual({ action: "relogin", requestId: "1" });
   });
 
   it("설치 또는 구성 오류에서 Linux 시스템 설치 요건을 표시한다", async () => {

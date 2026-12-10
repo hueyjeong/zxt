@@ -106,12 +106,18 @@ export function SessionEditor(props: SessionEditorProps) {
   const ssm = useSsmSelection(discovery, useSsm && !closingState, editor.invalidateSsmSelection);
   const selection = ssm.selection;
   const { profile: ssmProfile, region: ssmRegion, instanceId: ssmInstance } = selection ?? {};
+  const ssmName = ssm.step.kind === "nodes-ready" ? ssm.step.nodes.find(node => node.instanceId === ssmInstance)?.name : undefined;
+  const savedRegions = useMemo(() => (props.targets ?? []).flatMap(({ profile: target }) => {
+    const route = target.defaultMethod === "ssm" ? { kind: "ssm" as const, ...target.ssm } : target.defaultMethod === "ssh" ? target.ssh.transport
+      : target.defaultMethod === "rdp" ? target.rdp.route : target.defaultMethod === "vnc" ? target.vnc.route : undefined;
+    return route?.kind === "ssm" ? [route.region] : [];
+  }), [props.targets]);
   const sshTransport = draft.defaultMethod === "ssh" ? draft.ssh.transport.kind : undefined;
   const desktopRoute = desktop?.route.kind;
   // 선택 객체는 렌더마다 새로 만들어지므로 값으로 비교한다. 방식이나 경로를 바꾸면 화면의 선택을 새 초안에 다시 넣는다.
   useEffect(() => {
-    if (ssmProfile && ssmRegion && ssmInstance) editor.selectSsm({ profile: ssmProfile, region: ssmRegion, instanceId: ssmInstance });
-  }, [editor, ssmProfile, ssmRegion, ssmInstance, draft.defaultMethod, sshTransport, desktopRoute]);
+    if (ssmProfile && ssmRegion && ssmInstance) editor.selectSsm({ profile: ssmProfile, region: ssmRegion, instanceId: ssmInstance }, ssmName);
+  }, [editor, ssmProfile, ssmRegion, ssmInstance, ssmName, draft.defaultMethod, sshTransport, desktopRoute]);
   const dialog = useRef<HTMLDialogElement>(null);
   const nameInput = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
@@ -140,7 +146,7 @@ export function SessionEditor(props: SessionEditorProps) {
       : desktop?.route.kind === "ssm" && desktop.route.instanceId ? desktop.route : null;
   // 닫는 중에는 SSM 조회를 멈추므로 선택 화면을 숨긴다.
   const ssmView = useSsm && !closingState && <>
-    <SsmSelectionView state={ssm} />
+    <SsmSelectionView state={ssm} regions={savedRegions} />
     {savedSsm && !selection && <div className="editor-field"><span>현재 노드</span> <output>{savedSsm.profile} / {savedSsm.region} / {savedSsm.instanceId}</output></div>}
     {["ssm.profile", "ssm.region", "ssm.instanceId"].map(field => error(field) && <div key={field} className="field-error">{error(field)}</div>)}
   </>;

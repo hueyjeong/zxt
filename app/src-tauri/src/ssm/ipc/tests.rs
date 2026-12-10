@@ -48,6 +48,10 @@ fn wire_contract_accepts_only_discovery_and_masks_failures() {
         (CliError::AccessDenied, "AccessDenied"),
         (CliError::CredentialsExpired, "CredentialsExpired"),
         (CliError::SsoLoginRequired, "SsoLoginRequired"),
+        (CliError::PluginMissing, "PluginMissing"),
+        (CliError::AwsCliUpgradeRequired { minimum: "2.32.0" }, "AwsCliUpgradeRequired"),
+        (CliError::CallerChanged, "CallerChanged"),
+        (CliError::InvalidRegion, "InvalidRegion"),
     ] {
         assert_eq!(
             serde_json::to_value(Failure { code: error.into() }).unwrap(),
@@ -63,11 +67,25 @@ fn wire_contract_accepts_only_discovery_and_masks_failures() {
         json!([])
     );
     assert_eq!(
-        serde_json::to_value(Value::Nodes(vec![Node {
-            instance_id: "i-0123456789abcdef0".into()
-        }]))
+        serde_json::to_value(Value::Nodes(vec![
+            Node {
+                instance_id: "i-0123456789abcdef0".into(),
+                name: None,
+                ip: None,
+                platform: None,
+            },
+            Node {
+                instance_id: "i-34567890".into(),
+                name: Some("web".into()),
+                ip: Some("10.0.0.5".into()),
+                platform: Some("Amazon Linux".into()),
+            },
+        ]))
         .unwrap(),
-        json!([{"instanceId":"i-0123456789abcdef0"}])
+        json!([
+            {"instanceId":"i-0123456789abcdef0"},
+            {"instanceId":"i-34567890","name":"web","ip":"10.0.0.5","platform":"Amazon Linux"},
+        ])
     );
 }
 

@@ -51,6 +51,9 @@ fn profile_fixture() {
     let node = OnlineNode {
         scope: scope.clone(),
         instance_id: "i-01234567".into(),
+        name: None,
+        ip: None,
+        platform: None,
         owner: "fixture-owner".into(),
         role: None,
         credentials: crate::ssm::tests::fixture_credentials(),

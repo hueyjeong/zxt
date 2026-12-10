@@ -367,8 +367,9 @@ export function createSessionEditor(request: EditorRequest, actions: EditorActio
       updateDraft({ ...draft, s3: { ...draft.s3, [field]: value } }, `s3.${field}`);
     },
     editDesktop,
-    /** SSM 노드 선택을 현재 방식의 대상에 넣는다. 같은 선택이면 초안을 바꾸지 않는다. */
-    selectSsm(selection: SsmTarget) {
+    /** SSM 노드 선택을 현재 방식의 대상에 넣는다. 같은 선택이면 초안을 바꾸지 않는다. 이름 칸이 비어 있으면 노드 이름으로 채운다. */
+    selectSsm(selection: SsmTarget, nodeName?: string) {
+      if (nodeName && !state.draft.displayName.trim()) updateDraft({ ...state.draft, displayName: nodeName }, "displayName");
       const { draft } = state;
       const { profile, region, instanceId } = selection;
       if (draft.defaultMethod === "ssm" && !(draft.ssm && sameSsm(draft.ssm, selection))) {

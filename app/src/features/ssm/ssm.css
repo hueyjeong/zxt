@@ -1,0 +1,6 @@
+.ssm-node-list { max-height: 200px; overflow: auto; margin-top: 4px; border: 1px solid var(--border); border-radius: var(--radius); }
+.ssm-node-list:empty { display: none; }
+.ssm-node-list label { display: flex; align-items: center; gap: 8px; padding: 4px 8px; }
+.ssm-node-list label:hover { background: var(--bg-hover); }
+.ssm-node-list span { overflow-wrap: anywhere; }
+.ssm-node-list span:not(:first-of-type) { color: var(--text-muted); font-size: 12px; }

@@ -13,7 +13,7 @@ type MenuTarget = {
   method: string; kind: ProtocolKind; open: () => void; sshTargetId?: string; openTunnel?: () => void; edit?: () => void; remove?: () => void;
   duplicate?: () => void; openRemoteEditor?: () => void; elevate?: () => void; openStorage?: () => void;
 };
-type TreeTarget = MenuTarget & { key: string; name: string; id: string; viaSsm?: boolean };
+type TreeTarget = MenuTarget & { key: string; name: string; id: string; viaSsm?: boolean; instanceId?: string };
 // local은 "내 PC"를 담는 합성 그룹이다. 추가·이름 바꾸기·삭제 대상이 아니다.
 // depth는 최상위를 1로 센 그룹 깊이다.
 type TreeGroup = { key: string; name: string; id: string; depth: number; local?: true; groups: readonly TreeGroup[]; targets: readonly TreeTarget[] };
@@ -58,6 +58,10 @@ export function LocalTree({
   const item = ({ profile: target }: SavedConnections["targets"][number]): TreeTarget => ({
     key: `target:${target.id}`, name: target.displayName, id: target.id, open: () => onOpen(target),
     kind: (target.defaultMethod === "local" ? "local" : target.defaultMethod) as ProtocolKind,
+    instanceId: target.defaultMethod === "ssm" ? target.ssm.instanceId
+      : target.defaultMethod === "ssh" && target.ssh.transport.kind === "ssm" ? target.ssh.transport.instanceId
+        : target.defaultMethod === "rdp" && target.rdp.route.kind === "ssm" ? target.rdp.route.instanceId
+          : target.defaultMethod === "vnc" && target.vnc.route.kind === "ssm" ? target.vnc.route.instanceId : undefined,
     viaSsm: (target.defaultMethod === "ssh" && target.ssh.transport.kind === "ssm")
       || (target.defaultMethod === "rdp" && target.rdp.route.kind === "ssm")
       || (target.defaultMethod === "vnc" && target.vnc.route.kind === "ssm"),
@@ -249,7 +253,7 @@ export function LocalTree({
       style={level(depth)} onFocus={() => setSelected(target.key)} onClick={(event) => event.currentTarget.focus()}
       onDoubleClick={target.open} onKeyDown={(event) => navigate(event, undefined, target)}
       onContextMenu={(event) => rowMenu(event, `${target.method} 메뉴`, targetMenu(target))}>
-      <div className="tree-row"><ProtocolIcon kind={target.kind} /><span>{target.name}</span>
+      <div className="tree-row" title={target.instanceId}><ProtocolIcon kind={target.kind} /><span>{target.name}</span>
         {target.viaSsm && <span className="tree-via" role="img" title="SSM 경유" aria-label="SSM 경유" />}
         {siblings.some((other) => other.key !== target.key && other.name === target.name) && <small title={target.id}>{target.id.slice(0, 8)}</small>}
         {count > 0 && <span className="tree-open" role="img" title={`열린 탭 ${count}개`} aria-label={`열린 탭 ${count}개`} />}
