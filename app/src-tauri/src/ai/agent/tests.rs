@@ -22,7 +22,12 @@ struct Fake {
     drifting: bool,
     reads: AtomicU64,
     screen: Option<&'static str>,
-    decisions: Mutex<Vec<(Vec<String>, usize)>>,
+    /// 호출 ID별 결정이다. 없으면 `allow`다.
+    answers: std::collections::HashMap<&'static str, bool>,
+    /// 꺼낸 결정의 호출 ID와 그때까지 실행한 명령 수다.
+    decisions: Mutex<Vec<(String, usize)>>,
+    opened: Mutex<Vec<(String, Vec<String>)>>,
+    closed: AtomicU64,
     runs: Mutex<Vec<String>>,
 }
 
@@ -40,11 +45,13 @@ impl Host for Fake {
     async fn screen(&self, _: &CancellationToken) -> Result<Screen> {
         self.screen.map(|text| Screen { tab: "터미널".into(), kind: "terminal".into(), text: text.into() }).ok_or_else(|| "활성 화면이 없습니다".into())
     }
-    async fn decide(&self, calls: Vec<String>, _: &CancellationToken) -> bool {
+    fn open(&self, batch: &str, calls: Vec<String>) { self.opened.lock().unwrap().push((batch.into(), calls)); }
+    async fn decide(&self, call: &str, _: &CancellationToken) -> bool {
         let ran = self.runs.lock().unwrap().len();
-        self.decisions.lock().unwrap().push((calls, ran));
-        self.allow
+        self.decisions.lock().unwrap().push((call.into(), ran));
+        self.answers.get(call).copied().unwrap_or(self.allow)
     }
+    fn close(&self) { self.closed.fetch_add(1, Ordering::SeqCst); }
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome {
         self.runs.lock().unwrap().push(command.into());
         if self.real { return tools::run_target(std::env::temp_dir(), target, command, cwd, token).await; }
@@ -117,19 +124,23 @@ fn manual_mode_runs_nothing_before_the_card_decision_and_rejection_runs_nothing(
     let parts = [call("run_command", "a", command("local", "echo a")), call("run_command", "b", command("web", "echo b"))];
     let host = Fake::default();
     let (texts, events) = results(&host, &parts, None, 128_000);
-    assert_eq!(texts, ["사용자가 실행을 거부했습니다"; 2]);
+    assert_eq!(texts, ["사용자가 1번째 명령부터 거부했습니다", "실행 안 함(사용자가 1번째 명령부터 거부)"]);
     assert!(host.runs.lock().unwrap().is_empty());
-    let decisions = host.decisions.lock().unwrap();
-    // 한 응답의 명령은 승인 한 번으로 묶인다.
-    assert_eq!(*decisions, [(vec!["1".to_string(), "2".to_string()], 0)]);
-    assert_eq!(statuses(&events), [("1".into(), "pending"), ("2".into(), "pending"), ("1".into(), "rejected"), ("2".into(), "rejected")]);
+    // 결정은 호출마다 받고, 거부 뒤 항목은 묻지 않는다.
+    assert_eq!(*host.opened.lock().unwrap(), [("1".to_string(), vec!["1".to_string(), "2".to_string()])]);
+    assert_eq!(*host.decisions.lock().unwrap(), [("1".to_string(), 0)]);
+    assert_eq!(host.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(statuses(&events), [("1".into(), "pending"), ("2".into(), "pending"), ("1".into(), "rejected"), ("2".into(), "skipped")]);
 
     let host = Fake { allow: true, ..Fake::default() };
     let (texts, events) = results(&host, &parts, None, 128_000);
-    assert_eq!(host.decisions.lock().unwrap()[0].1, 0);
+    // 두 번째 결정은 첫 명령을 실행한 뒤에 꺼낸다.
+    assert_eq!(*host.decisions.lock().unwrap(), [("1".to_string(), 0), ("2".to_string(), 1)]);
     assert_eq!(*host.runs.lock().unwrap(), ["echo a", "echo b"]);
     assert_eq!(texts[0], "종료 코드 0\necho a 출력");
     assert!(statuses(&events).ends_with(&[("1".into(), "running"), ("1".into(), "exited"), ("2".into(), "running"), ("2".into(), "exited")]));
+    let card = serde_json::to_value(&events[1]).unwrap();
+    assert_eq!((&card["batchId"], &card["index"], &card["count"], &card["verdict"]), (&json!("1"), &json!(1), &json!(2), &json!("ask")));
     assert!(events.iter().any(|e| matches!(e, Event::Command { target, code: Some(0), output: Some(o), .. } if target == "웹 서버" && o == "echo b 출력")));
 }
 
@@ -159,6 +170,39 @@ fn command_cards_carry_title_explanation_steps_and_risk() {
 }
 
 #[test]
+fn each_call_is_decided_in_order_and_a_rejection_discards_later_decisions() {
+    let parts = [call("run_command", "a", command("local", "echo 1")), call("run_command", "b", command("local", "echo 2")),
+        call("run_command", "c", command("local", "echo 3"))];
+    // 1 실행, 2 거부, 3은 먼저 실행으로 눌러 둔 상태다.
+    let host = Fake { answers: [("1", true), ("2", false), ("3", true)].into(), ..Fake::default() };
+    let (texts, events) = results(&host, &parts, None, 128_000);
+    assert_eq!(*host.runs.lock().unwrap(), ["echo 1"]);
+    assert_eq!(texts.len(), 3);
+    assert_eq!(texts[1..], ["사용자가 2번째 명령부터 거부했습니다", "실행 안 함(사용자가 2번째 명령부터 거부)"]);
+    assert_eq!(host.decisions.lock().unwrap().iter().map(|(call, _)| call.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+    assert_eq!(host.closed.load(Ordering::SeqCst), 1);
+    assert!(statuses(&events).ends_with(&[("1".into(), "exited"), ("2".into(), "rejected"), ("3".into(), "skipped")]));
+
+    // 미리 받은 결정은 순서대로 소비되고, 묶음 전체 결정은 정하지 않은 항목에만, 현재 묶음에만 적용된다.
+    let mut pending = Pending::new("7".into(), vec!["7".into(), "8".into(), "9".into()]);
+    assert!(pending.set(Some("9"), false));
+    assert!(pending.set(None, true));
+    assert_eq!(pending.take("7").ok(), Some(true));
+    assert_eq!(pending.take("9").ok(), Some(false));
+    assert!(!pending.set(Some("7"), false));
+    let mut r = Registry::default();
+    r.select(1, 2).unwrap();
+    r.slot.decision = Some(Pending::new("4".into(), vec!["4".into(), "5".into()]));
+    let mut receiver = r.slot.decision.as_mut().unwrap().take("4").unwrap_err();
+    r.decide_all(1, DecideAll { conversation_id: 2, batch_id: "1".into(), allow: true }).unwrap();
+    assert!(receiver.try_recv().is_err());
+    r.decide_all(1, DecideAll { conversation_id: 2, batch_id: "4".into(), allow: true }).unwrap();
+    assert_eq!(receiver.try_recv(), Ok(true));
+    assert_eq!(r.slot.decision.as_mut().unwrap().take("5").ok(), Some(true));
+    assert!(DecideAll::deserialize(json!({"conversationId":2,"batchId":"4","allow":true,"command":"x"})).is_err());
+}
+
+#[test]
 fn auto_run_skips_the_decision_and_a_failure_stops_the_rest() {
     let parts = [call("run_command", "a", command("local", "fail first")), call("run_command", "b", command("local", "echo b")),
         call("read_screen", "c", json!({}))];
@@ -167,7 +211,9 @@ fn auto_run_skips_the_decision_and_a_failure_stops_the_rest() {
     assert!(host.decisions.lock().unwrap().is_empty());
     assert_eq!(*host.runs.lock().unwrap(), ["fail first"]);
     assert_eq!(texts[0], "종료 코드 1\nfail first 출력");
-    assert_eq!(texts[1], "실행 안 함(앞 명령 실패)");
+    assert_eq!(texts[1], "실행 안 함(1번째 명령 실패)");
+    assert!(host.opened.lock().unwrap().is_empty());
+    assert!(events.iter().all(|e| matches!(e, Event::Command { verdict: "auto", .. })));
     assert!(texts[2].contains(">S</screen>"));
     assert_eq!(statuses(&events), [("1".into(), "queued"), ("2".into(), "queued"), ("1".into(), "running"), ("1".into(), "exited"), ("2".into(), "skipped")]);
 }
@@ -178,7 +224,7 @@ fn invalid_calls_policy_and_revision_changes_never_execute() {
         call("run_command", "c", json!({"targetId":"local"})), call("run_command", "d", command("local", "echo d"))];
     let host = Fake { allow: true, ..Fake::default() };
     let (texts, _) = results(&host, &parts, None, 128_000);
-    assert_eq!(texts, ["실행 안 함(대상 없음)", "실행 안 함(실행할 수 없는 대상)", "실행 안 함(명령 형식 오류)", "실행 안 함(앞 명령 실패)"]);
+    assert_eq!(texts, ["실행 안 함(대상 없음)", "실행 안 함(실행할 수 없는 대상)", "실행 안 함(명령 형식 오류)", "실행 안 함(1번째 명령 건너뜀)"]);
     assert!(host.runs.lock().unwrap().is_empty());
 
     let host = Fake { blocked: true, allow: true, ..Fake::default() };
@@ -200,13 +246,13 @@ fn decisions_and_screens_reach_only_the_live_conversation_and_never_carry_a_comm
     r.select(1, 2).unwrap();
     let decide = |r: &mut Registry, call: &str, allow| r.decide(1, Decide { conversation_id: 2, call_id: call.into(), allow });
     assert!(decide(&mut r, "1", true).is_err());
-    let (sender, mut receiver) = tokio::sync::oneshot::channel();
-    r.slot.decision = Some((vec!["1".into(), "2".into()], sender));
+    r.slot.decision = Some(Pending::new("1".into(), vec!["1".into(), "2".into()]));
+    let mut receiver = r.slot.decision.as_mut().unwrap().take("2").unwrap_err();
     assert!(r.decide(1, Decide { conversation_id: 3, call_id: "1".into(), allow: true }).is_err());
     assert!(decide(&mut r, "9", true).is_err());
     decide(&mut r, "2", false).unwrap();
     assert_eq!(receiver.try_recv(), Ok(false));
-    assert!(decide(&mut r, "1", true).is_err());
+    assert!(decide(&mut r, "2", true).is_err());
 
     let (sender, mut receiver) = tokio::sync::oneshot::channel();
     r.slot.screen = Some((4, sender));
@@ -220,7 +266,7 @@ fn decisions_and_screens_reach_only_the_live_conversation_and_never_carry_a_comm
         v[key] = json!("injection");
         assert!(Decide::deserialize(&v).is_err(), "{key}");
     }
-    for command in ["ai_agent_decide", "ai_agent_screen"] { assert!(handles(command)); }
+    for command in ["ai_agent_decide", "ai_agent_decide_all", "ai_agent_screen"] { assert!(handles(command)); }
     assert!(!handles("ai_chat"));
 }
 
@@ -348,7 +394,7 @@ fn agent_reads_the_screen_runs_an_approved_local_command_and_answers() {
     let output = last(&requests[2]);
     assert!(output.starts_with("종료 코드 0\n") && output.contains("zxt-agent-ok"), "{output}");
     assert_eq!(*approved.runs.lock().unwrap(), ["echo zxt-agent-ok"]);
-    assert_eq!(last(&requests[4]), "사용자가 실행을 거부했습니다");
+    assert_eq!(last(&requests[4]), "사용자가 1번째 명령부터 거부했습니다");
     assert!(rejected.runs.lock().unwrap().is_empty());
 }
 

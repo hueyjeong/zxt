@@ -19,6 +19,7 @@ const compact: NonNullable<AiPanelProps["onCompact"]> = (request, receive) => in
 const cancel: NonNullable<AiPanelProps["onCancel"]> = (conversationId, requestId) => invoke("ai_agent_cancel", { conversationId, requestId });
 const reset: NonNullable<AiPanelProps["onReset"]> = (conversationId) => invoke("ai_agent_reset", { conversationId });
 const decideCommand: NonNullable<AiPanelProps["onDecideCommand"]> = (conversationId, callId, allow) => invoke("ai_agent_decide", { conversationId, callId, allow });
+const decideAll: NonNullable<AiPanelProps["onDecideAll"]> = (conversationId, batchId, allow) => invoke("ai_agent_decide_all", { conversationId, batchId, allow });
 const screen: NonNullable<AiPanelProps["onScreen"]> = (conversationId, requestId, screen) => invoke("ai_agent_screen", { conversationId, requestId, screen });
 
 let nextRequestId = 0;
@@ -256,5 +257,5 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
     policyStatus={policyError ? <p role="alert">{policyError}</p> : savingPolicy ? <p role="status">설정 저장 중</p> : undefined}
     modelError={[options.size ? "" : modelError, settingsError].filter(Boolean).join(" · ")} targetError={targetError} onRefresh={() => setRetry((value) => value + 1)}
     execution={execution} onExecuteProposal={executeProposal} onStopExecution={stopExecution}
-    onSendChat={sendChat} onCompact={compact} onCancel={cancel} onReset={reset} onDecideCommand={decideCommand} onScreen={screen} onRequestProposal={propose} onDecideProposal={decide} />;
+    onSendChat={sendChat} onCompact={compact} onCancel={cancel} onReset={reset} onDecideCommand={decideCommand} onDecideAll={decideAll} onScreen={screen} onRequestProposal={propose} onDecideProposal={decide} />;
 }

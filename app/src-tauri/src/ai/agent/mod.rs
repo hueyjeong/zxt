@@ -97,6 +97,9 @@ struct Reset { conversation_id: u32 }
 struct Decide { conversation_id: u32, call_id: String, allow: bool }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DecideAll { conversation_id: u32, batch_id: String, allow: bool }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScreenReply { conversation_id: u32, request_id: u32, screen: Option<Screen> }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,13 +111,56 @@ struct Slot {
     document: u64, conversation: u32, latest: u32, retired: bool,
     model: Option<(Option<String>, String)>, active: Option<(u32, CancellationToken)>,
     history: Arc<tokio::sync::Mutex<History>>,
-    /// 카드 승인을 기다리는 명령 묶음이다. 묶음 안의 어느 카드로든 한 번에 정한다.
-    decision: Option<(Vec<String>, tokio::sync::oneshot::Sender<bool>)>,
+    /// 승인을 기다리는 명령 묶음이다. 항목마다 따로 정한다.
+    decision: Option<Pending>,
     screens: u32,
     screen: Option<(u32, tokio::sync::oneshot::Sender<Result<Screen>>)>,
 }
 impl Drop for Slot {
     fn drop(&mut self) { if let Some((_, token)) = &self.active { token.cancel(); } }
+}
+
+/// 한 묶음의 호출별 결정이다. 결정은 순서와 무관하게 미리 받고, 실행 쪽이 순서대로 꺼낸다.
+struct Pending {
+    batch: String,
+    /// 아직 꺼내지 않은 호출이다.
+    calls: Vec<String>,
+    decided: std::collections::HashMap<String, bool>,
+    waiter: Option<(String, tokio::sync::oneshot::Sender<bool>)>,
+}
+
+impl Pending {
+    fn new(batch: String, calls: Vec<String>) -> Self { Self { batch, calls, decided: Default::default(), waiter: None } }
+
+    /// 웹뷰의 결정이다. `call`이 `None`이면 아직 정하지 않은 항목 전체다. 묶음에 없는 호출이면 거짓이다.
+    fn set(&mut self, call: Option<&str>, allow: bool) -> bool {
+        let targets: Vec<String> = match call {
+            Some(call) if self.calls.iter().any(|c| c == call) => vec![call.to_owned()],
+            Some(_) => return false,
+            None => self.calls.iter().filter(|c| !self.decided.contains_key(*c)).cloned().collect(),
+        };
+        for call in targets {
+            if self.waiter.as_ref().is_some_and(|(waiting, _)| *waiting == call) {
+                let (_, sender) = self.waiter.take().unwrap();
+                self.calls.retain(|c| *c != call);
+                let _ = sender.send(allow);
+            } else {
+                self.decided.insert(call, allow);
+            }
+        }
+        true
+    }
+
+    /// 실행 쪽이 항목의 결정을 꺼낸다. 아직 없으면 기다릴 수신기를 돌려준다.
+    fn take(&mut self, call: &str) -> Result<bool, tokio::sync::oneshot::Receiver<bool>> {
+        if let Some(allow) = self.decided.remove(call) {
+            self.calls.retain(|c| c != call);
+            return Ok(allow);
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.waiter = Some((call.to_owned(), sender));
+        Err(receiver)
+    }
 }
 
 #[derive(Default)]
@@ -166,10 +212,15 @@ impl Registry {
 
     fn decide(&mut self, document: u64, a: Decide) -> Result<()> {
         let slot = self.current(document, a.conversation_id)?;
-        let Some((_, sender)) = slot.decision.take_if(|(calls, _)| calls.contains(&a.call_id)) else {
-            return Err("승인 대기 중인 명령이 없습니다".into());
-        };
-        sender.send(a.allow).map_err(|_| "승인 대기 중인 명령이 없습니다".into())
+        if slot.decision.as_mut().is_some_and(|pending| pending.set(Some(&a.call_id), a.allow)) { Ok(()) }
+        else { Err("승인 대기 중인 명령이 없습니다".into()) }
+    }
+
+    /// 현재 묶음이 아니면 무시한다.
+    fn decide_all(&mut self, document: u64, a: DecideAll) -> Result<()> {
+        let slot = self.current(document, a.conversation_id)?;
+        if let Some(pending) = slot.decision.as_mut().filter(|pending| pending.batch == a.batch_id) { pending.set(None, a.allow); }
+        Ok(())
     }
 
     fn screen(&mut self, document: u64, a: ScreenReply) -> Result<()> {
@@ -291,6 +342,10 @@ enum Event {
         steps: Option<Vec<permission::Step>>, risk: permission::Risk,
         /// 거짓이면 원격 셸 종류를 몰라 POSIX로 추정해 나누고 판정한 것이다.
         shell_known: bool,
+        /// 묶음 ID(첫 호출 ID), 묶음 안 순번(0부터), 묶음 크기다.
+        batch_id: String, index: usize, count: usize,
+        /// 항목별 판정이다. `auto`는 승인 없이 실행하고 `ask`는 카드 결정을 기다린다.
+        verdict: &'static str,
     },
 }
 
@@ -476,13 +531,24 @@ impl Host for AppHost<'_> {
         }
     }
 
-    async fn decide(&self, calls: Vec<String>, token: &CancellationToken) -> bool {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        if self.with_slot(|slot| slot.decision = Some((calls, sender))).is_err() { return false; }
+    fn open(&self, batch: &str, calls: Vec<String>) {
+        let _ = self.with_slot(|slot| slot.decision = Some(Pending::new(batch.into(), calls)));
+    }
+
+    async fn decide(&self, call: &str, token: &CancellationToken) -> bool {
+        let receiver = match self.with_slot(|slot| slot.decision.as_mut().map(|pending| pending.take(call))) {
+            Ok(Some(Ok(allow))) => return allow,
+            Ok(Some(Err(receiver))) => receiver,
+            _ => return false,
+        };
         tokio::select! {
             allow = receiver => allow.unwrap_or(false),
             () = token.cancelled() => false,
         }
+    }
+
+    fn close(&self) {
+        let _ = self.with_slot(|slot| slot.decision = None);
     }
 
     async fn run(&self, target: &tools::Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> command::Outcome {
@@ -494,7 +560,7 @@ impl Host for AppHost<'_> {
 }
 
 pub(super) fn handles(command: &str) -> bool {
-    matches!(command, "ai_agent_send" | "ai_agent_compact" | "ai_agent_cancel" | "ai_agent_reset" | "ai_agent_decide" | "ai_agent_screen")
+    matches!(command, "ai_agent_send" | "ai_agent_compact" | "ai_agent_cancel" | "ai_agent_reset" | "ai_agent_decide" | "ai_agent_decide_all" | "ai_agent_screen")
 }
 
 pub(super) fn dispatch(invoke: Invoke, document: u64) {
@@ -511,6 +577,8 @@ pub(super) fn dispatch(invoke: Invoke, document: u64) {
                 Ok(())
             } else if command == "ai_agent_decide" {
                 r.decide(document, Decide::deserialize(value).map_err(|_| INVALID)?)
+            } else if command == "ai_agent_decide_all" {
+                r.decide_all(document, DecideAll::deserialize(value).map_err(|_| INVALID)?)
             } else if command == "ai_agent_screen" {
                 r.screen(document, ScreenReply::deserialize(value).map_err(|_| INVALID)?)
             } else {
@@ -520,7 +588,7 @@ pub(super) fn dispatch(invoke: Invoke, document: u64) {
             }
         })
     };
-    if matches!(command, "ai_agent_reset" | "ai_agent_cancel" | "ai_agent_decide" | "ai_agent_screen") {
+    if matches!(command, "ai_agent_reset" | "ai_agent_cancel" | "ai_agent_decide" | "ai_agent_decide_all" | "ai_agent_screen") {
         match apply() { Ok(()) => invoke.resolver.resolve(()), Err(e) => invoke.resolver.reject(e) }
         return;
     }

@@ -875,7 +875,8 @@ describe("우클릭 메뉴", () => {
 
 describe("에이전트 명령", () => {
   const pending = { kind: "command", callId: "1", target: "웹 서버", command: "df -h\n", cwd: "/srv", status: "pending", code: null, detail: null, output: null,
-    title: "디스크 확인", explanation: null, steps: [{ op: null, text: "df -h", risk: "normal" }], risk: "normal", shellKnown: true } as const;
+    title: "디스크 확인", explanation: null, steps: [{ op: null, text: "df -h", risk: "normal" }], risk: "normal", shellKnown: true,
+    batchId: "1", index: 0, count: 1, verdict: "ask" } as const;
   const fold = (article: Element | null, summary: string) =>
     [...article?.querySelectorAll("details") ?? []].find((details) => details.querySelector("summary")?.textContent === summary);
 
@@ -968,6 +969,48 @@ describe("에이전트 명령", () => {
     expect(fields(article)).toEqual(["echo $(id)", "분해 불가", "웹 서버", "/srv", "echo $(id)"]);
     expect(article?.querySelector('[aria-label="단계"]')).toBeNull();
     expect(article?.querySelector('pre[data-field="command"]')?.closest("details")).toBeNull();
+  });
+
+  it("한 응답의 명령은 묶음 카드 하나에 항목별 버튼과 모두 실행·모두 거부로 그린다", async () => {
+    const props = setup();
+    const onDecideCommand = vi.fn<NonNullable<AiPanelProps["onDecideCommand"]>>().mockResolvedValue(undefined);
+    const onDecideAll = vi.fn<NonNullable<AiPanelProps["onDecideAll"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => {
+      for (const index of [0, 1, 2]) event({ ...pending, callId: String(index + 1), title: `명령 ${index + 1}`, index, count: 3 });
+      return { kind: "reply", content: "대기" };
+    });
+    await render({ ...props, onDecideCommand, onDecideAll });
+    await type("확인"); await click("전송");
+    const batch = host.querySelector('section[aria-label="명령 묶음"]')!;
+    expect(batch.querySelector(".a01-card-head")?.textContent).toContain("명령 3개");
+    const items = [...batch.querySelectorAll('article[aria-label="명령"]')];
+    expect(items.map((item) => item.querySelector('[data-field="title"]')?.textContent)).toEqual(["명령 1", "명령 2", "명령 3"]);
+    const run = (item: Element) => [...item.querySelectorAll("button")].find((element) => element.textContent === "실행")!;
+    await act(async () => { run(items[2]).click(); });
+    const [[conversationId]] = props.onSendChat.mock.calls.map(([request]) => [request.conversationId]);
+    expect(onDecideCommand).toHaveBeenCalledWith(conversationId, "3", true);
+    // 정한 항목만 잠긴다.
+    expect(items.map((item) => run(item).disabled)).toEqual([false, false, true]);
+    await click("모두 거부");
+    expect(onDecideAll).toHaveBeenCalledWith(conversationId, "1", false);
+    expect(items.map((item) => run(item).disabled)).toEqual([true, true, true]);
+    expect(button("모두 실행")).toBeUndefined();
+  });
+
+  it("단일 명령은 머리 버튼이 없고 자동 항목에는 버튼이 없다", async () => {
+    const props = setup();
+    const onDecideAll = vi.fn<NonNullable<AiPanelProps["onDecideAll"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => {
+      event(pending);
+      event({ ...pending, callId: "2", batchId: "2", status: "queued", verdict: "auto" });
+      return { kind: "reply", content: "대기" };
+    });
+    await render({ ...props, onDecideCommand: vi.fn(), onDecideAll });
+    await type("확인"); await click("전송");
+    expect(host.querySelector('section[aria-label="명령 묶음"]')).toBeNull();
+    expect(button("모두 실행")).toBeUndefined();
+    const [, auto] = host.querySelectorAll('article[aria-label="명령"]');
+    expect(auto.querySelector("button")).toBeNull();
   });
 
   it("화면 요청에는 활성 탭 화면을 요청 ID와 함께 돌려준다", async () => {

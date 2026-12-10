@@ -143,6 +143,8 @@
   animation: a01-enter .2s ease-out both;
 }
 .a01-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* 묶음 카드 안의 항목은 묶음의 일부로 보이게 배경과 등장 효과를 뺀다. */
+.a01-batch > .a01-card { background: transparent; animation: none; }
 .a01-card[data-kind="blocked"] { border-color: rgb(240 122 110 / 35%); }
 .a01-card-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .a01-card-icon { flex: none; width: 16px; height: 16px; stroke-width: 1.75; color: var(--accent); }

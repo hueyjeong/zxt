@@ -13,6 +13,7 @@
     "allow-ai-agent-cancel",
     "allow-ai-agent-reset",
     "allow-ai-agent-decide",
+    "allow-ai-agent-decide-all",
     "allow-ai-agent-screen",
     "allow-ai-propose",
     "allow-ai-cancel-proposal",

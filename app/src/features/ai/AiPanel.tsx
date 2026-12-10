@@ -291,6 +291,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
           entries={entries} chat={chat} order={order.current} nextSeq={() => ++sequence.current} fallbackFocus={input}
           onInsertDraft={insertDraft} commands={commands} onDecideCommand={props.onDecideCommand && ((entry, allow) =>
             props.onDecideCommand!(entry.conversationId, entry.card.callId, allow))}
+          onDecideAll={props.onDecideAll && ((entry, allow) => props.onDecideAll!(entry.conversationId, entry.card.batchId, allow))}
           proposals={props.proposals} history={props.history} attempted={attempted.current}
           execution={props.execution} onExecuteProposal={props.onExecuteProposal} onStopExecution={props.onStopExecution}
           onRequestProposal={props.onRequestProposal} onDecideProposal={props.onDecideProposal} onReadDecision={props.onReadDecision} />
@@ -486,7 +487,7 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
   </form>{settingsOpen && <AiSettingsDialog onClose={() => { setSettingsOpen(false); refresh?.(); modelMenu.anchor.current?.focus(); }} />}</>;
 }
 
-function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, commands, onDecideCommand, proposals, history,
+function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, commands, onDecideCommand, onDecideAll, proposals, history,
   attempted, execution, onExecuteProposal, onStopExecution, onRequestProposal, onDecideProposal, onReadDecision }:
   Pick<AiPanelProps, "proposals" | "history" | "execution" | "onExecuteProposal" | "onStopExecution" | "onRequestProposal" | "onDecideProposal" | "onReadDecision"> & {
     model: string;
@@ -499,6 +500,7 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     onInsertDraft: (text: string) => void;
     commands: readonly CommandEntry[];
     onDecideCommand?: (entry: CommandEntry, allow: boolean) => Promise<void>;
+    onDecideAll?: (entry: CommandEntry, allow: boolean) => Promise<void>;
     attempted: Set<string>;
   }) {
   const [request, setRequest] = useState<ProposalState>({ kind: "idle" });
@@ -525,10 +527,15 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
   for (const { proposal } of history ?? []) cards.set(proposal.id, proposal);
   for (const id of cards.keys()) if (!order.has(id)) order.set(id, nextSeq());
 
+  const batches = new Map<string, CommandEntry[]>();
+  for (const command of commands) {
+    const key = `${command.conversationId}:${command.card.batchId}`;
+    batches.set(key, [...batches.get(key) ?? [], command]);
+  }
   const timeline = [
     ...entries.map((entry) => ({ seq: entry.seq, entry, proposal: undefined, command: undefined })),
     ...[...cards.values()].map((proposal) => ({ seq: order.get(proposal.id)!, entry: undefined, proposal, command: undefined })),
-    ...commands.map((command) => ({ seq: command.seq, entry: undefined, proposal: undefined, command })),
+    ...[...batches.values()].map((command) => ({ seq: command[0].seq, entry: undefined, proposal: undefined, command })),
   ].sort((a, b) => a.seq - b.seq);
   // 전송 중인 사용자 메시지 뒤에 이번 턴의 명령 카드를 둔다.
   const pendingSeq = chat.kind === "sending" ? chat.seq : Infinity;
@@ -708,13 +715,15 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     </article>;
   }
 
-  async function decideCommand(command: CommandEntry, allow: boolean) {
-    if (!onDecideCommand || deciding.has(command.seq)) return;
-    const batch = commands.filter((entry) => entry.conversationId === command.conversationId && entry.card.status === "pending").map(({ seq }) => seq);
+  /** 한 항목 또는 묶음의 대기 항목 전체를 정한다. 정한 항목만 잠근다. */
+  async function decideCommand(command: CommandEntry, allow: boolean, all?: readonly CommandEntry[]) {
+    const decide = all ? onDecideAll : onDecideCommand;
+    if (!decide || deciding.has(command.seq)) return;
+    const batch = (all ?? [command]).filter((entry) => entry.card.status === "pending" && !deciding.has(entry.seq)).map(({ seq }) => seq);
     setDeciding((previous) => new Set([...previous, ...batch]));
     setCommandError("");
     try {
-      await onDecideCommand(command, allow);
+      await decide(command, allow);
     } catch (error) {
       if (!mounted.current) return;
       setCommandError(String(error));
@@ -755,7 +764,7 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
         </details>
       </> : <pre className="a01-command-text" data-field="command">{blockText(card.command)}</pre>}
       {card.status === "failed" && card.detail && <p className="a01-inline-alert" data-field="detail">{visibleText(card.detail)}</p>}
-      {card.status === "pending" && onDecideCommand && <div className="a01-card-actions">
+      {card.status === "pending" && card.verdict === "ask" && onDecideCommand && <div className="a01-card-actions">
         <button type="button" className="ui-button primary" disabled={busy} onClick={() => void decideCommand(command, true)}>
           <Play aria-hidden="true" />실행</button>
         <button type="button" className="ui-button" disabled={busy} onClick={() => void decideCommand(command, false)}>
@@ -768,8 +777,25 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     </article>;
   }
 
+  function commandBatch(batch: readonly CommandEntry[]) {
+    if (batch[0].card.count < 2) return commandCard(batch[0]);
+    const open = batch.some(({ seq, card }) => card.status === "pending" && card.verdict === "ask" && !deciding.has(seq));
+    return <section key={`b${batch[0].seq}`} className="a01-card a01-batch" data-kind="batch" aria-label="명령 묶음">
+      <header className="a01-card-head">
+        <span className="a01-card-command">명령 {batch[0].card.count}개</span>
+        {open && onDecideAll && <div className="a01-card-actions">
+          <button type="button" className="ui-button primary" onClick={() => void decideCommand(batch[0], true, batch)}>
+            <Play aria-hidden="true" />모두 실행</button>
+          <button type="button" className="ui-button" onClick={() => void decideCommand(batch[0], false, batch)}>
+            <X aria-hidden="true" />모두 거부</button>
+        </div>}
+      </header>
+      {batch.map(commandCard)}
+    </section>;
+  }
+
   function item({ entry, proposal, command }: (typeof timeline)[number]) {
-    if (command) return commandCard(command);
+    if (command) return commandBatch(command);
     if (proposal) return card(proposal);
     const message = entry!;
     return <div key={`m${message.seq}`} className="a01-msg" data-role={message.message.role} tabIndex={-1}

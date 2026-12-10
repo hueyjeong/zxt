@@ -19,6 +19,8 @@ export type CommandCard = Readonly<{
   title: string; explanation: string | null; steps: readonly CommandStep[] | null; risk: CommandRisk;
   /** 거짓이면 원격 셸 종류를 몰라 POSIX로 추정해 나눈 것이다. */
   shellKnown: boolean;
+  /** 같은 응답의 호출 묶음이다. `index`는 0부터다. `verdict`가 `auto`면 승인 없이 실행한다. */
+  batchId: string; index: number; count: number; verdict: "auto" | "ask";
 }>;
 export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string }
   | { kind: "screenRequest"; requestId: number } | ({ kind: "command" } & CommandCard);
@@ -107,6 +109,8 @@ export type AiPanelProps = Readonly<{
   onCancel?: (conversationId: number, requestId: number) => Promise<void>;
   onReset?: (conversationId: number) => Promise<void>;
   onDecideCommand?: (conversationId: number, callId: string, allow: boolean) => Promise<void>;
+  /** 묶음에서 아직 정하지 않은 항목 전체를 정한다. */
+  onDecideAll?: (conversationId: number, batchId: string, allow: boolean) => Promise<void>;
   onScreen?: (conversationId: number, requestId: number, screen: ScreenAttachment | null) => Promise<void>;
   onRequestProposal: (request: ProposalRequest, signal: AbortSignal) => Promise<Proposal>;
   onDecideProposal: (decision: ProposalDecision) => Promise<RecordedDecision>;
