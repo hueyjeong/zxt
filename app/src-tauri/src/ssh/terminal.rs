@@ -573,10 +573,33 @@ impl AuthTail {
     /// ssh는 인증 성공을 따로 알리지 않으므로, 마지막 출력 줄이 OpenSSH의 인증 거부
     /// (`계정@호스트: Permission denied (방식).`)이면 셸이 열리지 않은 것으로 본다.
     pub(crate) fn rejected(&self, delivered: bool, exit: u32) -> bool {
-        let last = self.0.split(|&b| b == b'\n').map(<[u8]>::trim_ascii).rfind(|line| !line.is_empty());
+        // ConPTY가 종료 뒤에 덧붙이는 커서·제목 시퀀스는 걷어 내고 마지막 비어 있지 않은 줄을 본다.
+        let text = without_escapes(&self.0);
+        let last = text.split(|&b| b == b'\n').map(<[u8]>::trim_ascii).rfind(|line| !line.is_empty());
         const DENIED: &[u8] = b": Permission denied (";
         delivered && exit == 255 && last.is_some_and(|line| line.windows(DENIED.len()).any(|part| part == DENIED))
     }
+}
+
+/// ESC로 시작하는 CSI(`ESC [ … 끝 글자`), OSC(`ESC ] … BEL 또는 ESC \`)와 그 밖의 두 글자 시퀀스를 지운다.
+fn without_escapes(bytes: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(bytes.len());
+    let mut rest = bytes.iter().copied();
+    while let Some(byte) = rest.next() {
+        if byte != 0x1b {
+            text.push(byte);
+            continue;
+        }
+        match rest.next() {
+            Some(b'[') => { rest.by_ref().find(|b| (0x40..=0x7e).contains(b)); }
+            Some(b']') => {
+                let mut previous = 0;
+                rest.by_ref().find(|&b| { let end = b == 0x07 || (previous == 0x1b && b == b'\\'); previous = b; end });
+            }
+            _ => (),
+        }
+    }
+    text
 }
 
 /// 탭이 열린 뒤 교환이 실패하면 사용자에게 금고 오류를 상태로 알린다.

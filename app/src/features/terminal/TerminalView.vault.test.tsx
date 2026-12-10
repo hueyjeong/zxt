@@ -44,6 +44,12 @@ function terminalIpc(open: LocalTerminalIpc["open"]): LocalTerminalIpc {
 const button = (label: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
 const texts = (role: string) => [...host.querySelectorAll(`[role="${role}"]`)].map(node => node.textContent);
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 const ITEM = "21eb36c3-234d-439d-9e1f-1d3cc5ba8125";
 
 async function rejectedTab(vaultItem?: string) {
@@ -81,4 +87,34 @@ it("인증 실패가 아닌 단절에는 금고 항목 기록이 있어도 버�
   });
   await act(async () => { receive({ kind: "exited", value: 255 }); });
   expect(button("금고에서 다시 가져오기")).toBeNull();
+});
+
+it("다시 가져오는 동안 버튼을 막고 취소하면 상태로 보인다", async () => {
+  settings.value = { profiles: { server: { vaultItem: ITEM } } };
+  let receive!: Parameters<LocalTerminalIpc["open"]>[1];
+  const open = vi.fn<LocalTerminalIpc["open"]>(async (_, next) => { receive = next; return "ssh-1"; });
+  const pending = deferred<boolean>();
+  const vaultReimport = vi.fn(() => pending.promise);
+  await act(async () => {
+    root.render(<TerminalView active focusRequested={false} label="SSH" targetId="server" ssh ipc={terminalIpc(open)} vaultReimport={vaultReimport} />);
+  });
+  await act(async () => { receive({ kind: "auth_rejected" }); });
+  await act(async () => { button("금고에서 다시 가져오기")!.click(); });
+  expect(button("금고에서 다시 가져오기")!.disabled).toBe(true);
+  expect(texts("status")).toContain("가져오는 중");
+  await act(async () => { button("금고에서 다시 가져오기")!.click(); });
+  expect(vaultReimport).toHaveBeenCalledTimes(1);
+  await act(async () => { pending.resolve(false); });
+  expect(texts("status")).toContain("가져오기 취소됨");
+  expect(button("금고에서 다시 가져오기")!.disabled).toBe(false);
+  expect(open).toHaveBeenCalledTimes(1);
+});
+
+it("같은 대상의 다른 탭에서 가져오면 인증에 실패한 이 탭도 다시 접속한다", async () => {
+  settings.value = { profiles: { server: { vaultItem: ITEM } } };
+  const { open } = await rejectedTab(ITEM);
+  await act(async () => { window.dispatchEvent(new CustomEvent("zxt-vault-reimported", { detail: "other" })); });
+  expect(open).toHaveBeenCalledTimes(1);
+  await act(async () => { window.dispatchEvent(new CustomEvent("zxt-vault-reimported", { detail: "server" })); });
+  expect(open).toHaveBeenCalledTimes(2);
 });

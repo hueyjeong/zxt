@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { RotateCcw, Vault } from "lucide-react";
 import { registerScreen, terminalLines } from "../ai/screen";
 import { rightClick, type TerminalClipboard } from "./rightClick";
-import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type { ElevationRequest } from "../elevation/elevation";
 import { SsoLoginAction, ssoExpired, useSsoLogin, type SsoLoginIpc } from "../ssm/ssoLogin";
 import { IconButton } from "../ui/controls";
@@ -39,6 +39,10 @@ export interface TerminalViewProps {
 }
 
 const reimportFromVault = (targetId: string) => invoke<boolean>("vault_reimport", { targetId });
+/** 금고에서 다시 가져와 저장한 대상 ID를 같은 창의 다른 탭에 알리는 이벤트다. */
+const VAULT_REIMPORTED = "zxt-vault-reimported";
+/** Rust `vault_ipc.rs`의 잠금 해제 창 취소 문구다. */
+const UNLOCK_CANCELLED = "잠금 해제 취소됨";
 
 function text(status: TerminalStatus) {
   switch (status.kind) {
@@ -70,7 +74,7 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
   const applyAppearance = useRef<((next: TerminalAppearance) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus>({ kind: "opening" });
   const [aiRunning, setAiRunning] = useState(false);
-  const [vaultError, setVaultError] = useState<string>();
+  const [vault, setVault] = useState<Readonly<{ busy?: true; status?: string; error?: string }>>({});
   const settings = useSettings();
   const statusListener = useRef(onStatus);
   useLayoutEffect(() => { statusListener.current = onStatus; }, [onStatus]);
@@ -224,18 +228,33 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
   const vaultItem = targetId === undefined ? undefined : section(section(settings, "profiles"), targetId).vaultItem;
   const rejected = status.kind === "disconnected" && status.code === "authRejected" && typeof vaultItem === "string" && !closing;
   const reimport = () => {
-    if (!targetId) return;
-    setVaultError(undefined);
-    vaultReimport(targetId).then(saved => { if (saved && !closingNow.current) reopen(); },
-      (error: unknown) => setVaultError(String(error)));
+    if (!targetId || vault.busy) return;
+    setVault({ busy: true, status: "가져오는 중" });
+    vaultReimport(targetId).then(saved => {
+      setVault(saved ? {} : { status: "가져오기 취소됨" });
+      // 같은 대상에서 인증에 실패한 탭은 모두 다시 접속한다.
+      if (saved) window.dispatchEvent(new CustomEvent(VAULT_REIMPORTED, { detail: targetId }));
+    }, (error: unknown) => {
+      const text = String(error);
+      setVault(text === UNLOCK_CANCELLED ? { status: text } : { error: text });
+    });
   };
+  useEffect(() => {
+    if (!rejected) return;
+    const onReimported = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === targetId && !closingNow.current) reopen();
+    };
+    window.addEventListener(VAULT_REIMPORTED, onReimported);
+    return () => window.removeEventListener(VAULT_REIMPORTED, onReimported);
+  });
   return (
     <section className="terminal-view" aria-label={label} hidden={!active}>
       <div className="terminal-screen" ref={host} data-screen-source="" inert={closing || status.kind !== "running"} />
       {(message || aiRunning || expired || (failed && reconnect)) && <div className="terminal-status">
         {message && <span role="status">{message}</span>}
-        {rejected && <IconButton icon={Vault} label="금고에서 다시 가져오기" small onClick={reimport} />}
-        {rejected && vaultError && <span role="alert">{vaultError}</span>}
+        {rejected && <IconButton icon={Vault} label="금고에서 다시 가져오기" small disabled={vault.busy} onClick={reimport} />}
+        {rejected && vault.status && <span role="status">{vault.status}</span>}
+        {rejected && vault.error && <span role="alert">{vault.error}</span>}
         {aiRunning && <span role="status">AI 실행 중</span>}
         {expired ? <SsoLoginAction login={ssoLogin} />
           : failed && reconnect && <IconButton icon={RotateCcw} label="다시 연결" small onClick={reopen} />}

@@ -381,6 +381,9 @@ fn saved_password_rejection_needs_delivery_exit_255_and_a_final_ssh_denial() {
     // 셸이 열린 뒤 끊김: 마지막 줄이 인증 거부가 아니다.
     let dropped = tail("deploy@dev.example.test: Permission denied (publickey,password).\r\n$ ls\r\nConnection to dev.example.test closed by remote host.\r\n");
     assert!(!dropped.rejected(true, 255));
+    // Windows ConPTY가 종료 뒤 덧붙이는 시퀀스가 있어도 거부 줄을 본다.
+    let conpty = tail("\x1b[31mdeploy@dev.example.test: Permission denied (password).\x1b[0m\r\n\x1b[?25h\r\n\x1b]0;C:\\Windows\\ssh.exe\x07\r\n");
+    assert!(conpty.rejected(true, 255));
     let shell_message = tail("bash: ./run: Permission denied\r\n");
     assert!(!shell_message.rejected(true, 255));
 }
