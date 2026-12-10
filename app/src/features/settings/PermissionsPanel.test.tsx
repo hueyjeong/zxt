@@ -39,6 +39,7 @@ afterEach(async () => {
 
 async function open() {
   HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+  HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) { this.open = false; };
   await loadSettings();
   await changed(file);
   const host = document.body.appendChild(document.createElement("div"));
@@ -47,7 +48,7 @@ async function open() {
   return host;
 }
 const rows = (host: HTMLElement, label: string) =>
-  [...host.querySelectorAll(`section[aria-label="${label}"] li`)].map(li => [...li.querySelectorAll("code, span")].map(e => e.textContent));
+  [...host.querySelectorAll(`section[aria-label="${label}"] li`)].map(li => [...li.querySelectorAll(":scope > code, :scope > span")].map(e => e.textContent));
 
 it("규칙을 패턴과 대상 이름으로 보이고 삭제하면 그 항목을 뺀 배열을 저장한다", async () => {
   const host = await open();
@@ -55,6 +56,10 @@ it("규칙을 패턴과 대상 이름으로 보이고 삭제하면 그 항목을
   expect(rows(host, "확인")).toEqual([]);
   expect(rows(host, "거부")).toEqual([["run:rm *", "gone"]]);
   await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="허용 규칙 run:git status 삭제"]')!.click());
+  expect(mocks.invoke).not.toHaveBeenCalledWith("settings_update", expect.anything());
+  const dialog = document.querySelector("dialog.delete-dialog")!;
+  expect(dialog.querySelector("h2")?.textContent).toBe("run:git status · 웹 서버");
+  await act(async () => [...dialog.querySelectorAll("button")].find(b => b.textContent === "삭제")!.click());
   expect(mocks.invoke).toHaveBeenCalledWith("settings_update", { patch: { permissions: { allow: [{ pattern: "run:ls *" }] } } });
   expect(rows(host, "허용")).toEqual([["run:ls *", "모든 대상"]]);
 });
@@ -68,4 +73,26 @@ it("실행 모드는 AI 패널과 같은 permissions.mode 값을 읽고 쓴다",
   expect(select.value).toBe("fullAuto");
   await act(async () => { select.value = "ask"; select.dispatchEvent(new Event("change", { bubbles: true })); });
   expect(mocks.invoke).toHaveBeenCalledWith("settings_update", { patch: { permissions: { mode: "ask" } } });
+});
+
+it("형식이 틀린 규칙과 배열이 아닌 값도 화면을 내리지 않고 형식 오류로 보이며 지울 수 있다", async () => {
+  file = { permissions: { allow: [null, "run:ls", { pattern: "ls" }, { pattern: 3 }, { pattern: "run: *" }, { pattern: "run:git *", target: 7 }], ask: "x" } };
+  const host = await open();
+  expect(rows(host, "허용")).toEqual([["null", "형식 오류"], ['"run:ls"', "형식 오류"], ["ls", "형식 오류"], ['{"pattern":3}', "형식 오류"],
+    ["run: *", "형식 오류"], ["run:git *", "모든 대상"]]);
+  expect(rows(host, "확인")).toEqual([]);
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="허용 규칙 null 삭제"]')!.click());
+  await act(async () => [...document.querySelectorAll<HTMLButtonElement>("dialog.delete-dialog button")].find(b => b.textContent === "삭제")!.click());
+  expect(mocks.invoke).toHaveBeenCalledWith("settings_update", { patch: { permissions: { allow: ["run:ls", { pattern: "ls" }, { pattern: 3 }, { pattern: "run: *" }, { pattern: "run:git *", target: 7 }] } } });
+  expect(rows(host, "허용")).toHaveLength(5);
+});
+
+it("탭이 열린 뒤 더해진 규칙이 보이고 접속 이름을 읽지 못하면 ID와 실패 상태를 보인다", async () => {
+  const base = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (command: string, args?: unknown) => command === "connections_load" ? Promise.reject("접속 파일 잠김") : base(command, args));
+  const host = await open();
+  await changed({ permissions: { allow: [{ pattern: "run:git status", target: "t1" }], ask: [{ pattern: "run:df -h" }] } });
+  expect(rows(host, "허용")).toEqual([["run:git status", "t1"]]);
+  expect(rows(host, "확인")).toEqual([["run:df -h", "모든 대상"]]);
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("접속 이름 읽기 실패: 접속 파일 잠김");
 });
