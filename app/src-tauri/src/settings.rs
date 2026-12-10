@@ -91,6 +91,15 @@ pub(crate) fn update(home: &Path, patch: Settings) -> Result<Loaded, String> {
     Ok(loaded)
 }
 
+/// 잠금 안에서 읽고 고쳐 쓴다. 읽은 값에 더하는 갱신(배열 추가 등)이 동시 쓰기에 지워지지 않는다.
+pub(crate) fn edit(home: &Path, change: impl FnOnce(&mut Settings)) -> Result<Loaded, String> {
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut loaded = read(home)?;
+    change(&mut loaded.settings);
+    write(home, &loaded.settings).map_err(file_error)?;
+    Ok(loaded)
+}
+
 // 파일 읽기·쓰기는 비동기 작업 스레드를 막지 않게 블로킹 스레드에서 한다.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(work).await.map_err(|error| error.to_string())?

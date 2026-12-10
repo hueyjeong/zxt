@@ -43,7 +43,10 @@ struct Fake {
 }
 
 impl Host for Fake {
-    async fn permissions(&self) -> Permissions { modes(self.mode) }
+    /// 첫 실행 뒤에는 `later` 설정을 돌려준다(대기 중 설정 변경).
+    async fn permissions(&self) -> Permissions {
+        match &self.later { Some(later) if !self.runs.lock().unwrap().is_empty() => later.clone(), _ => modes(self.mode) }
+    }
     fn policy(&self) -> (bool, u64) { (self.blocked, 1) }
     async fn targets(&self) -> Result<Vec<Target>> {
         let revision = if self.drifting { self.reads.fetch_add(1, Ordering::SeqCst) + 1 } else { 1 };
@@ -76,7 +79,7 @@ impl Host for Fake {
                     // 앱의 다시 판정 갈래와 같다.
                     if let Some(later) = &self.later && judge(later) != Verdict::Ask {
                         pending.withdraw(call);
-                        return if judge(later) == Verdict::Allow { Decision::Run } else { Decision::Deny };
+                        return tools::settled(judge(later), None);
                     }
                     if !self.hold { pending.set(Some(call), self.allow); }
                     receiver
@@ -84,6 +87,9 @@ impl Host for Fake {
             }
         };
         decision(receiver.await.unwrap_or(false))
+    }
+    fn settle(&self, call: &str) -> Option<bool> {
+        self.pending.lock().unwrap().as_mut().and_then(|pending| pending.settle(call))
     }
     fn close(&self) {
         *self.pending.lock().unwrap() = None;
@@ -326,6 +332,28 @@ fn verdicts_come_from_settings_at_decision_time_and_bulk_decisions_skip_danger()
     assert!(r.rule(1, &allow("2", Scope::All)).is_err());
     assert!(AllowRule::deserialize(json!({"conversationId": 2, "callId": "1", "scope": "all", "pattern": "run:rm *"})).is_err());
     assert!(handles("ai_agent_allow"));
+}
+
+#[test]
+fn a_recorded_rejection_beats_a_later_allow_and_a_deny_rule_while_waiting_skips_the_call() {
+    // 2번을 미리 거부한 뒤 1번을 처리하는 사이 전체 자동으로 바뀌어도 2번은 실행하지 않는다.
+    let parts = [call("run_command", "a", command("local", "touch a")), call("run_command", "b", command("local", "touch b")),
+        call("run_command", "c", command("local", "touch c"))];
+    let host = Fake { allow: true, answers: std::collections::HashMap::from([("2", false)]), later: Some(modes("fullAuto")), ..Fake::default() };
+    let (texts, events) = results(&host, &parts, None, 128_000);
+    assert_eq!(*host.runs.lock().unwrap(), ["touch a"]);
+    assert_eq!(texts[1], "사용자가 2번째 명령부터 거부했습니다");
+    assert!(events.iter().any(|e| matches!(e, Event::Command { call_id, status: "rejected", .. } if call_id == "2")));
+    // 대기 중 거부 규칙이 생기면 그 호출은 정책 거부로 건너뛰고 나머지를 멈춘다.
+    let deny = Permissions::load(json!({"permissions": {"deny": [{"pattern": "run:touch *"}]}}).as_object().unwrap());
+    let host = Fake { later: Some(deny), hold: true, ..Fake::default() };
+    let (texts, events) = results(&host, &parts[..2], None, 128_000);
+    assert!(host.runs.lock().unwrap().is_empty());
+    assert_eq!(texts[0], "실행 안 함(정책 거부)");
+    assert!(events.iter().any(|e| matches!(e, Event::Command { call_id, status: "skipped", detail: Some(detail), .. } if call_id == "1" && detail == "정책 거부")));
+    assert_eq!(tools::settled(Verdict::Allow, Some(false)), tools::Decision::Reject);
+    assert_eq!(tools::settled(Verdict::Deny, Some(true)), tools::Decision::Deny);
+    assert_eq!(tools::settled(Verdict::Allow, None), tools::Decision::Run);
 }
 
 #[test]

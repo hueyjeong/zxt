@@ -16,6 +16,8 @@ let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+  HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) { this.open = false; };
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
@@ -24,14 +26,14 @@ afterEach(() => { act(() => root.unmount()); host.remove(); });
 
 function setup() {
   const store = {
-    list: vi.fn<ConversationStore["list"]>().mockResolvedValue([{ id: ID, title: "디스크", updated: 1_700_000_000_000 }]),
+    list: vi.fn<ConversationStore["list"]>().mockResolvedValue([{ id: ID, title: "디스크", model: "gpt-x", updated: 1_700_000_000_000 }]),
     open: vi.fn<ConversationStore["open"]>().mockResolvedValue(saved),
     remove: vi.fn<ConversationStore["remove"]>().mockResolvedValue(),
   };
   const props: AiPanelProps = {
     models: ["local:latest"], targets: [], proposals: [], conversations: store,
     onSendChat: vi.fn<AiPanelProps["onSendChat"]>().mockResolvedValue({ kind: "reply", content: "응답" }),
-    onRequestProposal: vi.fn(), onDecideProposal: vi.fn(), onReset: vi.fn<NonNullable<AiPanelProps["onReset"]>>().mockResolvedValue(),
+    onRequestProposal: vi.fn(), onDecideProposal: vi.fn(), onCompact: vi.fn<NonNullable<AiPanelProps["onCompact"]>>().mockResolvedValue(), onReset: vi.fn<NonNullable<AiPanelProps["onReset"]>>().mockResolvedValue(),
   };
   return { store, props };
 }
@@ -61,13 +63,55 @@ it("새 대화는 이전 대화를 남기고 다른 UUID로 보내며 현재 대
   await act(async () => { button("새 대화")!.click(); });
   expect(store.remove).not.toHaveBeenCalled();
   await act(async () => { button("대화 목록")!.click(); });
-  const item = [...document.querySelectorAll('[role="menuitem"]')].find((e) => e.textContent?.startsWith("디스크 · "));
+  const item = [...document.querySelectorAll('[role="menuitem"]')].find((e) => e.textContent?.startsWith("디스크 · gpt-x · "));
   expect(item).toBeDefined();
   await act(async () => { (item as HTMLButtonElement).click(); });
   expect(store.open).toHaveBeenCalledTimes(2);
   await act(async () => { button("대화 목록")!.click(); });
   const remove = [...document.querySelectorAll('[role="menuitem"]')].find((e) => e.textContent === "현재 대화 삭제") as HTMLButtonElement;
   await act(async () => { remove.click(); });
+  expect(store.remove).not.toHaveBeenCalled();
+  const dialog = document.querySelector("dialog")!;
+  expect(dialog.querySelector("h2")?.textContent).toBe("디스크");
+  await act(async () => { [...dialog.querySelectorAll("button")].find((e) => e.textContent === "삭제")!.click(); });
   expect(store.remove).toHaveBeenCalledWith(ID);
   expect(host.textContent).not.toContain("디스크 확인해 줘");
+});
+
+async function type(text: string) {
+  const input = host.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+it("다시 연 대화의 압축 요청도 그 대화를 이어 간다", async () => {
+  const { props } = setup();
+  await act(async () => { root.render(<AiPanel {...props} />); });
+  await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label^="컨텍스트"]')!.click(); });
+  await act(async () => { button("확인")!.click(); });
+  expect(vi.mocked(props.onCompact!).mock.calls[0][0]).toMatchObject({ resume: ID });
+});
+
+it("목록을 읽는 사이 사용자가 보낸 대화는 자동 열기로 지우지 않는다", async () => {
+  const { store, props } = setup();
+  let resolve!: (list: Awaited<ReturnType<ConversationStore["list"]>>) => void;
+  store.list.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+  await act(async () => { root.render(<AiPanel {...props} />); });
+  await type("먼저 보낸 질문");
+  await act(async () => { button("전송")!.click(); });
+  await act(async () => { resolve([{ id: ID, title: "디스크", model: "m", updated: 1 }]); });
+  expect(store.open).not.toHaveBeenCalled();
+  expect(host.textContent).toContain("먼저 보낸 질문");
+});
+
+it("대화 저장 실패를 알림 줄에 보이고 대화는 계속된다", async () => {
+  const { props } = setup();
+  vi.mocked(props.onSendChat).mockImplementation(async (_, onEvent) => { onEvent({ kind: "saveFailed", message: "디스크 가득 참" }); return { kind: "reply", content: "응답" }; });
+  await act(async () => { root.render(<AiPanel {...props} />); });
+  await type("질문");
+  await act(async () => { button("전송")!.click(); });
+  expect(host.textContent).toContain("대화 저장 실패: 디스크 가득 참");
+  expect(host.textContent).toContain("응답");
 });

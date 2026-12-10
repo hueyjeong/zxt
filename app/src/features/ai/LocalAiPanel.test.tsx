@@ -227,6 +227,12 @@ it("실행 모드는 설정의 permissions.mode를 보이고 고른 모드를 �
   const items = await openMenu(chip("실행 모드"));
   await act(async () => { items.find((item) => item.textContent === "전체 자동")!.click(); });
   expect(updateSettings).toHaveBeenCalledWith({ permissions: { mode: "fullAuto" } });
+  // 저장에 실패하면 칩은 이전 모드 그대로이고 실제 오류를 보인다.
+  updateSettings.mockRejectedValueOnce("설정 파일: 쓰기 거부");
+  const again = await openMenu(chip("실행 모드"));
+  await act(async () => { again.find((item) => item.textContent === "확인")!.click(); });
+  expect(chip("실행 모드")?.textContent).toBe("읽기 자동");
+  expect(host.textContent).toContain("설정 파일: 쓰기 거부");
   settings.current = {};
 });
 

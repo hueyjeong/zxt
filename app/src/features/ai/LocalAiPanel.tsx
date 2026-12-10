@@ -27,7 +27,6 @@ const conversations: NonNullable<AiPanelProps["conversations"]> = {
 const decideCommand: NonNullable<AiPanelProps["onDecideCommand"]> = (conversationId, callId, allow) => invoke("ai_agent_decide", { conversationId, callId, allow });
 const decideAll: NonNullable<AiPanelProps["onDecideAll"]> = (conversationId, batchId, callIds, allow) => invoke("ai_agent_decide_all", { conversationId, batchId, callIds, allow });
 const allowAlways: NonNullable<AiPanelProps["onAllowAlways"]> = (conversationId, callId, scope) => invoke("ai_agent_allow", { conversationId, callId, scope });
-const setMode = (mode: PermissionMode) => void updateSettings({ permissions: { mode } }).catch(() => {});
 const screen: NonNullable<AiPanelProps["onScreen"]> = (conversationId, requestId, screen) => invoke("ai_agent_screen", { conversationId, requestId, screen });
 
 let nextRequestId = 0;
@@ -51,6 +50,8 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
   const [defaultModel, setDefaultModel] = useState<string>();
   const [retiredConversationId, setRetiredConversationId] = useState<number>();
   const [settingsError, setSettingsError] = useState("");
+  // 저장에 실패하면 칩은 설정 값(이전 모드)을 그대로 보이고 실제 오류를 표시한다.
+  const setMode = (mode: PermissionMode) => void updateSettings({ permissions: { mode } }).then(() => setSettingsError(""), (error) => setSettingsError(String(error)));
   const [history, setHistory] = useState<readonly DecisionRecord[]>([]);
   const [policyVersion, setPolicyVersion] = useState(0);
   const historyRequest = useRef(0);

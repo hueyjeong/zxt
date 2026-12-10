@@ -9,6 +9,7 @@ import { IconButton, type MenuItem } from "../ui/controls";
 import { useContextMenu } from "../ui/useContextMenu";
 import { AnchoredMenu, useAnchoredMenu } from "./AnchoredMenu";
 import { AiSettingsDialog } from "./AiSettingsDialog";
+import { DeleteDialog } from "../connections/DeleteDialog";
 import { ModelPicker, type PickerModel } from "./ModelPicker";
 import { ContextRing } from "./ContextRing";
 import { refersToScreen } from "./screen";
@@ -150,6 +151,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   const saved = useRef<string>(crypto.randomUUID());
   const [savedList, setSavedList] = useState<readonly ConversationSummary[]>([]);
   const historyMenu = useAnchoredMenu<HTMLButtonElement>();
+  const [deleting, setDeleting] = useState(false);
   useEffect(() => () => {
     active.current = latest.current = null;
     if (conversation.current) void reset?.(++nextAgentId).catch(() => {});
@@ -184,7 +186,8 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
           if (index < 0) return latest.current === request ? [...previous, { seq: ++sequence.current, conversationId: request.conversationId, card }] : previous;
           return previous.map((entry, i) => i === index ? { ...entry, card } : entry);
         });
-      } else setNotice(`compact 실패: ${event.message}`);
+      } else if (event.kind === "saveFailed") setNotice(`대화 저장 실패: ${event.message}`);
+      else setNotice(`compact 실패: ${event.message}`);
     };
   }
 
@@ -192,7 +195,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
     if (active.current || !props.onCompact) return;
     const request = begin();
     setCompacting(true);
-    try { await props.onCompact(request, events(request)); }
+    try { await props.onCompact({ ...request, ...(store && { resume: saved.current }) }, events(request)); }
     catch (error) { if (active.current === request) setNotice(`compact 실패: ${String(error)}`); }
     finally { if (active.current === request) { active.current = null; setCompacting(false); } }
   }
@@ -270,13 +273,14 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   }
 
   async function deleteSaved() {
-    if (!store) return;
-    try { await store.remove(saved.current); newChat(); await refreshSaved(); }
-    catch (error) { setNotice(String(error)); }
+    await store!.remove(saved.current);
+    newChat();
+    await refreshSaved();
   }
 
   useEffect(() => {
-    void refreshSaved()?.then((list) => { if (list[0]) void openSaved(list[0].id); });
+    // 목록을 읽는 사이 사용자가 보냈거나 대화를 골랐으면 열지 않는다.
+    void refreshSaved()?.then((list) => { if (list[0] && !conversation.current) void openSaved(list[0].id); });
     // 앱을 켤 때 한 번만 마지막 대화를 연다.
   }, []);
 
@@ -313,11 +317,11 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   }
   const savedItems: MenuItem[] = [
     ...savedList.map((item) => ({
-      label: `${item.title || "제목 없음"} · ${new Date(item.updated).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}`,
+      label: `${item.title || "제목 없음"} · ${item.model ? `${item.model} · ` : ""}${new Date(item.updated).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}`,
       icon: item.id === saved.current ? Check : undefined, disabled: chat.kind === "sending" || compacting, onSelect: () => void openSaved(item.id),
     })),
     ...(savedList.length ? [{ kind: "separator" as const }] : []),
-    { label: "현재 대화 삭제", icon: X, disabled: !canReset || !savedList.some((item) => item.id === saved.current), onSelect: () => void deleteSaved() },
+    { label: "현재 대화 삭제", icon: X, disabled: !canReset || !savedList.some((item) => item.id === saved.current), onSelect: () => setDeleting(true) },
   ];
   const moreItems: MenuItem[] = [
     { kind: "label", label: "조회 승인 정책" },
@@ -337,6 +341,8 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
             aria-haspopup="menu" aria-expanded={historyMenu.open} onClick={() => { if (!historyMenu.open) void refreshSaved(); historyMenu.toggle(); }}
             onKeyDown={menuKeys(historyMenu.show)}><History aria-hidden="true" /></button>}
           {historyMenu.open && <AnchoredMenu anchor={historyMenu.anchor} align="end" items={savedItems} label="대화 목록" onClose={historyMenu.close} />}
+          {deleting && <DeleteDialog name={savedList.find((item) => item.id === saved.current)?.title || "제목 없음"} onDelete={deleteSaved}
+            onClose={() => setDeleting(false)} />}
           {props.onOpenCliReview && <IconButton icon={Inbox} label="CLI 제안 가져오기" disabled={!target}
             onClick={props.onOpenCliReview} />}
           {props.onRefresh && <IconButton icon={RefreshCw} label="모델 및 대상 새로고침" onClick={props.onRefresh} />}

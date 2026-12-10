@@ -187,16 +187,21 @@ pub(super) fn split(command: &str, shell: Shell) -> Result<Vec<Segment>, Unparsa
 }
 
 /// 위험 목록(계획 W9a)에 걸리는 조각이면 참이다. 명령 이름을 정할 수 없으면 위험이다.
+/// 명령 이름의 위치다. 앞에 붙은 리다이렉션과 그 대상을 건너뛴다. `2>&1`처럼 대상이 붙은 단어는 하나만 건너뛴다.
+fn head(words: &[String]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let operator = words.get(at)?.trim_start_matches(|c: char| c.is_ascii_digit());
+        if !(operator.starts_with(['<', '>']) || operator.starts_with("&>")) { return Some(at); }
+        at += if operator.chars().all(|c| matches!(c, '<' | '>' | '&' | '|')) { 2 } else { 1 };
+    }
+}
+
 pub(super) fn risky(segment: &Segment, shell: Shell) -> bool {
     if shell == Shell::PowerShell { return risky_powershell(&segment.words); }
-    let mut words = segment.words.iter().map(String::as_str);
-    // 앞에 붙은 리다이렉션과 그 대상을 건너뛴다. `2>&1`처럼 대상이 붙은 단어는 하나만 건너뛴다.
-    let name = loop {
-        let Some(word) = words.next() else { return false };
-        let operator = word.trim_start_matches(|c: char| c.is_ascii_digit());
-        if !(operator.starts_with(['<', '>']) || operator.starts_with("&>")) { break word; }
-        if operator.chars().all(|c| matches!(c, '<' | '>' | '&' | '|')) { words.next(); }
-    };
+    let Some(at) = head(&segment.words) else { return false };
+    let name = segment.words[at].as_str();
+    let words = segment.words[at + 1..].iter().map(String::as_str);
     // 대입 접두(`LD_PRELOAD=… ls`)와 확장으로 바뀌는 이름은 실제 명령을 알 수 없다.
     if name != "[" && name.contains(['=', '$', '{', '*', '?', '[']) { return true; }
     let name = name.rsplit('/').next().unwrap_or(name);
@@ -258,9 +263,14 @@ impl Rule {
         (!tokens.is_empty()).then_some(Self { tokens, rest, target })
     }
 
+    /// 명령 이름은 위험 판정과 같은 방식으로 정규화해 비교한다(`/bin/rm`, `& Remove-Item`, `kubectl.exe`, `2>x rm`).
     fn matches(&self, words: &[String], target: &str, shell: Shell) -> bool {
-        (self.target == "*" || self.target == target) && words.len() >= self.tokens.len() && (self.rest || words.len() == self.tokens.len())
-            && self.tokens.iter().zip(words).all(|(token, word)| if shell == Shell::PowerShell { token.eq_ignore_ascii_case(word) } else { token == word })
+        let Some((at, first)) = command(words, shell) else { return false };
+        let words = &words[at + 1..];
+        let (head, tokens) = self.tokens.split_first().expect("빈 규칙은 parse가 거른다");
+        (self.target == "*" || self.target == target) && name(head, shell) == first
+            && words.len() >= tokens.len() && (self.rest || words.len() == tokens.len())
+            && tokens.iter().zip(words).all(|(token, word)| if shell == Shell::PowerShell { token.eq_ignore_ascii_case(word) } else { token == word })
     }
 }
 
@@ -288,6 +298,14 @@ impl Permissions {
         Self { mode, allow: rules("allow"), ask: rules("ask"), deny: rules("deny"), shells }
     }
 
+    /// 설정 파일을 읽기만 한다. 손상 파일을 옮기는 `settings::load`와 달리 파일을 고치지 않고, 읽거나 파싱하지 못하면 확인 모드다.
+    pub(super) fn read(path: &std::path::Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str::<Map<String, Value>>(text.trim_start_matches('\u{feff}')).map_or_else(|_| Self::default(), |settings| Self::load(&settings)),
+            Err(_) => Self::default(),
+        }
+    }
+
     /// 원격 대상에 설정된 셸이다.
     pub(super) fn shell(&self, target: &str) -> Option<Shell> {
         self.shells.iter().find(|(id, _)| id == target).map(|(_, shell)| *shell)
@@ -298,10 +316,22 @@ impl Permissions {
 pub(super) enum Verdict { Allow, Ask, Deny }
 
 /// 뒤의 명령이나 코드를 실행하는 명령이다. 자동 실행과 **항상 허용**에서 뺀다.
-const LAUNCHERS: &[&str] = &["sudo", "doas", "su", "env", "command", "exec", "xargs", "nohup", "time", "timeout", "nice", "ionice",
-    "noglob", "repeat", "nocorrect", "eval", "ssh", "watch", "strace", "chroot", "setsid", "stdbuf", "flock", "parallel", "busybox",
+/// 모든 모드에서 묻는다. 위험 목록은 첫 명령 이름만 보므로 래퍼 뒤의 명령이나 코드 인자는 판정할 수 없다.
+const LAUNCHERS: &[&str] = &["sudo", "doas", "su", "runuser", "env", "command", "builtin", "exec", "xargs", "nohup", "time", "timeout",
+    "nice", "ionice", "noglob", "repeat", "nocorrect", "eval", "source", ".", "ssh", "watch", "strace", "chroot", "unshare", "nsenter",
+    "setsid", "stdbuf", "unbuffer", "flock", "parallel", "busybox", "script", "taskset", "chrt",
     "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python2", "python3", "node", "deno", "bun", "perl", "ruby", "php", "lua",
-    "pwsh", "powershell", "cmd", "awk", "gawk", "osascript", "&", ".", "iex", "invoke-expression", "invoke-command", "start-process"];
+    "tclsh", "expect", "awk", "gawk", "mawk", "nawk", "sed", "osascript",
+    "pwsh", "powershell", "cmd", "wsl", "wscript", "cscript", "mshta", "rundll32", "&", "iex", "invoke-expression", "invoke-command", "start-process"];
+
+/// 하위 명령으로 동작이 갈리는 명령이다. **항상 허용** 제안은 하위 명령까지 있어야 낸다.
+const SUBCOMMANDS: &[&str] = &["git", "kubectl", "docker", "podman", "systemctl", "aws", "gcloud", "az", "npm", "pnpm", "yarn", "cargo",
+    "helm", "terraform", "brew", "apt", "apt-get", "dnf", "yum", "pip", "pip3", "go", "dotnet", "gh", "journalctl", "service"];
+
+/// 비밀 경로 구간의 예다. 글로브 인자가 이 중 하나와 일치할 수 있으면 비밀 읽기로 본다.
+const SECRET_SAMPLES: &[&str] = &[".aws", ".ssh", ".gnupg", ".netrc", "credentials", ".env", ".env.local", "id_rsa", "id_ed25519", "id_ecdsa",
+    "a.pem", "a.key", ".kube", ".git-credentials", ".docker", ".npmrc", ".pypirc", ".vault-token", ".bash_history", ".zsh_history", ".history",
+    "consolehost_history.txt", "environ", "cmdline"];
 
 /// 읽기 자동 표: 명령, 허용 하위 명령(비면 제한 없음), 금지 옵션이다.
 const READ: &[(&str, &[&str], &[&str])] = &[
@@ -311,9 +341,8 @@ const READ: &[(&str, &[&str], &[&str])] = &[
     ("which", &[], &[]), ("echo", &[], &[]), ("nproc", &[], &[]), ("lsblk", &[], &[]), ("lscpu", &[], &[]), ("ss", &[], &[]),
     ("netstat", &[], &[]), ("date", &[], &["-s", "--set"]), ("dmesg", &[], &["-c", "-C", "--clear", "-D", "-E", "-n"]),
     ("find", &[], &["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"]),
-    ("git", &["status", "log", "diff", "show", "rev-parse", "ls-files", "blame"], &["--output"]),
     ("systemctl", &["status", "is-active", "is-enabled", "list-units", "list-unit-files", "show"], &[]),
-    ("docker", &["ps", "images", "logs", "inspect", "version", "info"], &["-f", "--follow"]),
+    ("docker", &["ps", "images", "logs", "version", "info"], &["-f", "--follow"]),
     ("kubectl", &["get", "describe", "logs", "version", "top", "explain", "api-resources"], &["-w", "--watch", "-f", "--follow"]),
     ("journalctl", &[], &["-f", "--follow", "--vacuum-size", "--vacuum-time", "--vacuum-files", "--rotate", "--flush", "--sync",
         "--relinquish-var", "--smart-relinquish-var", "--setup-keys", "--update-catalog"]),
@@ -327,63 +356,146 @@ fn name(word: &str, shell: Shell) -> String {
     if shell == Shell::PowerShell { let name = name.to_ascii_lowercase(); name.strip_suffix(".exe").map_or(name.clone(), str::to_owned) } else { name.to_owned() }
 }
 
+/// 명령 위치와 정규화한 이름이다. 앞 리다이렉션과 PowerShell 호출 연산자(`&`, `.`)를 건너뛴다.
+fn command(words: &[String], shell: Shell) -> Option<(usize, String)> {
+    let mut at = head(words)?;
+    if shell == Shell::PowerShell {
+        while matches!(words.get(at)?.as_str(), "&" | ".") { at += 1; }
+        return Some((at, name(words[at].trim_start_matches('&'), shell)));
+    }
+    Some((at, name(&words[at], shell)))
+}
+
+/// 위험 판정이다. 원격 대상은 적힌 셸이 틀릴 수 있어 POSIX와 PowerShell 목록을 모두 본다.
+pub(super) fn dangerous(segment: &Segment, shell: Shell, remote: bool) -> bool {
+    risky(segment, shell) || (remote && risky(segment, if shell == Shell::Posix { Shell::PowerShell } else { Shell::Posix }))
+}
+
 fn launcher(segment: &Segment, shell: Shell) -> bool {
-    let name = name(&segment.words[0], shell);
+    let Some(at) = head(&segment.words) else { return false };
+    let name = name(&segment.words[at], shell);
     LAUNCHERS.contains(&name.as_str()) || name.starts_with("python")
+}
+
+/// 셸 글로브 `*`·`?`·`[…]`가 `name`과 일치할 수 있으면 참이다.
+fn glob(pattern: &[char], name: &[char]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some(('*', rest)) => (0..=name.len()).any(|i| glob(rest, &name[i..])),
+        Some(('?', rest)) => !name.is_empty() && glob(rest, &name[1..]),
+        Some(('[', rest)) if rest.iter().skip(1).any(|&c| c == ']') => {
+            let end = 1 + rest.iter().skip(1).position(|&c| c == ']').unwrap_or_default();
+            let Some((&c, tail)) = name.split_first() else { return false };
+            let (negate, class) = match rest[..end].split_first() { Some(('!' | '^', class)) => (true, class), _ => (false, &rest[..end]) };
+            let hit = class.contains(&c) || class.windows(3).any(|w| w[1] == '-' && w[0] <= c && c <= w[2]);
+            hit != negate && glob(&rest[end + 1..], tail)
+        }
+        Some((c, rest)) => name.first() == Some(c) && glob(rest, &name[1..]),
+    }
+}
+
+fn secret_part(part: &str, shell: Shell) -> bool {
+    if part.contains(['*', '?', '[']) {
+        let pattern: Vec<char> = part.chars().collect();
+        // POSIX 글로브는 점으로 시작하는 이름을 점을 직접 쓴 패턴만 찾는다.
+        return SECRET_SAMPLES.iter().any(|sample| (shell == Shell::PowerShell || !sample.starts_with('.') || part.starts_with('.'))
+            && glob(&pattern, &sample.chars().collect::<Vec<_>>()));
+    }
+    SECRET_SAMPLES.contains(&part) || part.starts_with(".env") || part.starts_with("id_") || part.ends_with(".pem") || part.ends_with(".key")
+        || part.ends_with("_history")
+}
+
+/// 홈, 루트, 설정 디렉터리처럼 비밀 경로를 품은 상위 디렉터리다.
+fn home_like(word: &str) -> bool {
+    let word = word.trim_end_matches('/');
+    let parts: Vec<&str> = word.split('/').collect();
+    matches!(word, "" | "~" | "$home" | "${home}" | "$env:userprofile" | "%userprofile%" | "/home" | "/root" | "/users" | "c:" | "c:/users")
+        || (parts.len() == 3 && matches!(parts[..2], ["", "home"] | ["", "users"] | ["c:", "users"]))
+        || matches!(parts.last(), Some(&(".config" | ".local")))
 }
 
 /// 출력이 모델과 대화로 가므로 환경 변수와 비밀 경로를 읽는 형태는 모든 모드에서 묻는다.
 fn secret(segment: &Segment, shell: Shell) -> bool {
-    matches!(name(&segment.words[0], shell).as_str(), "env" | "printenv" | "set" | "export" | "declare" | "compgen")
-        || segment.words.iter().any(|word| {
-            let word = word.to_ascii_lowercase().replace('\\', "/");
-            word.contains("env:") || word.contains(".kube/config") || word.split('/').any(|part| matches!(part, ".aws" | ".ssh" | ".gnupg" | ".netrc" | "credentials")
-                || part.starts_with(".env") || part.starts_with("id_") || part.ends_with(".pem") || part.ends_with(".key"))
+    let Some(at) = head(&segment.words) else { return false };
+    let command = name(&segment.words[at], shell);
+    let args: Vec<String> = segment.words[at + 1..].iter().map(|word| word.to_ascii_lowercase().replace('\\', "/")).collect();
+    let short = |flags: &[char]| args.iter().any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains(flags));
+    let recursive = match command.as_str() {
+        "grep" | "egrep" | "fgrep" => short(&['r']) || args.iter().any(|word| word.starts_with("--recursive") || word.starts_with("--dereference-recursive")),
+        "rg" | "ag" | "ack" | "find" | "tree" => true,
+        _ => false,
+    };
+    matches!(command.as_str(), "env" | "printenv" | "set" | "export" | "declare" | "compgen")
+        // BSD 형식 `ps e`는 환경 변수를 찍는다.
+        || (command == "ps" && segment.words[at + 1..].iter().any(|word| (word.contains('e') && word.chars().all(|c| "aAcCeEfghjlLmMnNOpPrsSTuUvwWxXZ".contains(c)))
+            || (word.starts_with('-') && word.contains('E'))))
+        || (command == "kubectl" && args.iter().any(|word| word.contains("secret")))
+        || (recursive && args.iter().any(|word| home_like(word)))
+        // 앞에 붙은 리다이렉션 대상(`<~/.aws/credentials cat`)까지 모든 단어를 본다.
+        || segment.words.iter().map(|word| word.to_ascii_lowercase().replace('\\', "/")).any(|word| {
+            word.contains("env:") || word.contains(".kube/config") || word.contains(".config/gh") || word.split('/').any(|part| secret_part(part, shell))
         })
 }
 
 fn read_only(segment: &Segment, shell: Shell) -> bool {
     let words = &segment.words;
     if shell == Shell::PowerShell {
-        return READ_POWERSHELL.contains(&words[0].to_ascii_lowercase().as_str()) && !words.iter().any(|word| word.eq_ignore_ascii_case("-wait"));
+        // UNC·공급자 경로는 원격 호스트에 Windows 인증을 보낸다.
+        return READ_POWERSHELL.contains(&words[0].to_ascii_lowercase().as_str())
+            && !words.iter().any(|word| word.eq_ignore_ascii_case("-wait") || word.contains("\\\\") || word.contains("//") || word.contains("::"));
     }
     let Some((_, subcommands, forbidden)) = READ.iter().find(|(name, ..)| *name == words[0]) else { return false };
-    (subcommands.is_empty() || words.get(1).is_some_and(|sub| subcommands.contains(&sub.as_str())))
-        && !words[1..].iter().any(|word| forbidden.iter().any(|option| word == option || word.starts_with(&format!("{option}="))))
+    // 한 글자 옵션은 묶음(`-us`) 안의 글자까지, 긴 옵션은 약어(`--vacuum-t`)까지 본다.
+    let banned = |word: &str| forbidden.iter().any(|option| {
+        let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
+        flag == *option
+            || (option.len() == 2 && word.starts_with('-') && !word.starts_with("--") && word[1..].contains(&option[1..]))
+            || (flag.len() > 2 && flag.starts_with("--") && option.starts_with(flag))
+    });
+    (subcommands.is_empty() || words.get(1).is_some_and(|sub| subcommands.contains(&sub.as_str()))) && !words[1..].iter().any(|word| banned(word))
 }
 
-/// 판정 순서: `deny` 규칙 > `ask` 규칙 > 분해 불가·셸 미확인·위험·비밀 읽기 > 전체 자동 > 단일 명령의 읽기 표·`allow` 규칙.
-/// 읽기 표와 `allow` 규칙은 연산자·리다이렉션·변수 확장이 없고 래퍼·인터프리터로 시작하지 않는 단일 명령에만 적용한다.
-pub(super) fn classify(command: &str, segments: Option<&[Segment]>, permissions: &Permissions, target: &str, shell: Shell, shell_known: bool) -> Verdict {
+/// 판정 순서: `deny` 규칙 > `ask` 규칙 > 분해 불가·셸 미확인·위험·비밀 읽기·래퍼·인터프리터 > 전체 자동 > 단일 명령의 읽기 표·`allow` 규칙.
+/// 읽기 표와 `allow` 규칙은 연산자·리다이렉션·변수 확장이 없는 단일 명령에만 적용한다.
+/// `remote`는 로컬이 아닌 대상이다. 적힌 셸이 실제와 다를 수 있어 위험은 두 목록을 모두 보고, POSIX 읽기 자동은 cmd.exe 특수 문자를 묻는다.
+pub(super) fn classify(command: &str, segments: Option<&[Segment]>, permissions: &Permissions, target: &str, shell: Shell, shell_known: bool,
+    remote: bool) -> Verdict {
     let hit = |rules: &[Rule]| match segments {
         Some(segments) => segments.iter().any(|segment| rules.iter().any(|rule| rule.matches(&segment.words, target, shell))),
         // 분해 불가는 공백으로 나눈 단어로 거부 규칙만 본다.
         None => {
-            let words: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+            let words: Vec<String> = command.split_whitespace().map(|word| word.trim_matches(['"', '\'']).trim_start_matches('\\').to_owned()).collect();
             rules.iter().any(|rule| rule.matches(&words, target, shell))
         }
     };
     if hit(&permissions.deny) { return Verdict::Deny; }
     let Some(segments) = segments else { return Verdict::Ask };
-    if hit(&permissions.ask) || !shell_known || segments.iter().any(|segment| risky(segment, shell) || secret(segment, shell)) { return Verdict::Ask; }
+    if hit(&permissions.ask) || !shell_known || segments.iter().any(|segment| dangerous(segment, shell, remote) || secret(segment, shell) || launcher(segment, shell)) {
+        return Verdict::Ask;
+    }
     if permissions.mode == Mode::FullAuto { return Verdict::Allow; }
     let [single] = segments else { return Verdict::Ask };
-    if single.redirect || launcher(single, shell) || single.words.iter().any(|word| word.contains('$')) { return Verdict::Ask; }
+    // 원격 셸이 실제로 cmd.exe면 따옴표 안의 `&`·`|`도 명령을 잇는다.
+    let special: &[char] = if remote && shell == Shell::Posix { &['$', '&', '|', '%', '^', '<', '>'] } else { &['$'] };
+    if single.redirect || single.words.iter().any(|word| word.contains(special)) { return Verdict::Ask; }
     if (permissions.mode == Mode::ReadAuto && read_only(single, shell)) || permissions.allow.iter().any(|rule| rule.matches(&single.words, target, shell)) {
         Verdict::Allow
     } else { Verdict::Ask }
 }
 
 /// **항상 허용** 제안 패턴이다. "명령 + 첫 하위 명령"까지이고, 규칙이 자동 실행으로 이어질 수 있는 단일 명령에만 낸다.
-pub(super) fn suggestion(segments: Option<&[Segment]>, shell: Shell, shell_known: bool) -> Option<String> {
+/// 명령 바로 뒤가 옵션이거나 하위 명령이 필요한 명령에 하위 명령이 없으면 패턴이 명령 전체로 넓어지므로 내지 않는다.
+pub(super) fn suggestion(segments: Option<&[Segment]>, shell: Shell, shell_known: bool, remote: bool) -> Option<String> {
     let [single] = segments? else { return None };
-    if !shell_known || single.redirect || launcher(single, shell) || risky(single, shell) || secret(single, shell)
+    if !shell_known || single.redirect || launcher(single, shell) || dangerous(single, shell, remote) || secret(single, shell)
         || single.words.iter().any(|word| word.contains('$')) { return None; }
     let token = |word: &String| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
     let first = single.words.first().filter(|word| token(word))?;
-    let mut tokens = vec![first.as_str()];
-    if let Some(sub) = single.words.get(1).filter(|word| token(word) && !word.starts_with('-')) { tokens.push(sub); }
-    Some(format!("run:{} *", tokens.join(" ")))
+    match single.words.get(1) {
+        Some(sub) if token(sub) && !sub.starts_with('-') => Some(format!("run:{first} {sub} *")),
+        None if !SUBCOMMANDS.contains(&first.to_ascii_lowercase().as_str()) => Some(format!("run:{first} *")),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -488,7 +600,7 @@ mod tests {
 
     fn verdict(command: &str, shell: Shell, permissions: &Permissions) -> Verdict {
         let segments = split(command, shell).ok();
-        classify(command, segments.as_deref(), permissions, "web", shell, true)
+        classify(command, segments.as_deref(), permissions, "web", shell, true, false)
     }
 
     #[test]
@@ -501,13 +613,13 @@ mod tests {
         let table = [
             ("ls -la", Posix, Q, A, A), ("df -h", Posix, Q, A, A), ("free -m", Posix, Q, A, A), ("uptime", Posix, Q, A, A),
             ("ps aux", Posix, Q, A, A), ("cat /var/log/syslog", Posix, Q, A, A), ("tail -n 50 app.log", Posix, Q, A, A),
-            ("tail -f app.log", Posix, Q, Q, A), ("git status", Posix, Q, A, A), ("git log --oneline -5", Posix, Q, A, A),
+            ("tail -f app.log", Posix, Q, Q, A), ("git status", Posix, Q, Q, A), ("git log --oneline -5", Posix, Q, Q, A),
             ("git diff --output=x", Posix, Q, Q, A), ("git branch new", Posix, Q, Q, A), ("systemctl status nginx", Posix, Q, A, A),
             ("systemctl start nginx", Posix, Q, Q, A), ("docker ps", Posix, Q, A, A), ("docker logs -f web", Posix, Q, Q, A),
             ("kubectl get pods", Posix, Q, A, A), ("kubectl apply -f x.yaml", Posix, Q, Q, A), ("journalctl -u nginx", Posix, Q, A, A),
             ("journalctl --vacuum-time=1d", Posix, Q, Q, A), ("date -s 2020-01-01", Posix, Q, Q, A), ("echo $HOME", Posix, Q, Q, A),
             ("df -h | sort", Posix, Q, Q, A), ("touch x", Posix, Q, Q, A), ("mkdir x", Posix, Q, Q, A), ("npm install", Posix, Q, Q, A),
-            ("python3 -c 'print(1)'", Posix, Q, Q, A), ("Get-ChildItem C:\\x", PowerShell, Q, A, A), ("Get-Process", PowerShell, Q, A, A),
+            ("python3 -c 'print(1)'", Posix, Q, Q, Q), ("Get-ChildItem C:\\x", PowerShell, Q, A, A), ("Get-Process", PowerShell, Q, A, A),
             ("get-service", PowerShell, Q, A, A), ("Test-Path C:\\x", PowerShell, Q, A, A), ("Get-Content a.log -Wait", PowerShell, Q, Q, A),
             ("ls", PowerShell, Q, Q, A), ("gci", PowerShell, Q, Q, A), ("cat a.txt", PowerShell, Q, Q, A),
             ("Get-ChildItem | Remove-Item", PowerShell, Q, Q, Q), ("Set-Location C:\\x", PowerShell, Q, Q, A),
@@ -544,15 +656,66 @@ mod tests {
         for command in ["Remove-Item -Recurse x", "ri x", "iex \"x\"", "Get-ChildItem Env:"] {
             assert_eq!(verdict(command, PowerShell, &full), Verdict::Ask, "{command:?}");
         }
+        // 래퍼·인터프리터는 뒤의 명령을 판정할 수 없어 모든 모드에서 묻는다.
+        for command in ["stdbuf -o0 rm -rf ~", "busybox rm -rf ~", "ssh db 'rm -rf /data'", "setsid rm x", "flock /tmp/l rm x", "chroot / rm x",
+            "unshare rm x", "strace rm x", "watch rm x", "parallel rm ::: x", "nice rm x", "ionice rm x", "script -c 'rm x'", "nohup rm x",
+            "python -c 'import os'", "python3 x.py", "perl -e 1", "node -e 1", "ruby -e 1", "php -r 1", "lua -e 1", "awk 'BEGIN{system(\"rm x\")}'",
+            "sed -n 'e rm x' f", "sed 's/a/b/w out' f", "bash -c 'rm x'", "sh -c x", "zsh -c x", "eval rm x", "source ./x.sh", ". ./x.sh",
+            "> out stdbuf rm x", "/usr/bin/stdbuf rm x"] {
+            assert_eq!(verdict(command, Posix, &full), Verdict::Ask, "{command:?}");
+        }
+        for command in ["pwsh -c x", "powershell -Command x", "cmd /c del x", "powershell.exe -c x"] {
+            assert_eq!(verdict(command, PowerShell, &full), Verdict::Ask, "{command:?}");
+        }
         // 셸을 모르는 대상은 모든 모드에서 묻는다.
         let segments = split("ls", Posix).unwrap();
-        assert_eq!(classify("ls", Some(&segments), &full, "web", Posix, false), Verdict::Ask);
+        assert_eq!(classify("ls", Some(&segments), &full, "web", Posix, false, true), Verdict::Ask);
+    }
+
+    #[test]
+    fn secret_reads_ask_even_through_globs_recursion_and_cluster_secrets() {
+        let read = settings(serde_json::json!({"permissions": {"mode": "readAuto"}}));
+        let full = settings(serde_json::json!({"permissions": {"mode": "fullAuto"}}));
+        for command in ["cat ~/.a?s/cred*", "head ~/.s?h/i?_*", "cat *.p?m", "cat ~/.[a]ws/credentials", "cat /proc/self/environ", "cat /proc/1/cmdline",
+            "cat /proc/self/env*on", "ps eww", "ps e", "grep -r SECRET ~", "grep -R token /home/u", "grep --recursive x ~/.config", "rg token ~",
+            "find / -name x", "kubectl get secrets -o yaml", "kubectl describe secret x", "kubectl get secret/x", "cat ~/.git-credentials",
+            "cat ~/.docker/config.json", "cat ~/.ss*/*", "cat ~/.a?s/c*", "ps auxe", "ps -E", "grep -r -A40 \"PRIVATE KEY\" ~",
+            "kubectl get secret x -o yaml", "cat ~/.config/gh/hosts.yml", "cat ~/.npmrc", "cat ~/.pypirc", "cat ~/.vault-token", "cat ~/.bash_history",
+            "tail ~/.zsh_history", "<~/.aws/credentials cat", "cat < ~/.netrc"] {
+            assert_ne!(verdict(command, Posix, &read), Verdict::Allow, "{command:?}");
+            assert_eq!(verdict(command, Posix, &full), Verdict::Ask, "{command:?}");
+        }
+        // 컨테이너 환경 변수를 찍는 `docker inspect`는 읽기 표에서 뺐다.
+        assert_eq!(verdict("docker inspect web", Posix, &read), Verdict::Ask);
+        for command in ["Get-Content $HOME\\.a?s\\cred*", "Get-Content C:\\Users\\u\\.ssh\\*", "Get-Content ~\\.ss*\\*", "Get-ChildItem Env:"] {
+            assert_eq!(verdict(command, PowerShell, &full), Verdict::Ask, "{command:?}");
+        }
+        // 비밀 경로와 일치할 수 없는 글로브와 일반 시스템 정보는 그대로 읽기 자동이다.
+        for command in ["ls *.log", "cat /proc/meminfo", "ps aux", "ps -ef", "grep -r x .", "grep -rn todo src", "find . -name '*.rs'", "ls ~/projects"] {
+            assert_eq!(verdict(command, Posix, &read), Verdict::Allow, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn read_table_options_unc_paths_and_bundled_flags_ask() {
+        let read = settings(serde_json::json!({"permissions": {"mode": "readAuto"}}));
+        for command in ["date -us 2020-01-01", "dmesg -Tc", "tail -fn 10 a.log", "journalctl --vacuum-t=1d", "journalctl -fu nginx", "kubectl get pods -owide -w",
+            "docker logs --fol web"] {
+            assert_eq!(verdict(command, Posix, &read), Verdict::Ask, "{command:?}");
+        }
+        for command in ["Test-Path \\\\attacker\\s", "Get-Content \\\\attacker\\s\\x", "Get-ChildItem //host/share",
+            "Get-Content Microsoft.PowerShell.Core\\FileSystem::\\\\h\\s\\x"] {
+            assert_eq!(verdict(command, PowerShell, &read), Verdict::Ask, "{command:?}");
+        }
+        assert_eq!(verdict("date -u", Posix, &read), Verdict::Allow);
+        assert_eq!(verdict("tail -n 10 a.log", Posix, &read), Verdict::Allow);
+        assert_eq!(verdict("Get-Content C:\\logs\\a.log", PowerShell, &read), Verdict::Allow);
     }
 
     #[test]
     fn rules_follow_deny_ask_allow_order_target_scope_and_survive_reload() {
         let permissions = settings(serde_json::json!({"permissions": {"mode": "readAuto",
-            "allow": [{"pattern": "run:kubectl apply *", "target": "web"}, {"pattern": "run:npm test"}, {"pattern": "bad"}],
+            "allow": [{"pattern": "run:kubectl apply *", "target": "web"}, {"pattern": "run:npm test"}, {"pattern": "bad"}, {"pattern": "run:git status *"}],
             "ask": [{"pattern": "run:git log *", "target": "*"}],
             "deny": [{"pattern": "run:rm -rf *", "target": "*"}, {"pattern": "run:kubectl apply -f prod.yaml", "target": "*"}]}}));
         assert_eq!(permissions.mode, Mode::ReadAuto);
@@ -566,9 +729,14 @@ mod tests {
         // 끝에 ` *`가 없으면 정확히 같은 단어만 일치한다.
         assert_eq!(verdict("npm test", Posix, &permissions), Verdict::Allow);
         assert_eq!(verdict("npm test --watch", Posix, &permissions), Verdict::Ask);
+        // git은 읽기 표에 없고, 사용자가 더한 규칙의 하위 명령까지만 허용한다.
+        assert_eq!(verdict("git status -s", Posix, &permissions), Verdict::Allow);
+        assert_eq!(verdict("git -C x push", Posix, &permissions), Verdict::Ask);
+        assert_eq!(verdict("git -C x status", Posix, &permissions), Verdict::Ask);
+        assert_eq!(verdict("git diff", Posix, &permissions), Verdict::Ask);
         // 대상 범위: 다른 대상에는 적용되지 않는다.
         let segments = split("kubectl apply -f a.yaml", Posix).unwrap();
-        assert_eq!(classify("kubectl apply -f a.yaml", Some(&segments), &permissions, "db", Posix, true), Verdict::Ask);
+        assert_eq!(classify("kubectl apply -f a.yaml", Some(&segments), &permissions, "db", Posix, true, false), Verdict::Ask);
         // allow 규칙도 연산자가 있는 명령에는 적용하지 않는다.
         assert_eq!(verdict("npm test; ls", Posix, &permissions), Verdict::Ask);
         assert_eq!(settings(serde_json::json!({"permissions": {"mode": "weird"}})).mode, Mode::Ask);
@@ -581,7 +749,7 @@ mod tests {
         let judge = |permissions: &Permissions, command: &str| {
             let shell = permissions.shell("web");
             let segments = split(command, shell.unwrap_or(Posix)).ok();
-            classify(command, segments.as_deref(), permissions, "web", shell.unwrap_or(Posix), shell.is_some())
+            classify(command, segments.as_deref(), permissions, "web", shell.unwrap_or(Posix), shell.is_some(), true)
         };
         for profiles in [serde_json::json!({}), serde_json::json!({"web": {"shell": "none"}}), serde_json::json!({"web": {}}), serde_json::json!({"db": {"shell": "posix"}})] {
             assert_eq!(judge(&read(profiles.clone()), "df -h"), Verdict::Ask, "{profiles}");
@@ -598,15 +766,74 @@ mod tests {
     }
 
     #[test]
+    fn rules_match_normalized_command_names() {
+        let deny = settings(serde_json::json!({"permissions": {"mode": "fullAuto", "deny": [{"pattern": "run:rm *"}, {"pattern": "run:kubectl apply *"},
+            {"pattern": "run:Remove-Item *"}]}}));
+        for command in ["/bin/rm -rf x", "\\rm x", "\"rm\" x", "'rm' x", "2>/dev/null rm x", "/usr/bin/kubectl apply -f prod.yaml", "ls; /bin/rm x"] {
+            assert_eq!(verdict(command, Posix, &deny), Verdict::Deny, "{command:?}");
+        }
+        for command in ["& Remove-Item x", "&Remove-Item x", "remove-item x", "Microsoft.PowerShell.Management\\Remove-Item x", "& kubectl.exe apply -f x"] {
+            assert_eq!(verdict(command, PowerShell, &deny), Verdict::Deny, "{command:?}");
+        }
+        // 분해 불가 명령도 따옴표·`\`를 뗀 단어로 거부 규칙을 본다.
+        assert_eq!(classify("\\rm $(x)", None, &deny, "web", Posix, true, false), Verdict::Deny);
+        assert_eq!(verdict("rmdir x", Posix, &deny), Verdict::Ask);
+    }
+
+    #[test]
+    fn remote_targets_check_both_danger_lists_and_cmd_specials() {
+        let full = |shell: &str| settings(serde_json::json!({"permissions": {"mode": "fullAuto"}, "profiles": {"web": {"shell": shell}}}));
+        let judge = |permissions: &Permissions, command: &str, remote: bool| {
+            let shell = permissions.shell("web").unwrap();
+            classify(command, split(command, shell).ok().as_deref(), permissions, "web", shell, true, remote)
+        };
+        assert_eq!(judge(&full("powershell"), "dd if=/dev/zero of=/dev/sda", true), Verdict::Ask);
+        assert_eq!(judge(&full("powershell"), "shred x", true), Verdict::Ask);
+        assert_eq!(judge(&full("posix"), "Remove-Item -Recurse x", true), Verdict::Ask);
+        // 로컬은 셸을 확실히 알아 그 셸의 목록만 본다.
+        assert_eq!(judge(&full("posix"), "Remove-Item -Recurse x", false), Verdict::Allow);
+        // R1: POSIX로 판정하는 원격 읽기 자동은 따옴표 안의 cmd.exe 특수 문자도 묻는다.
+        let read = settings(serde_json::json!({"permissions": {"mode": "readAuto"}, "profiles": {"web": {"shell": "posix"}}}));
+        for command in ["echo 'a & del x'", "echo \"a | b\"", "echo '%PATH%'", "echo 'a ^& b'", "cat 'a>b'"] {
+            assert_eq!(judge(&read, command, true), Verdict::Ask, "{command:?}");
+            assert_eq!(judge(&read, command, false), Verdict::Allow, "{command:?}");
+        }
+        assert_eq!(judge(&read, "df -h", true), Verdict::Allow);
+    }
+
+    #[test]
+    fn reading_settings_never_moves_a_damaged_file_and_falls_back_to_ask() {
+        let dir = std::env::temp_dir().join(format!("zxt-permission-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "\u{feff}{\"permissions\": {\"mode\": \"fullAuto\"}}").unwrap();
+        assert_eq!(Permissions::read(&path).mode, Mode::FullAuto);
+        for damaged in ["{\"permissions\": {\"mode\": \"fullAuto\"", "[1]", ""] {
+            std::fs::write(&path, damaged).unwrap();
+            assert_eq!(Permissions::read(&path), Permissions::default(), "{damaged:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        assert_eq!(Permissions::read(&dir.join("missing.json")), Permissions::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn always_allow_suggestions_stop_at_two_tokens_and_skip_launchers() {
-        let suggest = |command: &str, shell| suggestion(split(command, shell).ok().as_deref(), shell, true);
+        let suggest = |command: &str, shell| suggestion(split(command, shell).ok().as_deref(), shell, true, false);
         assert_eq!(suggest("kubectl get pods -n x", Posix).as_deref(), Some("run:kubectl get *"));
-        assert_eq!(suggest("ls -la", Posix).as_deref(), Some("run:ls *"));
-        assert_eq!(suggest("Get-Process -Name x", PowerShell).as_deref(), Some("run:Get-Process *"));
+        assert_eq!(suggest("git status -s", Posix).as_deref(), Some("run:git status *"));
+        assert_eq!(suggest("uptime", Posix).as_deref(), Some("run:uptime *"));
+        assert_eq!(suggest("Get-Process", PowerShell).as_deref(), Some("run:Get-Process *"));
+        // 명령 바로 뒤가 옵션이거나 하위 명령이 필요한 명령에 하위 명령이 없으면 명령 전체로 넓어지므로 내지 않는다.
+        for command in ["ls -la", "git -C repo status", "kubectl -n prod get pods", "docker -H x ps", "git", "kubectl", "npm"] {
+            assert_eq!(suggest(command, Posix), None, "{command:?}");
+        }
+        assert_eq!(suggest("Get-Process -Name x", PowerShell), None);
         for command in ["python3 x.py", "node a.js", "bash -c ls", "sudo ls", "xargs ls", "env", "rm x", "ls | wc", "ls > a", "echo $A",
             "cat .env", "ssh h ls", "perl -e 1", "pwsh -c x"] {
             assert_eq!(suggest(command, Posix), None, "{command:?}");
         }
-        assert_eq!(suggestion(split("ls", Posix).ok().as_deref(), Posix, false), None);
+        assert_eq!(suggestion(split("ls", Posix).ok().as_deref(), Posix, false, true), None);
     }
 }

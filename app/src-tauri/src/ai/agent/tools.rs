@@ -101,6 +101,8 @@ pub(super) trait Host {
     /// 항목의 결정을 기다린다. 미리 받은 결정이 있으면 바로 돌려준다. 기다리는 동안 권한 설정이 바뀌면 `judge`로 다시 판정한다.
     /// 거부·취소·대화 종료는 `Reject`다.
     async fn decide(&self, call: &str, token: &CancellationToken, judge: &(dyn Fn(&Permissions) -> Verdict + Sync)) -> Decision;
+    /// 설정 판정(허용·거부)으로 정해진 호출을 결정 칸에서 빼고, 사용자가 미리 정한 결정이 있으면 돌려준다.
+    fn settle(&self, call: &str) -> Option<bool>;
     /// 남은 결정을 버린다.
     fn close(&self);
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome;
@@ -108,6 +110,15 @@ pub(super) trait Host {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Decision { Run, Reject, Deny }
+
+/// 설정 판정과 사용자가 이미 정한 결정을 합친다. 정책 거부가 가장 앞이고, 사용자의 거부는 설정 허용보다 앞이다.
+pub(super) fn settled(verdict: Verdict, recorded: Option<bool>) -> Decision {
+    match (verdict, recorded) {
+        (Verdict::Deny, _) => Decision::Deny,
+        (_, Some(false)) => Decision::Reject,
+        _ => Decision::Run,
+    }
+}
 
 /// 앱 경로의 실행이다. 로컬은 자식 셸, SSH는 저장 대상의 고정 계획으로 실행한다.
 pub(super) async fn run_target(config: PathBuf, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome {
@@ -144,6 +155,7 @@ struct Item {
     shell: Shell,
     segments: Option<Vec<Segment>>,
     suggestion: Option<String>,
+    remote: bool,
 }
 
 impl Item {
@@ -153,12 +165,14 @@ impl Item {
             status, code, detail, output, title: self.title.clone(), explanation: self.explanation.clone(),
             steps: self.steps.clone(), risk: self.risk, shell_known: self.shell_known,
             batch_id: self.batch_id.clone(), index: self.position, count: self.count, verdict: *self.verdict.lock().unwrap(),
-            suggestion: self.suggestion.clone(),
+            suggestion: self.suggestion.clone(), remote: self.remote,
         }
     }
 
     fn judge(&self, permissions: &Permissions) -> Verdict {
-        permission::classify(&self.command, self.segments.as_deref(), permissions, &self.target_id, self.shell, self.shell_known)
+        // 원격 대상의 셸 설정이 묶음 시작 때와 달라졌으면 나눈 결과를 믿을 수 없어 셸을 모르는 것으로 본다.
+        let shell_known = self.shell_known && (!self.remote || permissions.shell(&self.target_id) == Some(self.shell));
+        permission::classify(&self.command, self.segments.as_deref(), permissions, &self.target_id, self.shell, shell_known, self.remote)
     }
 
     /// 판정이 바뀌면 카드를 다시 보낸다.
@@ -169,7 +183,7 @@ impl Item {
     }
 }
 
-struct Described { title: String, segments: Option<Vec<Segment>>, steps: Option<Vec<Step>>, risk: Risk, shell: Shell, shell_known: bool }
+struct Described { title: String, segments: Option<Vec<Segment>>, steps: Option<Vec<Step>>, risk: Risk, shell: Shell, shell_known: bool, remote: bool }
 
 /// 카드의 제목·단계·위험·셸 확인 여부다. 제목이 없으면 첫 단계 원문을 쓴다.
 /// 로컬은 셸을 안다. 원격은 설정의 `profiles.<대상 ID>.shell`이 있을 때만 알고, 없으면 원격 로그인 셸(fish, cmd.exe 등)을
@@ -178,16 +192,17 @@ fn describe(command: &str, title: Option<String>, target: Option<&Target>, permi
     let local = matches!(target.map(|target| &target.route), Some(Route::Local(_)));
     let configured = target.filter(|_| !local).and_then(|target| permissions.shell(&target.id));
     let shell_known = local || configured.is_some();
+    let remote = target.is_some() && !local;
     let shell = configured.unwrap_or(if cfg!(windows) && local { Shell::PowerShell } else { Shell::Posix });
     let segments = permission::split(command, shell).ok();
     let title = title.map(|title| title.trim().to_owned()).filter(|title| !title.is_empty())
         .or_else(|| segments.as_ref().map(|segments| segments[0].text.clone()))
         .unwrap_or_else(|| command.trim().lines().next().unwrap_or_default().to_owned());
     let steps: Option<Vec<_>> = segments.as_ref().map(|segments| segments.iter().map(|segment| Step {
-        risk: if permission::risky(segment, shell) { Risk::Danger } else { Risk::Normal }, op: segment.op, text: segment.text.clone(),
+        risk: if permission::dangerous(segment, shell, remote) { Risk::Danger } else { Risk::Normal }, op: segment.op, text: segment.text.clone(),
     }).collect());
     let risk = if steps.as_ref().is_some_and(|steps| steps.iter().all(|step| step.risk == Risk::Normal)) { Risk::Normal } else { Risk::Danger };
-    Described { title: title.chars().take(40).collect(), segments, steps, risk, shell, shell_known }
+    Described { title: title.chars().take(40).collect(), segments, steps, risk, shell, shell_known, remote }
 }
 
 fn text(args: &Value, key: &str) -> Option<String> {
@@ -216,14 +231,14 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
             else if found.is_none() { Some("대상 없음") }
             else if !found.is_some_and(Target::runnable) { Some("실행할 수 없는 대상") }
             else { None };
-        let Described { title, segments, steps, risk, shell, shell_known } = describe(&command, text(args, "title"), found, &permissions);
-        let verdict = permission::classify(&command, segments.as_deref(), &permissions, &target_id, shell, shell_known);
+        let Described { title, segments, steps, risk, shell, shell_known, remote } = describe(&command, text(args, "title"), found, &permissions);
+        let verdict = permission::classify(&command, segments.as_deref(), &permissions, &target_id, shell, shell_known, remote);
         let skip = skip.or((verdict == Verdict::Deny).then_some("정책 거부"));
-        let suggestion = permission::suggestion(segments.as_deref(), shell, shell_known);
+        let suggestion = permission::suggestion(segments.as_deref(), shell, shell_known, remote);
         items.push(Item {
             index, batch_id: batch_id.clone(), position, count, verdict: std::sync::Mutex::new(if verdict == Verdict::Allow { "auto" } else { "ask" }),
             shell, segments, suggestion, call_id: next.to_string(), target: found.map_or_else(|| target_id.clone(), |target| target.name.clone()), target_id,
-            revision: found.map_or(0, |target| target.revision), command, cwd, skip,
+            revision: found.map_or(0, |target| target.revision), remote, command, cwd, skip,
             title, explanation: text(args, "explanation").filter(|text| !text.trim().is_empty()), steps, risk, shell_known,
         });
     }
@@ -283,8 +298,7 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
         let verdict = item.judge(&host.permissions().await);
         item.set_verdict(verdict, emit)?;
         let decision = match verdict {
-            Verdict::Allow => Decision::Run,
-            Verdict::Deny => Decision::Deny,
+            Verdict::Allow | Verdict::Deny => settled(verdict, host.settle(&item.call_id)),
             Verdict::Ask => host.decide(&item.call_id, token, &|permissions| item.judge(permissions)).await,
         };
         if decision == Decision::Deny {

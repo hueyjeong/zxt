@@ -153,6 +153,13 @@ impl Pending {
         pending
     }
 
+    /// 설정으로 판정이 끝난 호출을 칸에서 빼고, 사용자가 미리 정한 결정이 있으면 돌려준다.
+    fn settle(&mut self, call: &str) -> Option<bool> {
+        let recorded = self.decided.remove(call);
+        self.withdraw(call);
+        recorded
+    }
+
     /// 설정 변경으로 판정이 끝난 호출을 결정 칸에서 뺀다.
     fn withdraw(&mut self, call: &str) {
         self.calls.retain(|c| c != call);
@@ -377,6 +384,8 @@ impl Undo {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum Event {
     Usage { used: u64, window: u32 }, Compacted { before: u64, after: u64 }, CompactFailed { message: String },
+    /// 대화 파일을 쓰지 못했다. 대화는 계속된다.
+    SaveFailed { message: String },
     /// 웹뷰가 활성 탭 화면을 `ai_agent_screen`으로 돌려준다.
     ScreenRequest { request_id: u32 },
     /// 명령 카드다. `status`는 pending·queued·running·exited·failed·rejected·skipped·cancelled·unconfirmed 중 하나다. cancelled는 실행 중 턴 취소로 로컬 자식을 끝낸 경우, unconfirmed는 SSH 원격 종료를 확인할 수 없는 경우다.
@@ -395,6 +404,8 @@ enum Event {
         verdict: &'static str,
         /// **항상 허용** 제안 패턴(`run:명령 하위명령 *`)이다. 없으면 버튼을 그리지 않는다.
         suggestion: Option<String>,
+        /// 원격 대상이다. 저장 당시 실행 중이던 카드를 다시 열 때 종료 미확인으로 보인다.
+        remote: bool,
     },
     /// 스킬 도구가 읽은 스킬 이름과 스킬 폴더 기준 파일 경로다. 본문은 보내지 않는다.
     SkillRead { name: String, path: Option<String> },
@@ -554,19 +565,22 @@ struct AppHost<'a> { caller: &'a Webview, id: Id, channel: &'a Channel<Event> }
 /// 대기 중인 항목을 다시 판정하는 주기다. 손으로 고친 설정 파일도 이 주기로 반영된다.
 const RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// 대기 중 주기적으로 읽으므로 손상 파일을 옮기는 `settings::load` 대신 읽기만 한다.
 fn load_permissions() -> Permissions {
-    crate::home::zxt_home().and_then(|home| crate::settings::load(&home).ok()).map_or_else(Permissions::default, |loaded| Permissions::load(&loaded.settings))
+    crate::home::zxt_home().map_or_else(Permissions::default, |home| Permissions::read(&home.join("settings.json")))
 }
 
 /// **항상 허용** 규칙을 `permissions.allow`에 더하고 화면에 설정 변경을 알린다.
 fn add_rule(caller: &Webview, rule: serde_json::Value) -> Result<()> {
     let home = crate::home::zxt_home().ok_or("홈 디렉터리를 찾을 수 없습니다")?;
-    let loaded = crate::settings::load(&home)?;
-    let mut allow = loaded.settings.get("permissions").and_then(|section| section.get("allow")).and_then(Value::as_array).cloned().unwrap_or_default();
-    if !allow.contains(&rule) { allow.push(rule); }
-    let mut patch = serde_json::Map::new();
-    patch.insert("permissions".into(), serde_json::json!({"allow": allow}));
-    let loaded = crate::settings::update(&home, patch)?;
+    let loaded = crate::settings::edit(&home, |settings| {
+        let section = settings.entry("permissions").or_insert_with(|| serde_json::json!({}));
+        if !section.is_object() { *section = serde_json::json!({}); }
+        let allow = section.as_object_mut().unwrap().entry("allow").or_insert_with(|| serde_json::json!([]));
+        if !allow.is_array() { *allow = serde_json::json!([]); }
+        let allow = allow.as_array_mut().unwrap();
+        if !allow.contains(&rule) { allow.push(rule); }
+    })?;
     let _ = tauri::Emitter::emit(caller, "settings-changed", &loaded);
     Ok(())
 }
@@ -630,17 +644,27 @@ impl Host for AppHost<'_> {
         recheck.tick().await;
         loop {
             tokio::select! {
+                biased;
                 allow = &mut receiver => return decision(allow.unwrap_or(false)),
                 () = token.cancelled() => return Decision::Reject,
                 _ = recheck.tick() => {
                     let verdict = judge(&self.permissions().await);
                     if verdict != Verdict::Ask {
-                        let _ = self.with_slot(|slot| if let Some(pending) = slot.decision.as_mut() { pending.withdraw(call); });
-                        return if verdict == Verdict::Allow { Decision::Run } else { Decision::Deny };
+                        // 잠금 안에서 이미 도착한 사용자 결정을 먼저 본다. 칸에서 뺀 뒤의 결정은 `set`이 거절한다.
+                        let recorded = self.with_slot(|slot| {
+                            let recorded = receiver.try_recv().ok();
+                            if let Some(pending) = slot.decision.as_mut() { pending.withdraw(call); }
+                            recorded
+                        }).ok().flatten();
+                        return tools::settled(verdict, recorded);
                     }
                 }
             }
         }
+    }
+
+    fn settle(&self, call: &str) -> Option<bool> {
+        self.with_slot(|slot| slot.decision.as_mut().and_then(|pending| pending.settle(call))).ok().flatten()
     }
 
     fn close(&self) {
@@ -723,7 +747,11 @@ async fn execute(caller: &Webview, id: Id, a: Input, token: &CancellationToken, 
     let mut history = history.lock().await;
     // 되돌리기 기준점보다 먼저 복원해야 실패한 턴이 복원한 기록을 지우지 않는다.
     let attached = match (&a.resume, &config) {
-        (Some(uuid), Some(dir)) => store::attach(&mut history, dir, uuid).await.map(|shared| { let _ = saved.set(shared); }),
+        (Some(uuid), Some(dir)) => store::attach(&mut history, dir, uuid, a.text.as_deref()).await.map(|shared| { let _ = saved.set(shared); }),
+        (Some(_), None) => {
+            let _ = channel.send(Event::SaveFailed { message: "앱 설정 디렉터리를 찾을 수 없습니다".into() });
+            Ok(())
+        }
         _ => Ok(()),
     };
     let mut undo = Undo::new(&history);
@@ -762,7 +790,10 @@ async fn execute(caller: &Webview, id: Id, a: Input, token: &CancellationToken, 
             let _ = ipc::document_check(caller, id.document, || channel.send(Event::Usage { used, window }).map_err(|_| CANCELLED.into()));
         }
     }
-    if let (Some(shared), Some(dir)) = (saved.get(), &config) { store::finish(shared, dir, &history, chosen.0, chosen.1); }
+    if let (Some(shared), Some(dir)) = (saved.get(), &config) {
+        let reply = result.as_ref().ok().and_then(Value::as_str);
+        if let Err(message) = store::finish(shared, dir, &history, chosen.0, chosen.1, reply).await { let _ = channel.send(Event::SaveFailed { message }); }
+    }
     result
 }
 
