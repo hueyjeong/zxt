@@ -308,3 +308,17 @@ it.each([
 it("서비스 목록은 7종이다", () => {
   expect(Object.values(SERVICES).map(([label]) => label)).toEqual(["RDP", "VNC", "PostgreSQL", "MySQL", "Redis", "HTTP", "HTTPS"]);
 });
+
+it("starts with an empty listen port and shows the port Rust picked", async () => {
+  vi.useFakeTimers();
+  invoke.mockResolvedValueOnce([]).mockResolvedValueOnce("7")
+    .mockResolvedValue([{ ...tunnel, route: "-L 127.0.0.1:54321 → 127.0.0.1:5432" }]);
+  await act(async () => root.render(<TunnelTab {...props} />));
+  const port = host.querySelector<HTMLInputElement>('input[name="port"]');
+  if (!port) throw new Error("터널 입력이 없습니다");
+  port.value = "5432";
+  await act(async () => host.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+  expect(invoke.mock.calls[1]).toEqual(["tunnel_start", { tab: "owned", request: expect.objectContaining({ direction: "local", listen: 0 }) }]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+  expect(host.textContent).toContain("127.0.0.1:54321");
+});

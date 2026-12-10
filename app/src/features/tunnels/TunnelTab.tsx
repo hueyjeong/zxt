@@ -132,7 +132,7 @@ export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDe
     {closeState?.kind === "unconfirmed" && <p role="alert">{closeState.error}</p>}
     {method === "ssm" ? <form onSubmit={start}>
       <fieldset disabled={closing || pending}>
-        <label>수신 포트 <input name="listen" type="number" min="1" max="65535" required /></label>
+        <label>수신 포트 <input name="listen" type="number" min="1" max="65535" /></label>
         <label>원격 호스트 <input name="host" defaultValue="" maxLength={253} /></label>
         <label>목적지 포트 <input name="port" type="number" min="1" max="65535" required /></label>
         {service}
@@ -149,7 +149,7 @@ export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDe
             <option value="remote" disabled={windows}>-R 원격</option>
             <option value="dynamic">-D SOCKS</option>
           </select></label>
-          <label>수신 포트 <input name="listen" type="number" min="1" max="65535" required /></label>
+          <label>수신 포트 <input name="listen" type="number" min="1" max="65535" required={direction === "remote"} /></label>
           {direction !== "dynamic" && <>
             <label>목적지 호스트 <input name="host" defaultValue="127.0.0.1" maxLength={253} required /></label>
             <label>목적지 포트 <input name="port" type="number" min="1" max="65535" required /></label>

@@ -1078,7 +1078,7 @@ struct Gate { opened: AtomicUsize, waiting: AtomicUsize, closed: AtomicUsize, bl
 #[allow(clippy::declare_interior_mutable_const)]
 const GATE: Gate = Gate { opened: AtomicUsize::new(0), waiting: AtomicUsize::new(0), closed: AtomicUsize::new(0),
     block: std::sync::atomic::AtomicBool::new(false) };
-static GATES: [Gate; 6] = [GATE; 6];
+static GATES: [Gate; 7] = [GATE; 7];
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -1327,9 +1327,13 @@ fn fixture_prepare<const N: usize>(config: &Path, id: &str, ssh: &Ssh, cancel: &
     }, fixture_open::<N>)
 }
 
-fn closed(port: u16) -> bool {
-    TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).is_err()
+// 이 시험 PC의 Winsock은 connect에서 일시적인 WSAEFAULT를 돌려줄 때가 있어 몇 번 다시 시도한다.
+fn listening(port: u16) -> bool {
+    (0..5).any(|_| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)).is_ok()
+        || { thread::sleep(Duration::from_millis(20)); false })
 }
+
+fn closed(port: u16) -> bool { !listening(port) }
 
 #[test]
 fn executable_forward_first_connect_refusal_ends_the_forward_tree() {
@@ -1380,8 +1384,43 @@ fn executable_pinned_tunnel_becomes_ready_and_closes_both_processes() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(!closed(listen) && !closed(FORWARD_PORT[1].load(SeqCst)));
+    assert!(listening(listen) && listening(FORWARD_PORT[1].load(SeqCst)));
     tabs.close(0, &handle).unwrap();
     until(|| TERMINATED[1].load(SeqCst));
     assert!(closed(listen) && closed(FORWARD_PORT[1].load(SeqCst)));
+}
+
+/// 순수 SSM 터널은 연결 시험 때 저장한 계정을 노드 조회 호출자와 대조한다. SSH-over-SSM 대상은 저장한 계정이 없다.
+#[test]
+fn ssm_tunnel_plan_carries_the_tested_account_and_ssh_over_ssm_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    save_draft(directory, crate::connections::tests::ssm_draft(directory));
+    let path = directory.join("connections.json");
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let ssm = file["targets"].as_array_mut().unwrap().iter_mut().find(|entry| entry["profile"]["id"] == "ssm-node").unwrap();
+    ssm["tested_account_id"] = json!("123456789012");
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    assert_eq!(tested_account(directory, "ssm-node").unwrap().as_deref(), Some("123456789012"));
+    ssm_ssh_target(directory, true);
+    assert_eq!(tested_account(directory, "ssh-server").unwrap(), None);
+}
+
+#[test]
+fn empty_listen_port_picks_a_free_loopback_port_shown_in_the_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    ssm_ssh_target(directory, true);
+    let (tabs, handle) = ssm_ssh_tabs::<6>(directory);
+    let mut shown = String::new();
+    let id = tabs.start(0, directory, &handle, PortRequest::Dynamic { listen: 0 }, |description| {
+        shown = description;
+        Ok(true)
+    }).unwrap().unwrap();
+    let route = tabs.snapshot(0, &handle).unwrap().into_iter().find(|status| status.id == id).unwrap().route;
+    let port: u16 = route.strip_prefix("-D 127.0.0.1:").and_then(|rest| rest.split(' ').next()).unwrap().parse().unwrap();
+    assert_ne!(port, 0);
+    assert!(shown.contains(&route), "{shown}");
+    assert_eq!(PortRequest::Remote { listen: 0, host: "127.0.0.1".into(), port: 22 }.ssh("s".into()).unwrap_err(), "원격 수신 포트가 필요합니다");
+    tabs.close(0, &handle).unwrap();
 }

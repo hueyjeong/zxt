@@ -55,6 +55,8 @@ pub(crate) struct ForwardPlan {
     scope: Scope,
     document: &'static str,
     parameters: String,
+    /// 연결 시험 때 저장한 계정이다. 노드를 조회한 호출자 계정과 다르면 시작하지 않는다.
+    account: Option<String>,
 }
 
 impl ForwardPlan {
@@ -68,7 +70,13 @@ impl ForwardPlan {
             .map_err(|error| format!("SSM 전달 승인: {error:?}"))?;
         let parameters = parameters.to_owned();
         let scope = Scope::new(target.profile.clone(), target.region.clone()).map_err(start_error)?;
-        Ok(Self { listen: plan.listen(), node: node.clone(), scope, document: plan.document(), parameters })
+        Ok(Self { listen: plan.listen(), node: node.clone(), scope, document: plan.document(), parameters, account: None })
+    }
+
+    /// 터미널의 `expect_account`와 같은 계정 대조를 건다.
+    pub(crate) fn expect_account(mut self, account: Option<String>) -> Self {
+        self.account = account;
+        self
     }
 
     pub(crate) fn document(&self) -> &'static str { self.document }
@@ -85,11 +93,12 @@ pub(crate) struct Prepared {
 /// 프로필의 SSO 자격을 내보내고 노드의 온라인 상태와 플러그인을 확인한 뒤 실행 인가를 발급한다.
 /// 실행 인자에는 `--profile`을 넣지 않는다. 내보낸 자격과 격리한 CLI 홈이 범위를 고정한다.
 pub(crate) async fn prepare(plan: ForwardPlan, cancel: &CancellationToken) -> Result<Prepared, String> {
-    let ForwardPlan { listen, node, scope, document, parameters } = plan;
+    let ForwardPlan { listen, node, scope, document, parameters, account } = plan;
     let cli = AwsCli::probe(cancel).await.map_err(start_error)?;
     let online = cli.online_nodes(&scope, cancel).await.map_err(start_error)?
         .into_iter().find(|online| online.instance_id() == node)
         .ok_or_else(|| start_error(CliError::TargetNotConnected))?;
+    online.require_account(account.as_deref()).map_err(start_error)?;
     cli.check_plugin(cancel).await.map_err(start_error)?;
     let mut request = cli.prepare_document_start(&scope, &online,
         SessionDocument::PortForward { document, parameters: &parameters }, cancel).map_err(start_error)?;

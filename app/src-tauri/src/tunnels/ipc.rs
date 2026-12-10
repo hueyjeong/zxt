@@ -223,6 +223,25 @@ fn ssm_host(host: &str) -> Option<String> {
     (!(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))).then(|| host.into())
 }
 
+/// 탭 터널의 로컬 수신 포트다. 비워 둔 요청(0)은 루프백의 빈 포트를 고른다. 고른 포트는 상태의 경로 표시에 나온다.
+fn local_listen(port: u16) -> Result<u16, String> {
+    if port != 0 { return Ok(port); }
+    let pick = || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).and_then(|listener| listener.local_addr());
+    // 일부 Windows 환경은 bind에서 일시적인 WSAEFAULT를 돌려준다. 몇 번만 다시 고른다.
+    let mut result = pick();
+    for _ in 0..5 {
+        if result.is_ok() { break; }
+        thread::sleep(Duration::from_millis(10));
+        result = pick();
+    }
+    result.map(|address| address.port()).map_err(|error| format!("빈 수신 포트 선택: {error}"))
+}
+
+/// 연결 시험 때 저장한 SSM 계정이다. SSM 대상만 저장하고, SSH-over-SSM·RDP·VNC 경로 대상은 없다.
+fn tested_account(directory: &Path, target: &str) -> Result<Option<String>, String> {
+    crate::connections::with_saved_method(directory, target, |_, account| Ok(account.map(str::to_owned)))
+}
+
 /// 저장 터널의 전달 요청이다. SSH는 `-L` 고정, 수신 주소는 127.0.0.1이다.
 fn saved_request(saved: &super::saved::Saved, route: &SavedRoute) -> Result<PortRequest, String> {
     let (listen, port) = (saved.local_port, saved.remote_port);
@@ -270,7 +289,9 @@ impl PortRequest {
     fn ssh(self, server: String) -> Result<(Route, SshServerPolicy, Option<Protocol>), String> {
         let address = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let result = match self {
+            Self::Remote { listen: 0, .. } => return Err("원격 수신 포트가 필요합니다".into()),
             Self::Local { listen, host, port, protocol } => {
+                let listen = local_listen(listen)?;
                 if protocol == Some(Protocol::Vnc) && !matches!(host.as_str(), "127.0.0.1" | "::1") {
                     return Err("VNC 터널은 SSH 서버의 루프백 서비스만 지원합니다".into());
                 }
@@ -282,7 +303,7 @@ impl PortRequest {
                 (Route::SshRemote { server, listen: address(listen), destination: Destination { host, port } },
                     SshServerPolicy::ExactRemoteLoopback, None)
             }
-            Self::Dynamic { listen } => (Route::SshDynamic { server, listen: address(listen) },
+            Self::Dynamic { listen } => (Route::SshDynamic { server, listen: address(local_listen(listen)?) },
                 SshServerPolicy::DestinationRestrictedSocks, None),
             Self::Ssm { .. } => return Err("SSM 전달은 저장된 SSM 경로에서 시작합니다".into()),
         };
@@ -715,7 +736,7 @@ impl TunnelTabs {
         if cfg!(target_os = "macos") && protocol.is_some() {
             return Err("macOS에서는 SSM 경로의 RDP·VNC를 지원하지 않습니다".into());
         }
-        let route = Route::Ssm { listen: std::net::SocketAddr::from(([127, 0, 0, 1], listen)), node: ssm.target.instance_id.clone(), port, host };
+        let route = Route::Ssm { listen: std::net::SocketAddr::from(([127, 0, 0, 1], local_listen(listen)?)), node: ssm.target.instance_id.clone(), port, host };
         let plan = ForwardPlan::new(&route, &ssm.target)?;
         let endpoint = format!("{} · {} · {}", ssm.target.profile, ssm.target.region, ssm.target.instance_id);
         let service = match protocol { Some(Protocol::Rdp) => "\n서비스: RDP", Some(Protocol::Vnc) => "\n서비스: VNC", None => "" };
@@ -737,6 +758,7 @@ impl TunnelTabs {
         if with_saved_route(directory, &target, |current| current.as_ref() == Some(saved.as_ref()))? != true {
             return Err("승인된 SSM 대상 설정이 변경되었습니다".into());
         }
+        let plan = plan.expect_account(tested_account(directory, &target)?);
         let id = doc.tunnels.begin(owner, route).ok_or(STALE)?;
         doc.entries.insert(id, Entry { endpoint, protocol });
         doc.tabs.get_mut(handle).unwrap().ids.push(id);
