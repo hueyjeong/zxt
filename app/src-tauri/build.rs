@@ -50,6 +50,7 @@ fn main() {
         "ai_session_selection", "ai_session_select", "ai_session_confirm", "ai_session_clear",
         "ai_settings_load", "ai_provider_save", "ai_provider_delete", "ai_provider_key_set", "ai_provider_models",
         "ai_model_save", "ai_model_select",
+        "settings_get", "settings_update",
     ]);
     let mut attributes = tauri_build::Attributes::new().app_manifest(app);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

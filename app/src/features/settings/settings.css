@@ -1,0 +1,4 @@
+.settings-row { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.settings-row > label { flex: 1 1 16rem; }
+.settings-row input[type="checkbox"] { justify-self: start; }
+.settings-invalid { flex-basis: 100%; color: var(--danger); }

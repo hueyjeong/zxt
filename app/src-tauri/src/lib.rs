@@ -5,9 +5,11 @@ mod desktop_dialog;
 mod editor;
 #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
 mod elevation;
+mod home;
 mod local_ipc;
 mod rdp;
 mod secrets;
+mod settings;
 mod shell_files;
 mod ssh;
 pub mod ssm;
@@ -56,6 +58,7 @@ pub fn run() {
         terminal_start, terminal_input, terminal_resize, terminal_ack, terminal_close,
         workspace_window,
         ssm::target_login::ssm_target_relogin, ssm::target_login::ssm_target_relogin_cancel,
+        settings::settings_get, settings::settings_update,
     ];
     // tokio 리스너라 런타임 안에서 bind한다.
     let mut listener = match tauri::async_runtime::block_on(ai::cli::claim(local_ipc::SERVICE)) {

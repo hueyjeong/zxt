@@ -7,6 +7,7 @@ import { rightClick, type TerminalClipboard } from "./rightClick";
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type { ElevationRequest } from "../elevation/elevation";
 import { SsoLoginAction, ssoExpired, useSsoLogin, type SsoLoginIpc } from "../ssm/ssoLogin";
+import { useTerminalSettings, type TerminalSettings } from "../settings/settings";
 import { IconButton } from "../ui/controls";
 import { connectLocalTerminal, type LocalTerminal, type LocalTerminalIpc, type TerminalStatus } from "./session";
 import "./terminal.css";
@@ -56,6 +57,10 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     },
   }), []);
   const refresh = useRef<((visible: boolean, ready: boolean, requested: boolean) => void) | null>(null);
+  const appearance = useTerminalSettings();
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
+  const applyAppearance = useRef<((next: TerminalSettings) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus>({ kind: "opening" });
   const statusListener = useRef(onStatus);
   useLayoutEffect(() => { statusListener.current = onStatus; }, [onStatus]);
@@ -79,9 +84,7 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     if (!element) return;
     const term = new Terminal({
       allowProposedApi: false,
-      fontFamily: '"Cascadia Mono", "D2Coding", "DejaVu Sans Mono", "Malgun Gothic", monospace',
-      fontSize: 14,
-      lineHeight: 1.15,
+      ...appearanceRef.current,
       // ui/tokens.css의 --bg-app·--text·--accent와 같은 색이다.
       theme: {
         background: "#0f1417", foreground: "#dbe4e0", cursor: "#5fd1a8", cursorAccent: "#0f1417",
@@ -158,9 +161,18 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
       if (!visible || !ready) term.blur();
       else if (requested) term.focus();
     };
+    let applied = appearanceRef.current;
+    // 설정이 바뀌면 열린 세션을 유지한 채 글꼴을 바꾸고 행·열을 다시 맞춘다.
+    applyAppearance.current = (next) => {
+      if (next === applied) return;
+      applied = next;
+      Object.assign(term.options, next);
+      layout();
+    };
     return () => {
       unregister();
       refresh.current = null;
+      applyAppearance.current = null;
       observer.disconnect();
       subscription.dispose();
       if (remote) for (const type of inputEvents) element.removeEventListener(type, blockUserInput, true);
@@ -172,6 +184,8 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
       term.dispose();
     };
   }, [targetId, ipc, remote, ssh, remoteEditor, elevation, generation]);
+
+  useLayoutEffect(() => { applyAppearance.current?.(appearance); }, [appearance]);
 
   useLayoutEffect(() => {
     refresh.current?.(active, !closing && status.kind === "running", focusRequested);
