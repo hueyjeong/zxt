@@ -21,8 +21,9 @@ const CONTROL_CHAR: &str = "명령에 제어 문자가 있음";
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const POLL: Duration = Duration::from_millis(100);
 
-/// Windows 탭의 종료 표지 방식이다. ConPTY가 OSC 7711을 xterm.js까지 전달하면 `Osc`로 바꾼다.
-const WINDOWS_MARKER: Marker = Marker::Text;
+/// Windows 탭의 종료 표지 방식이다. 실앱에서 ConPTY가 OSC 7711(BEL·ST 종료)을 xterm.js까지 전달함을 확인했다.
+/// 전달하지 않는 환경이 확인되면 `Text`로 바꾼다. 프런트는 두 방식을 모두 감시한다.
+const WINDOWS_MARKER: Marker = Marker::Osc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -304,7 +305,9 @@ mod tests {
         assert_eq!(result, Ok(AiExit { code: Some(0), output: "12".into() }));
         assert_eq!(events, [start.clone(), AiStart { active: false, ..start.clone() }]);
         assert!(start.active);
-        assert_eq!(fixture.written.text(), line("echo 12", TerminalShell::Posix, &start.nonce, marker()));
+        assert_eq!(marker(), Marker::Osc);
+        assert_eq!(fixture.written.text(), line("echo 12", TerminalShell::Posix, &start.nonce, Marker::Osc));
+        assert!(fixture.written.text().contains(&format!("'\\033]7711;{};%s\\007'", start.nonce)));
         assert!(fixture.written.text().starts_with("echo 12; command printf '"));
         assert!(fixture.written.text().ends_with("\"$?\"\r"));
         assert!(fixture.session().ai_run.lock().unwrap().is_none());
