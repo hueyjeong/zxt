@@ -197,6 +197,13 @@ it("취소와 Escape는 저장하지 않고 닫는다", async () => {
   }
 });
 
+it("상위 그룹 선택지는 8단계까지만 들여 쓰고 그 아래는 단계 숫자를 붙인다", () => {
+  const labels = groupOptions(groups).map(({ id, label }) => [id, label] as const);
+  const label = (id: string) => labels.find(([key]) => key === id)![1];
+  expect(label("l8")).toBe("\u00a0".repeat(21) + "단계 8");
+  expect(label("l32")).toBe("\u00a0".repeat(24) + "32단계 단계 32");
+});
+
 it("그룹 깊이와 하위 높이, 하위 포함 삭제 집합을 계산한다", () => {
   expect(groupDepth(groups, "c")).toBe(3);
   expect(groupDepth(groups, "l32")).toBe(32);
