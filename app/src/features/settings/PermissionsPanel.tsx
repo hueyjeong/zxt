@@ -12,9 +12,17 @@ const BUILTIN: readonly [string, string][] = [["local", "내 PC"]];
 
 const objectOf = (rule: unknown) => typeof rule === "object" && rule !== null && !Array.isArray(rule) ? rule as Record<string, unknown> : undefined;
 
-/** `ai/agent/permission.rs`의 `Rule::parse`와 같은 판정이다. `run:` 뒤에 단어가 하나 이상 있어야 한다. */
+/**
+ * `ai/agent/permission.rs`의 `Rule::parse`와 같은 판정이다. `run:` 뒤에 단어가 하나 이상 있어야 한다.
+ * `mcp:` 뒤는 비어 있지 않아야 하고, `*`는 끝에 하나만 오며 그 앞에 `__`가 있어야 한다.
+ */
 export function validRule(rule: unknown) {
   const pattern = objectOf(rule)?.pattern;
+  if (typeof pattern === "string" && pattern.startsWith("mcp:")) {
+    const tool = pattern.slice(4);
+    const star = tool.indexOf("*");
+    return tool !== "" && (star < 0 || (star === tool.length - 1 && tool.slice(0, star).includes("__")));
+  }
   if (typeof pattern !== "string" || !pattern.startsWith("run:")) return false;
   const body = pattern.slice(4);
   return (body.endsWith(" *") ? body.slice(0, -2) : body).trim() !== "";
@@ -32,6 +40,8 @@ export function PermissionsPanel({ save }: { save(patch: RawSettings): void }) {
   }, []);
   // `target`이 문자열이 아니면 Rust 로더처럼 모든 대상이다.
   const target = (rule: unknown) => {
+    const pattern = objectOf(rule)?.pattern;
+    if (typeof pattern === "string" && pattern.startsWith("mcp:")) return "MCP";
     const id = objectOf(rule)?.target;
     return typeof id !== "string" || id === "*" ? "모든 대상" : names.get(id) ?? id;
   };

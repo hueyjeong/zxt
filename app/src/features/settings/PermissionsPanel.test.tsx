@@ -102,3 +102,11 @@ it("내장 로컬 대상의 규칙은 AI 패널과 같은 이름 내 PC로 보�
   const host = await open();
   expect(rows(host, "허용")).toEqual([["run:Get-Date", "내 PC"]]);
 });
+
+it("항상 허용으로 저장한 mcp: 규칙은 대상 MCP로 보이고 별표가 끝의 __ 뒤가 아니면 형식 오류다", async () => {
+  file = { permissions: { allow: [{ pattern: "mcp:fx__echo" }, { pattern: "mcp:fx__*" }, { pattern: "mcp:fx*" }, { pattern: "mcp:" },
+    { pattern: "mcp:fx__*__*" }] } };
+  const host = await open();
+  expect(rows(host, "허용")).toEqual([["mcp:fx__echo", "MCP"], ["mcp:fx__*", "MCP"], ["mcp:fx*", "형식 오류"], ["mcp:", "형식 오류"],
+    ["mcp:fx__*__*", "형식 오류"]]);
+});
