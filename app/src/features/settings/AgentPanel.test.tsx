@@ -26,7 +26,7 @@ it("shows instructions status, import candidates and skills without file content
   expect(invoke).toHaveBeenCalledWith("ai_extensions");
   expect(host.textContent).toContain("없음");
   expect(host.querySelector("ul")!.textContent).toBe("deploy 배포 절차Bad 폴더 이름이 스킬 이름 규칙에 맞지 않음");
-  invoke.mockResolvedValueOnce({ instructions: ["AGENTS.md", 12], candidates: ["codex"], skills: [] });
+  invoke.mockResolvedValueOnce({ instructions: ["AGENTS.md", 12, null], candidates: ["codex"], skills: [] });
   const button = [...host.querySelectorAll("button")].find(b => b.textContent === "~/.codex/AGENTS.md 가져오기")!;
   await act(async () => button.click());
   expect(invoke).toHaveBeenLastCalledWith("ai_instructions_import", { source: "codex" });
@@ -34,8 +34,14 @@ it("shows instructions status, import candidates and skills without file content
   expect(host.textContent).not.toContain("가져오기 ~");
 });
 
+it("shows an unreadable instructions file without import candidates", async () => {
+  const host = await mount({ instructions: ["AGENTS.md", 14, "읽을 수 없는 인코딩"], candidates: ["codex"], skills: [] });
+  expect(host.textContent).toContain("~/.zxt/AGENTS.md · 14 B · 읽을 수 없는 인코딩");
+  expect([...host.querySelectorAll("button")].map(b => b.textContent)).not.toContain("~/.codex/AGENTS.md 가져오기");
+});
+
 it("imports a skill folder and shows a failure", async () => {
-  const host = await mount({ instructions: ["AGENTS.md", 3], candidates: [], skills: [] });
+  const host = await mount({ instructions: ["AGENTS.md", 3, null], candidates: [], skills: [] });
   invoke.mockRejectedValueOnce("같은 이름의 스킬 있음");
   const button = [...host.querySelectorAll("button")].find(b => b.textContent === "스킬 폴더 가져오기")!;
   await act(async () => button.click());

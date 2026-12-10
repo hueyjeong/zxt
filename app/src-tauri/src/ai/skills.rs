@@ -201,8 +201,8 @@ fn unquote(value: &str) -> Result<String, String> {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Extensions {
-    /// 프롬프트에 들어가는 지침 파일 이름과 크기다. 없으면 `None`이다.
-    instructions: Option<(String, u64)>,
+    /// 가져오기가 덮어쓰지 않는 지침 파일 이름, 크기, 프롬프트에 넣지 못하는 까닭이다. 없으면 `None`이다.
+    instructions: Option<(String, u64, Option<&'static str>)>,
     /// 가져올 수 있는 다른 에이전트의 지침 파일 출처 ID다.
     candidates: Vec<&'static str>,
     skills: Vec<Skill>,
@@ -218,16 +218,37 @@ fn regular_file(path: &Path) -> Option<u64> {
     fs::symlink_metadata(path).ok().filter(fs::Metadata::is_file).map(|meta| meta.len())
 }
 
+/// 덮어쓰면 안 되는 첫 지침 파일과 크기, 상태다. 비었거나 ASCII 공백·UTF-8 BOM뿐인 일반 파일만 없는 것으로 본다.
+/// UTF-8이 아닌 파일, 읽지 못한 파일, 일반 파일이 아닌 항목은 있는 것으로 본다. 프롬프트 판정(`instructions::current`)과 따로 둔다.
+fn occupied(zxt: &Path) -> Option<(&'static str, u64, Option<&'static str>)> {
+    super::agent::instructions::FILES.iter().find_map(|file| {
+        let path = zxt.join(file);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => return Some((*file, 0, Some("읽을 수 없음"))),
+        };
+        if !meta.is_file() { return Some((*file, meta.len(), Some("일반 파일이 아님"))); }
+        let status = match fs::read(&path) {
+            Err(_) => Some("읽을 수 없음"),
+            Ok(bytes) => {
+                if bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes).iter().all(u8::is_ascii_whitespace) { return None; }
+                std::str::from_utf8(&bytes).err().map(|_| "읽을 수 없는 인코딩")
+            }
+        };
+        Some((*file, meta.len(), status))
+    })
+}
+
 pub(crate) fn extensions(zxt: &Path, user: &Path) -> Extensions {
-    let instructions = super::agent::instructions::current(zxt, usize::MAX)
-        .and_then(|(file, _)| Some((file.to_owned(), regular_file(&zxt.join(file))?)));
+    let instructions = occupied(zxt).map(|(file, size, status)| (file.to_owned(), size, status));
     let candidates = SOURCES.iter().filter(|(_, path)| regular_file(&user.join(path[0]).join(path[1])).is_some())
         .map(|(id, _)| *id).collect();
     Extensions { instructions, candidates, skills: list(zxt) }
 }
 
-/// 다른 에이전트의 지침 파일을 `~/.zxt/AGENTS.md`로 복사한다. 프롬프트에 들어가는(공백뿐이 아닌) 지침 파일이 있으면 덮어쓰지 않는다.
-/// 빈 `AGENTS.md`는 없는 것으로 보고 그 자리에 쓴다.
+/// 다른 에이전트의 지침 파일을 `~/.zxt/AGENTS.md`로 복사한다. 지침 파일이 있으면(`occupied`) 덮어쓰지 않는다.
+/// 비었거나 공백·BOM뿐인 `AGENTS.md`는 없는 것으로 보고 그 자리에 쓴다.
 pub(crate) fn import_instructions(zxt: &Path, user: &Path, source: &str) -> Result<(), String> {
     let (_, path) = SOURCES.iter().find(|(id, _)| *id == source).ok_or("가져올 출처 오류")?;
     let from = user.join(path[0]).join(path[1]);
@@ -235,15 +256,12 @@ pub(crate) fn import_instructions(zxt: &Path, user: &Path, source: &str) -> Resu
     if size > IMPORT_BYTES { return Err("가져올 파일이 너무 큼".into()); }
     let text = fs::read(&from).map_err(|error| format!("가져올 파일: {error}"))?;
     prepare(zxt)?;
-    if super::agent::instructions::current(zxt, usize::MAX).is_some() {
+    if occupied(zxt).is_some() {
         return Err("지침 파일 있음".into());
     }
     let target = zxt.join("AGENTS.md");
-    let empty = match fs::symlink_metadata(&target) {
-        Ok(meta) if meta.is_file() => true,
-        Ok(_) => return Err("지침 파일이 일반 파일이 아님".into()),
-        Err(_) => false,
-    };
+    // `occupied`를 지났으면 있는 `AGENTS.md`는 공백뿐인 일반 파일이다.
+    let empty = fs::symlink_metadata(&target).is_ok();
     fs::OpenOptions::new().write(true).truncate(empty).create_new(!empty).open(&target)
         .and_then(|mut file| std::io::Write::write_all(&mut file, &text))
         .map_err(|error| format!("지침 파일: {error}"))
@@ -339,7 +357,7 @@ pub(crate) async fn ai_instructions_import(source: String) -> Result<Extensions,
 /// 편집기 탭에서 열 지침 파일이다. 프롬프트에 들어가는 파일, 없으면 `AGENTS.md`이고 없으면 빈 파일로 만든다.
 pub(crate) fn instructions_file(zxt: &Path, user: &Path) -> Result<std::path::PathBuf, String> {
     prepare(zxt)?;
-    let file = extensions(zxt, user).instructions.map_or("AGENTS.md".into(), |(file, _)| file);
+    let file = extensions(zxt, user).instructions.map_or("AGENTS.md".into(), |(file, ..)| file);
     let path = zxt.join(file);
     match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
         Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(format!("지침 파일: {error}")),
@@ -542,6 +560,34 @@ mod tests {
     }
 
     #[test]
+    fn import_keeps_instructions_in_other_encodings() {
+        let user = tempfile::tempdir().unwrap();
+        let zxt = user.path().join(".zxt");
+        fs::create_dir_all(user.path().join(".claude")).unwrap();
+        fs::write(user.path().join(".claude").join("CLAUDE.md"), "클로드 지침").unwrap();
+        fs::create_dir_all(&zxt).unwrap();
+        let utf16: Vec<u8> = [0xFEFF].into_iter().chain("내 지침".encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        fs::write(zxt.join("AGENTS.md"), &utf16).unwrap();
+        let shown = extensions(&zxt, user.path());
+        assert_eq!(shown.instructions, Some(("AGENTS.md".into(), utf16.len() as u64, Some("읽을 수 없는 인코딩"))));
+        assert_eq!(import_instructions(&zxt, user.path(), "claude"), Err("지침 파일 있음".into()));
+        assert_eq!(fs::read(zxt.join("AGENTS.md")).unwrap(), utf16);
+    }
+
+    #[test]
+    fn import_fills_instructions_with_only_whitespace_and_bom() {
+        let user = tempfile::tempdir().unwrap();
+        let zxt = user.path().join(".zxt");
+        fs::create_dir_all(user.path().join(".claude")).unwrap();
+        fs::write(user.path().join(".claude").join("CLAUDE.md"), "클로드 지침").unwrap();
+        fs::create_dir_all(&zxt).unwrap();
+        fs::write(zxt.join("AGENTS.md"), b"\xEF\xBB\xBF \r\n\t").unwrap();
+        assert_eq!(extensions(&zxt, user.path()).instructions, None);
+        import_instructions(&zxt, user.path(), "claude").unwrap();
+        assert_eq!(fs::read_to_string(zxt.join("AGENTS.md")).unwrap(), "클로드 지침");
+    }
+
+    #[test]
     fn importing_copies_instructions_and_skill_folders_without_overwriting() {
         let user = tempfile::tempdir().unwrap();
         let zxt = user.path().join(".zxt");
@@ -552,7 +598,7 @@ mod tests {
         assert_eq!(import_instructions(&zxt, user.path(), "claude"), Err("가져올 파일 없음".into()));
         import_instructions(&zxt, user.path(), "codex").unwrap();
         assert_eq!(fs::read_to_string(zxt.join("AGENTS.md")).unwrap(), "코덱스 지침");
-        assert_eq!(extensions(&zxt, user.path()).instructions, Some(("AGENTS.md".into(), 16)));
+        assert_eq!(extensions(&zxt, user.path()).instructions, Some(("AGENTS.md".into(), 16, None)));
         assert_eq!(import_instructions(&zxt, user.path(), "codex"), Err("지침 파일 있음".into()));
         assert_eq!(import_instructions(&zxt, user.path(), "../x"), Err("가져올 출처 오류".into()));
 

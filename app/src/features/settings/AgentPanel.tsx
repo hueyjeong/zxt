@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 
 type Skill = { name: string; description: string; error?: string };
-export type Extensions = { instructions: [string, number] | null; candidates: string[]; skills: Skill[] };
+export type Extensions = { instructions: [string, number, string | null] | null; candidates: string[]; skills: Skill[] };
 
 const SOURCES: Record<string, string> = { claude: "~/.claude/CLAUDE.md", codex: "~/.codex/AGENTS.md" };
 
@@ -16,11 +16,11 @@ export function AgentPanel({ close }: { close(): void }) {
   };
   useEffect(() => run(invoke<Extensions>("ai_extensions")), []);
   if (!state) return error ? <p role="alert">{error}</p> : null;
-  const [file, size] = state.instructions ?? [];
+  const [file, size, status] = state.instructions ?? [];
   return <>
     {error && <p role="alert">{error}</p>}
     <h3>지침</h3>
-    <p>{file ? `~/.zxt/${file} · ${size} B` : "없음"}</p>
+    <p>{file ? `~/.zxt/${file} · ${size} B${status ? ` · ${status}` : ""}` : "없음"}</p>
     <button type="button" onClick={() => {
       setError("");
       invoke("ai_instructions_open").then(close, reason => setError(String(reason)));
