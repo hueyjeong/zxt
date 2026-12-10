@@ -12,7 +12,7 @@ import { AiSettingsDialog } from "./AiSettingsDialog";
 import { ModelPicker, type PickerModel } from "./ModelPicker";
 import { ContextRing } from "./ContextRing";
 import { refersToScreen } from "./screen";
-import type { AgentEvent, AgentRequest, CommandCard } from "./contracts";
+import type { AgentEvent, AgentRequest, CommandCard, CommandOp } from "./contracts";
 import {
   executionActive, type AiPanelProps, type ChatMessage, type ExecutionPhase, type ExecutionStatus, type Proposal,
   type ProposalTarget, type RecordedDecision,
@@ -58,6 +58,8 @@ function commandLabel({ status, code, detail }: CommandCard) {
     case "skipped": return `실행 안 함(${detail ?? ""})`;
   }
 }
+
+const STEP_OP: Record<CommandOp, string> = { and: "성공하면", or: "실패하면", then: "이어서", pipe: "출력 전달", background: "동시에" };
 
 function commandTone({ status, code }: CommandCard) {
   if (status === "pending") return "reviewing";
@@ -725,14 +727,30 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     return <article key={`c${command.seq}`} className="a01-card" data-kind="command" aria-label="명령" tabIndex={-1}>
       <header className="a01-card-head">
         <SquareTerminal className="a01-card-icon" aria-hidden="true" />
-        <span className="a01-card-command" data-field="target" title="대상">{visibleText(card.target)}</span>
+        <span className="a01-card-command" data-field="title" title="제목">{visibleText(card.title)}</span>
+        {card.risk === "danger" && <span className="a01-badge" data-state="failed" data-field="risk">{card.steps ? "위험" : "분해 불가"}</span>}
         <span className="a01-badge" data-state={commandTone(card)} role="status">{commandLabel(card)}</span>
       </header>
-      <pre className="a01-command-text" data-field="command">{blockText(card.command)}</pre>
+      <div className="a01-card-target">
+        <span className="a01-tag" title="대상"><SquareTerminal aria-hidden="true" /><span data-field="target">{visibleText(card.target)}</span></span>
+        {card.cwd && <span className="a01-tag" title="작업 위치"><Folder aria-hidden="true" /><span data-field="cwd">{visibleText(card.cwd)}</span></span>}
+      </div>
+      {card.explanation && <p className="a01-command-explanation">
+        <span className="a01-tag">모델 작성</span> <span data-field="explanation">{visibleText(card.explanation)}</span></p>}
+      {card.steps ? <>
+        <ol className="a01-command-steps" aria-label="단계">
+          {card.steps.map((step, index) => <li key={index} data-risk={step.risk}>
+            {step.op && <span className="a01-step-op">{STEP_OP[step.op]}</span>}
+            <code className="a01-command-text" data-field="step">{visibleText(step.text)}</code>
+            {step.risk === "danger" && <span className="a01-badge" data-state="failed">위험</span>}
+          </li>)}
+        </ol>
+        <details className="a01-fold">
+          <summary>원문</summary>
+          <pre className="a01-command-text" data-field="command">{blockText(card.command)}</pre>
+        </details>
+      </> : <pre className="a01-command-text" data-field="command">{blockText(card.command)}</pre>}
       {card.status === "failed" && card.detail && <p className="a01-inline-alert" data-field="detail">{visibleText(card.detail)}</p>}
-      {card.cwd && <div className="a01-card-target">
-        <span className="a01-tag" title="작업 위치"><Folder aria-hidden="true" /><span data-field="cwd">{visibleText(card.cwd)}</span></span>
-      </div>}
       {card.status === "pending" && onDecideCommand && <div className="a01-card-actions">
         <button type="button" className="ui-button primary" disabled={busy} onClick={() => void decideCommand(command, true)}>
           <Play aria-hidden="true" />실행</button>

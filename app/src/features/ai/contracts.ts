@@ -8,9 +8,15 @@ export type ModelOption = {
   provider?: string; info?: ModelInfo | null;
 };
 export type CommandStatus = "pending" | "queued" | "running" | "exited" | "failed" | "rejected" | "skipped";
+export type CommandRisk = "normal" | "danger";
+/** 앞 단계와 잇는 연산자다. `&&`, `||`, `;`·개행, `|`, `&` 순이다. */
+export type CommandOp = "and" | "or" | "then" | "pipe" | "background";
+export type CommandStep = Readonly<{ op: CommandOp | null; text: string; risk: CommandRisk }>;
 export type CommandCard = Readonly<{
   callId: string; target: string; command: string; cwd: string | null; status: CommandStatus;
   code: number | null; detail: string | null; output: string | null;
+  /** `steps`가 `null`이면 분해 불가다. */
+  title: string; explanation: string | null; steps: readonly CommandStep[] | null; risk: CommandRisk;
 }>;
 export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string }
   | { kind: "screenRequest"; requestId: number } | ({ kind: "command" } & CommandCard);

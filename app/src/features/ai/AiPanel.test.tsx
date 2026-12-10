@@ -874,7 +874,10 @@ describe("우클릭 메뉴", () => {
 });
 
 describe("에이전트 명령", () => {
-  const pending = { kind: "command", callId: "1", target: "웹 서버", command: "df -h\n", cwd: "/srv", status: "pending", code: null, detail: null, output: null } as const;
+  const pending = { kind: "command", callId: "1", target: "웹 서버", command: "df -h\n", cwd: "/srv", status: "pending", code: null, detail: null, output: null,
+    title: "디스크 확인", explanation: null, steps: [{ op: null, text: "df -h", risk: "normal" }], risk: "normal" } as const;
+  const fold = (article: Element | null, summary: string) =>
+    [...article?.querySelectorAll("details") ?? []].find((details) => details.querySelector("summary")?.textContent === summary);
 
   it("승인 대기 카드는 실행과 거부를 대화 ID와 카드 ID로만 보내고 결과를 접어 둔다", async () => {
     const props = setup();
@@ -884,7 +887,7 @@ describe("에이전트 명령", () => {
     await render({ ...props, onDecideCommand });
     await type("디스크 확인해 줘"); await click("전송");
     const article = host.querySelector('article[aria-label="명령"]');
-    expect(fields(article)).toEqual(["웹 서버", "df -h\n", "/srv"]);
+    expect(fields(article)).toEqual(["디스크 확인", "웹 서버", "/srv", "df -h", "df -h\n"]);
     expect(article?.querySelector('[role="status"]')?.textContent).toBe("승인 대기");
     const log = [...host.querySelectorAll(".a01-log > *")];
     expect(log.indexOf(article!)).toBeGreaterThan(log.findIndex((element) => element.textContent === "디스크 확인해 줘"));
@@ -896,8 +899,8 @@ describe("에이전트 명령", () => {
     await act(async () => { event({ ...pending, status: "exited", code: 0, output: "/dev/sda1 50%" }); end.resolve({ kind: "reply", content: "여유 50%" }); });
     expect(button("실행")).toBeUndefined();
     expect(article?.querySelector('[role="status"]')?.textContent).toBe("종료 코드 0");
-    expect(article?.querySelector("details")?.open).toBe(false);
-    expect(article?.querySelector("details pre")?.textContent).toBe("/dev/sda1 50%");
+    expect(fold(article, "출력")?.open).toBe(false);
+    expect(fold(article, "출력")?.querySelector("pre")?.textContent).toBe("/dev/sda1 50%");
   });
 
   it("거부 실패는 버튼을 다시 켜고 자동 실행은 켠 다음 전송부터 보낸다", async () => {
@@ -919,6 +922,39 @@ describe("에이전트 명령", () => {
     expect(button("자동 실행")?.getAttribute("aria-pressed")).toBe("true");
     await type("다시"); await click("전송");
     expect(props.onSendChat.mock.calls[1][0]).toMatchObject({ autoRun: true });
+  });
+
+  it("카드는 제목, 모델 작성 설명, 연산자 단계, 위험 배지를 그리고 원문은 접는다", async () => {
+    const props = setup();
+    props.onSendChat.mockImplementation(async (_, event) => {
+      event({ ...pending, command: "df -h && rm -rf /tmp/x || echo 실패; ls | wc -l", explanation: "여유 공간을 확인하고 임시 파일을 지운다", risk: "danger",
+        steps: [{ op: null, text: "df -h", risk: "normal" }, { op: "and", text: "rm -rf /tmp/x", risk: "danger" },
+          { op: "or", text: "echo 실패", risk: "normal" }, { op: "then", text: "ls", risk: "normal" }, { op: "pipe", text: "wc -l", risk: "normal" }] });
+      return { kind: "reply", content: "대기" };
+    });
+    await render(props);
+    await type("정리"); await click("전송");
+    const article = host.querySelector('article[aria-label="명령"]');
+    expect(fields(article)).toEqual(["디스크 확인", "위험", "웹 서버", "/srv", "여유 공간을 확인하고 임시 파일을 지운다",
+      "df -h", "rm -rf /tmp/x", "echo 실패", "ls", "wc -l", "df -h && rm -rf /tmp/x || echo 실패; ls | wc -l"]);
+    expect(article?.querySelector(".a01-command-explanation")?.textContent).toContain("모델 작성");
+    expect([...article!.querySelectorAll('[aria-label="단계"] li')].map((step) => step.textContent))
+      .toEqual(["df -h", "성공하면rm -rf /tmp/x위험", "실패하면echo 실패", "이어서ls", "출력 전달wc -l"]);
+    expect(fold(article, "원문")?.open).toBe(false);
+  });
+
+  it("분해 불가 명령은 원문을 펼치고 배지를 단다", async () => {
+    const props = setup();
+    props.onSendChat.mockImplementation(async (_, event) => {
+      event({ ...pending, command: "echo $(id)", title: "echo $(id)", steps: null, risk: "danger" });
+      return { kind: "reply", content: "대기" };
+    });
+    await render(props);
+    await type("확인"); await click("전송");
+    const article = host.querySelector('article[aria-label="명령"]');
+    expect(fields(article)).toEqual(["echo $(id)", "분해 불가", "웹 서버", "/srv", "echo $(id)"]);
+    expect(article?.querySelector('[aria-label="단계"]')).toBeNull();
+    expect(article?.querySelector('pre[data-field="command"]')?.closest("details")).toBeNull();
   });
 
   it("화면 요청에는 활성 탭 화면을 요청 ID와 함께 돌려준다", async () => {

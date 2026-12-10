@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::connections::{self, AgentRoute, profile::{Ssh, SshAuth}};
-use super::{Event, Result, Screen, bounded, command::{self, End, Outcome}};
+use super::{Event, Result, Screen, bounded, command::{self, End, Outcome}, permission::{self, Risk, Shell, Step}};
 use crate::ai::providers::Tool;
 
 pub(super) const LOCAL: &str = "local";
@@ -77,8 +77,10 @@ pub(super) fn definitions(blocked: bool) -> Vec<Tool> {
                     "targetId": {"type": "string", "description": "list_connections의 id"},
                     "command": {"type": "string", "description": "실행할 명령 원문"},
                     "cwd": {"type": "string", "description": "작업 위치. 생략하면 대상의 기본 위치"},
+                    "title": {"type": "string", "description": "카드 제목. 명령이 하는 일을 40자 이하로"},
+                    "explanation": {"type": "string", "description": "무엇을 왜 하는지 한두 문장"},
                 },
-                "required": ["targetId", "command"],
+                "required": ["targetId", "command", "title", "explanation"],
             }),
         });
     }
@@ -121,15 +123,34 @@ struct Item {
     cwd: Option<String>,
     /// 실행 전에 정해진 `실행 안 함` 사유다.
     skip: Option<&'static str>,
+    title: String,
+    explanation: Option<String>,
+    steps: Option<Vec<Step>>,
+    risk: Risk,
 }
 
 impl Item {
     fn card(&self, status: &'static str, code: Option<i32>, detail: Option<String>, output: Option<String>) -> Event {
         Event::Command {
             call_id: self.call_id.clone(), target: self.target.clone(), command: self.command.clone(), cwd: self.cwd.clone(),
-            status, code, detail, output,
+            status, code, detail, output, title: self.title.clone(), explanation: self.explanation.clone(),
+            steps: self.steps.clone(), risk: self.risk,
         }
     }
+}
+
+/// 카드의 제목·단계·위험이다. 제목이 없으면 첫 단계 원문을 쓴다.
+fn describe(command: &str, title: Option<String>, target: Option<&Target>) -> (String, Option<Vec<Step>>, Risk) {
+    let shell = if cfg!(windows) && matches!(target.map(|target| &target.route), Some(Route::Local(_))) { Shell::PowerShell } else { Shell::Posix };
+    let segments = permission::split(command, shell).ok();
+    let title = title.map(|title| title.trim().to_owned()).filter(|title| !title.is_empty())
+        .or_else(|| segments.as_ref().map(|segments| segments[0].text.clone()))
+        .unwrap_or_else(|| command.trim().lines().next().unwrap_or_default().to_owned());
+    let steps: Option<Vec<_>> = segments.map(|segments| segments.into_iter().map(|segment| Step {
+        risk: if permission::risky(&segment, shell) { Risk::Danger } else { Risk::Normal }, op: segment.op, text: segment.text,
+    }).collect());
+    let risk = if steps.as_ref().is_some_and(|steps| steps.iter().all(|step| step.risk == Risk::Normal)) { Risk::Normal } else { Risk::Danger };
+    (title.chars().take(40).collect(), steps, risk)
 }
 
 fn text(args: &Value, key: &str) -> Option<String> {
@@ -155,9 +176,11 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
             else if found.is_none() { Some("대상 없음") }
             else if !found.is_some_and(Target::runnable) { Some("실행할 수 없는 대상") }
             else { None };
+        let (title, steps, risk) = describe(&command, text(args, "title"), found);
         items.push(Item {
             index, call_id: next.to_string(), target: found.map_or_else(|| target_id.clone(), |target| target.name.clone()), target_id,
             revision: found.map_or(0, |target| target.revision), command, cwd, skip,
+            title, explanation: text(args, "explanation").filter(|text| !text.trim().is_empty()), steps, risk,
         });
     }
     let auto = host.auto();
