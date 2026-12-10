@@ -17,12 +17,20 @@ fn main() {
         eprintln!("[ERROR] 2026/12/11 00:00:00 You are not currently signed in. Please run `op signin --help` for instructions");
         exit(1);
     }
+    if mode == "unknown" {
+        eprintln!("[ERROR] 2026/12/11 00:00:00 something unexpected: only-a-fixture-password");
+        exit(6);
+    }
     let command: Vec<&str> = args.iter().map(String::as_str).collect();
     match command[..] {
+        ["item", "list", ..] if mode == "empty-output" => {}
+        ["item", "list", ..] if mode == "empty-array" => print!("[]"),
+        ["item", "list", ..] if mode == "other-fields" => print!(r#"[{{"uuid":"x","overview":{{"title":"fixture server"}}}}]"#),
+        ["item", "list", ..] if mode == "not-json" => print!("fixture server"),
         ["item", "list", "--categories", "Login", "--format", "json"] => print!(
             r#"[{{"id":"{ITEM}mn","title":"fixture server","version":1,"vault":{{"id":"{VAULT}","name":"Private"}},"category":"LOGIN","additional_information":"deploy","urls":[{{"href":"ssh://dev.example.test"}}]}},
 {{"id":"bad-id","title":"fixture note","vault":{{"id":"{VAULT}"}},"category":"LOGIN"}},
-{{"id":"{ITEM}xx","title":"fixture note 2","vault":{{"id":"{VAULT}"}},"category":"SECURE_NOTE"}}]"#
+{{"title":"fixture note 2","category":"LOGIN"}}]"#
         ),
         ["read", "--no-newline", reference] if reference == format!("op://{VAULT}/{ITEM}mn/password") => {
             print!("{}", if mode == "multiline" { "only-a-fixture\npassword" } else { "only-a-fixture-password" });

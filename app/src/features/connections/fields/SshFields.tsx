@@ -65,8 +65,7 @@ function PasswordStatus({ ssh, password, vault }: Readonly<{ ssh: SshInput; pass
   const vaultItem = section(section(useSettings(), "profiles"), targetId).vaultItem;
   const [query, setQuery] = useState<string>();
   const [items, setItems] = useState<readonly VaultItem[]>();
-  // 1Password 항목 ID는 `<보관함 ID>/<항목 ID>`다. 기록된 항목의 금고를 처음 값으로 쓴다.
-  const [provider, setProvider] = useState<VaultProvider>(() => typeof vaultItem === "string" && vaultItem.includes("/") ? "1password" : "bitwarden");
+  const [provider, setProvider] = useState<VaultProvider>("bitwarden");
   const [notice, setNotice] = useState<string>();
   const searching = query !== undefined;
   const { vaultSearch, vaultClose } = actions;
@@ -125,14 +124,18 @@ function PasswordStatus({ ssh, password, vault }: Readonly<{ ssh: SshInput; pass
       <IconButton icon={KeyRound} label="비밀번호 설정" disabled={!identity || busy} onClick={() => void set()} />
       <IconButton icon={Trash2} label="비밀번호 삭제" disabled={!stored || busy} onClick={() => setConfirming(true)} />
       {vaultImport && <IconButton icon={Vault} label="금고에서 가져오기" disabled={!identity || busy || searching}
-        onClick={() => setQuery(ssh.host)} />}
+        onClick={() => {
+          // 1Password 항목 ID는 `<보관함 ID>/<항목 ID>`다. 검색 창을 열 때 기록된 항목의 금고를 고른다.
+          setProvider(typeof vaultItem === "string" && vaultItem.includes("/") ? "1password" : "bitwarden");
+          setQuery(ssh.host);
+        }} />}
       {vaultImport && typeof vaultItem === "string" && <IconButton icon={RefreshCw} label="금고에서 다시 가져오기"
         disabled={!identity || busy || searching} onClick={() => importItem(vaultItem, true)} />}
     </span>
     {searching && <div className="vault-search">
       <span className="path-input">
         <select aria-label="금고" value={provider} disabled={busy}
-          onChange={event => { setProvider(event.target.value as VaultProvider); setItems(undefined); }}>
+          onChange={event => { setProvider(event.target.value as VaultProvider); setItems(undefined); setError(undefined); }}>
           <option value="bitwarden">Bitwarden</option>
           <option value="1password">1Password</option>
         </select>

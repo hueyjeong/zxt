@@ -6,7 +6,7 @@ use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 use tauri::{Manager, State, Webview, ipc::Invoke};
 
-use super::{Error, onepassword::OnePassword, vault::{Bitwarden, Item, Provider, Vault}};
+use super::{Error, onepassword::OnePassword, vault::{Bitwarden, Failure, Item, Provider, Vault}};
 use crate::{connections::ipc::{EditError, PasswordIdentity}, desktop_dialog::{Charset, PromptSpec}, terminal::Sessions};
 
 const PROMPT: PromptSpec = PromptSpec {
@@ -127,9 +127,10 @@ pub(crate) fn dispatch(invoke: Invoke) {
     handler(invoke);
 }
 
-fn message(provider: Provider, error: Error) -> String {
+fn message(provider: Provider, failure: impl Into<Failure>) -> String {
+    let Failure { error, detail } = failure.into();
     let name = provider.name();
-    match error {
+    let text = match error {
         Error::VaultUnavailable => format!("{name} CLI 없음"),
         Error::UntrustedExecutable => format!("{name} CLI 위치를 신뢰할 수 없음"),
         Error::VaultUnauthenticated => format!("{name} CLI 로그인 필요"),
@@ -137,7 +138,12 @@ fn message(provider: Provider, error: Error) -> String {
         Error::ItemMissing => "금고 항목 없음".into(),
         Error::InvalidPassword => "금고 항목의 비밀번호 형식 오류".into(),
         Error::InvalidRequest => "검색어 오류".into(),
+        Error::ResponseUnknown => format!("{name} 응답 형식을 읽을 수 없음"),
         _ => format!("{name} CLI 실패"),
+    };
+    match detail {
+        Some(detail) => format!("{text}: {}", shown(&detail)),
+        None => text,
     }
 }
 
@@ -161,9 +167,9 @@ async fn opened(session: &VaultSession, caller: &Webview, document: u64, provide
         vault.lock().await;
     }
     if provider == Provider::OnePassword {
-        return OnePassword::locate().map(Vault::OnePassword).map_err(|error| message(provider, error));
+        return OnePassword::locate().map(Vault::OnePassword).map_err(|failure| message(provider, failure));
     }
-    let message = |error| message(provider, error);
+    let message = |error: Error| message(provider, error);
     let mut vault = Bitwarden::locate().map_err(message)?;
     let Some(master) = crate::secrets::prompt(caller, &PROMPT, "Bitwarden".into()).await? else {
         return Err("잠금 해제 취소됨".into());
@@ -224,7 +230,7 @@ async fn vault_search(webview: Webview, state: State<'_, VaultSession>, query: S
     let document = current_document(&webview)?;
     let seen = state.closes(webview.label());
     let vault = opened(&state, &webview, document, provider).await?;
-    let result = vault.search(&query).await.map_err(|error| message(provider, error));
+    let result = vault.search(&query).await.map_err(|failure| message(provider, failure));
     state.keep(webview.label(), document, vault, alive(&webview, document), seen).await;
     result
 }
@@ -242,7 +248,7 @@ async fn vault_import(
         _ => "접속 정보 오류".into(),
     })?;
     let provider = Provider::of(&item_id).ok_or_else(|| message(Provider::Bitwarden, Error::InvalidRequest))?;
-    let message = |error| message(provider, error);
+    let message = |failure: Failure| message(provider, failure);
     let document = current_document(&webview)?;
     let seen = state.closes(webview.label());
     let mut vault = opened(&state, &webview, document, provider).await?;
@@ -251,15 +257,10 @@ async fn vault_import(
         if !confirm(&webview, confirm_text(&item, &target, &identity.shown)).await? {
             return Ok(false);
         }
-        let mut password = vault.password(&item_id).await.map_err(message)?;
         // 확인 창이 열린 동안 문서가 바뀌었거나 창이 닫히는 중이면 저장하지 않는다.
-        current_document(&webview).and_then(|now| if now == document { Ok(()) } else { Err("창이 바뀌었습니다".into()) })?;
+        let unchanged = || current_document(&webview).and_then(|now| if now == document { Ok(()) } else { Err("창이 바뀌었습니다".into()) });
         let name = identity.name;
-        tokio::task::spawn_blocking(move || crate::secrets::replace(&name, &mut password))
-            .await
-            .map_err(|_| "OS 자격 증명 저장소를 사용할 수 없습니다".to_string())?
-            .map_err(|_| "OS 자격 증명 저장소에 저장하지 못했습니다".to_string())?;
-        Ok(true)
+        store_password(&vault, &item_id, provider, unchanged, move |mut password| crate::secrets::replace(&name, &mut password)).await
     }
     .await;
     if close {
@@ -268,6 +269,20 @@ async fn vault_import(
         state.keep(webview.label(), document, vault, alive(&webview, document), seen).await;
     }
     result
+}
+
+/// 확인 뒤 단계다. 금고에서 읽은 비밀번호는 `store`(OS 저장소 쓰기)에만 넘기고, 결과에는 저장 여부만 남는다.
+async fn store_password<E: Send + 'static>(
+    vault: &Vault, item_id: &str, provider: Provider, unchanged: impl FnOnce() -> Result<(), String>,
+    store: impl FnOnce(zeroize::Zeroizing<Vec<u8>>) -> Result<(), E> + Send + 'static,
+) -> Result<bool, String> {
+    let password = vault.password(item_id).await.map_err(|failure| message(provider, failure))?;
+    unchanged()?;
+    tokio::task::spawn_blocking(move || store(password))
+        .await
+        .map_err(|_| "OS 자격 증명 저장소를 사용할 수 없습니다".to_string())?
+        .map_err(|_| "OS 자격 증명 저장소에 저장하지 못했습니다".to_string())?;
+    Ok(true)
 }
 
 /// 설정에 남은 대상의 금고 항목 ID다.
@@ -338,10 +353,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn op_read_output_reaches_only_the_store_function() {
+        let (dir, op) = super::super::onepassword::tests::fixture();
+        let vault = Vault::OnePassword(op);
+        let item = super::super::onepassword::tests::ITEM;
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let sink = stored.clone();
+        let result = store_password(&vault, item, Provider::OnePassword, || Ok(()), move |password| {
+            sink.lock().unwrap().extend_from_slice(&password);
+            Ok::<_, ()>(())
+        }).await;
+        assert_eq!(result, Ok(true));
+        assert_eq!(stored.lock().unwrap().as_slice(), b"only-a-fixture-password");
+        // 문서가 바뀌었거나 읽기에 실패하면 저장 함수는 불리지 않고, 오류 문구에도 비밀번호가 없다.
+        let never = |_| -> Result<(), ()> { panic!("저장하면 안 된다") };
+        assert_eq!(store_password(&vault, item, Provider::OnePassword, || Err("창이 바뀌었습니다".into()), never).await,
+            Err("창이 바뀌었습니다".into()));
+        std::fs::write(dir.path().join("mode"), "multiline").unwrap();
+        let error = store_password(&vault, item, Provider::OnePassword, || Ok(()), never).await.unwrap_err();
+        assert_eq!(error, "금고 항목의 비밀번호 형식 오류");
+        let searched = serde_json::to_string(&vault.search("server").await.unwrap()).unwrap();
+        assert!(!searched.contains("fixture-password") && !searched.contains("only-a-fixture"), "{searched}");
+    }
+
     #[test]
     fn messages_name_the_selected_vault() {
         assert_eq!(message(Provider::OnePassword, Error::VaultUnauthenticated), "1Password CLI 로그인 필요");
         assert_eq!(message(Provider::Bitwarden, Error::VaultUnavailable), "Bitwarden CLI 없음");
+        let rejected = Failure { error: Error::UntrustedExecutable, detail: Some("C:\\Users\\u\\AppData\\Local\\Microsoft\\WinGet\\Links\\op.exe".into()) };
+        assert_eq!(message(Provider::OnePassword, rejected),
+            "1Password CLI 위치를 신뢰할 수 없음: C:\\Users\\u\\AppData\\Local\\Microsoft\\WinGet\\Links\\op.exe");
+        let failed = Failure { error: Error::VaultFailed, detail: Some("종료 코드 6".into()) };
+        assert_eq!(message(Provider::OnePassword, failed), "1Password CLI 실패: 종료 코드 6");
+        assert_eq!(message(Provider::OnePassword, Error::ResponseUnknown), "1Password 응답 형식을 읽을 수 없음");
         let provider: Provider = serde_json::from_value(serde_json::json!("1password")).unwrap();
         assert_eq!(provider, Provider::OnePassword);
     }

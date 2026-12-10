@@ -337,6 +337,19 @@ impl Provider {
     }
 }
 
+/// 금고 명령의 실패다. `detail`은 화면 문구 뒤에 붙는 짧은 사실(거부된 경로, 종료 코드)이고 비밀을 담지 않는다.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub(crate) error: Error,
+    pub(crate) detail: Option<String>,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self { error, detail: None }
+    }
+}
+
 /// 두 금고가 공유하는 동작(검색, 항목, 비밀번호)이다. 잠금 해제 방식은 금고마다 다르다.
 pub(crate) enum Vault {
     Bitwarden(Bitwarden),
@@ -348,16 +361,16 @@ impl Vault {
         match self { Self::Bitwarden(_) => Provider::Bitwarden, Self::OnePassword(_) => Provider::OnePassword }
     }
 
-    pub(crate) async fn search(&self, query: &str) -> Result<Vec<Item>, Error> {
-        match self { Self::Bitwarden(vault) => vault.search(query).await, Self::OnePassword(vault) => vault.search(query).await }
+    pub(crate) async fn search(&self, query: &str) -> Result<Vec<Item>, Failure> {
+        match self { Self::Bitwarden(vault) => Ok(vault.search(query).await?), Self::OnePassword(vault) => vault.search(query).await }
     }
 
-    pub(crate) async fn item(&self, id: &str) -> Result<Item, Error> {
-        match self { Self::Bitwarden(vault) => vault.item(id).await, Self::OnePassword(vault) => vault.item(id).await }
+    pub(crate) async fn item(&self, id: &str) -> Result<Item, Failure> {
+        match self { Self::Bitwarden(vault) => Ok(vault.item(id).await?), Self::OnePassword(vault) => vault.item(id).await }
     }
 
-    pub(crate) async fn password(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
-        match self { Self::Bitwarden(vault) => vault.password(id).await, Self::OnePassword(vault) => vault.password(id).await }
+    pub(crate) async fn password(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
+        match self { Self::Bitwarden(vault) => Ok(vault.password(id).await?), Self::OnePassword(vault) => vault.password(id).await }
     }
 
     /// Bitwarden은 `bw lock`으로 세션 키를 무효화한다. 1Password는 ZXT가 세션을 갖지 않아 할 일이 없다.
