@@ -64,6 +64,14 @@ export function passwordIdentity(targetId: string, ssh: Pick<SshInput, "host" | 
     ? { targetId, host: ssh.host, port: Number(ssh.port), account: ssh.account } : null;
 }
 
+/** 호스트 칸에 붙여 넣은 `계정@호스트:포트`를 나눈다. 계정과 포트가 모두 없거나 나눌 수 없으면 null이다. */
+export function splitHostInput(text: string): Readonly<{ host: string; port?: string; account?: string }> | null {
+  const match = /^(?:([^@\s]+)@)?(\[[^\]\s]+\]|[^:@\s[\]]+)(?::(\d{1,5}))?$/.exec(text.trim());
+  if (!match || (!match[1] && !match[3])) return null;
+  const [, account, host, port] = match;
+  return { host: host.replace(/^\[(.*)\]$/, "$1"), ...(port && { port }), ...(account && { account }) };
+}
+
 export const identityKey = ({ targetId, host, port, account }: PasswordIdentity) => JSON.stringify([targetId, host, port, account]);
 
 /** 창을 닫을 때 남길 접속 신원이다. 저장했으면 저장한 초안, 취소했으면 원래 세션의 신원이며 비밀번호 인증일 때만 있다. */

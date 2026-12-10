@@ -33,6 +33,7 @@ pub mod local_auth {
     mod implementation;
     pub use self::implementation::run_askpass;
     pub(crate) use self::implementation::{Askpass, Error, Exchange, MAX_PASSWORD, Process};
+    pub(crate) use self::implementation::vault_ipc;
     #[cfg(feature = "stored-auth")]
     pub(crate) use self::implementation::{
         Approval, Bitwarden, Document, HelperTrust, Pending, TrustedFile, installed_helper,
@@ -74,6 +75,7 @@ pub fn run() {
         .manage(SftpIpc::default())
         .manage(editor::nano_bridge::NanoBridge::default())
         .manage(StorageIpc::default())
+        .manage(local_auth::vault_ipc::VaultSession::default())
         .manage(ai::ipc::State::default())
         .manage(ai::agent::State::default())
         .manage(ai::execution::State::default())
@@ -163,6 +165,9 @@ pub fn run() {
                     invoke.resolver.reject("이 빌드에서는 저장 인증 기반 sudo 승격을 사용할 수 없습니다");
                     true
                 }
+            } else if local_auth::vault_ipc::handles(invoke.message.command()) {
+                local_auth::vault_ipc::dispatch(invoke);
+                true
             } else if ai::session_selection::handles(invoke.message.command()) {
                 ai::session_selection::dispatch(invoke);
                 true

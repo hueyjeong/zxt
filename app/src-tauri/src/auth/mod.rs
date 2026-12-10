@@ -2,8 +2,9 @@ pub(crate) mod peer;
 #[cfg(feature = "stored-auth")]
 pub(crate) mod sudo;
 mod transport;
-#[cfg(feature = "stored-auth")]
+// 금고에서 가져와 저장하는 경로는 배포 빌드에도 들어간다. 접속마다 조회하는 경로만 stored-auth에 있다.
 pub(crate) mod vault;
+pub(crate) mod vault_ipc;
 
 #[cfg(all(test, feature = "stored-auth"))]
 mod tests;

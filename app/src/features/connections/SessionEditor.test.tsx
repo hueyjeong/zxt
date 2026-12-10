@@ -550,3 +550,48 @@ describe("저장된 비밀번호", () => {
     expect(password.deletePassword).not.toHaveBeenCalled();
   });
 });
+describe("손 입력 줄이기", () => {
+  const ITEM = "21eb36c3-234d-439d-9e1f-1d3cc5ba8125";
+  const target: SavedTarget = { id: "server", displayName: "서버", defaultMethod: "ssh", ssh: {
+    host: "dev.example.test", port: 22, account: "deploy", transport: { kind: "direct" }, auth: { kind: "savedPassword" },
+  } };
+  const identity = { targetId: "server", host: "dev.example.test", port: 22, account: "deploy" };
+  const capabilities = async () => ({ storedAuth: false, savedPassword: true });
+
+  it("호스트 칸에 붙여 넣은 계정@호스트:포트를 세 칸에 나눠 채운다", async () => {
+    await render({ request: { target, revision: 1 } });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { getData: () => "admin@10.0.0.5:2222" } });
+    await act(async () => { control("호스트")!.dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(true);
+    expect([control("호스트")!.value, control("포트")!.value, control("계정")!.value]).toEqual(["10.0.0.5", "2222", "admin"]);
+  });
+
+  it("금고에서 고른 항목을 가져오고 항목 ID를 설정에 남긴 뒤 금고를 잠근다", async () => {
+    const password = {
+      passwordState: vi.fn(async () => ({ passwordSaved: false })),
+      setPassword: vi.fn(async () => ({ passwordSaved: true })),
+      deletePassword: vi.fn(async () => ({ passwordSaved: false })),
+      vaultSearch: vi.fn(async () => [{ id: ITEM, name: "dev 서버", username: "deploy" }]),
+      vaultImport: vi.fn(async () => true),
+      vaultClose: vi.fn(async () => null),
+    };
+    vi.mocked(invoke).mockImplementation(async command => command === "settings_update"
+      ? { settings: { profiles: { server: { vaultItem: ITEM } } } } : undefined);
+    await render({ request: { target, revision: 1 }, password, capabilities });
+    expect(button("금고에서 다시 가져오기")).toBeUndefined();
+    await press("금고에서 가져오기");
+    const search = host.querySelector<HTMLInputElement>('input[aria-label="금고 검색"]')!;
+    expect(search.value).toBe("dev.example.test");
+    await press("검색");
+    expect(password.vaultSearch).toHaveBeenCalledWith("dev.example.test");
+    await press("dev 서버 · deploy");
+    expect(password.vaultImport).toHaveBeenCalledWith(identity, ITEM, false);
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("settings_update", { patch: { profiles: { server: { vaultItem: ITEM } } } });
+    expect(password.vaultClose).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('input[aria-label="금고 검색"]')).toBeNull();
+    expect(host.querySelector(".password-status output")?.textContent).toBe("저장됨");
+    await press("금고에서 다시 가져오기");
+    expect(password.vaultImport).toHaveBeenLastCalledWith(identity, ITEM, true);
+  });
+});

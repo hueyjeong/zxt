@@ -36,6 +36,8 @@
 .session-editor .path-input input { flex: 1; min-width: 0; }
 .session-editor .password-status { display: flex; align-items: center; gap: 4px; }
 .session-editor .password-status output { flex: 1; }
+.session-editor .vault-search { display: flex; flex-direction: column; gap: 4px; }
+.session-editor .vault-search > button { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-editor .editor-field output { overflow-wrap: anywhere; }
 .session-editor .editor-method { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
 .session-editor .editor-method fieldset { margin-block: 8px; }

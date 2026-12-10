@@ -1,9 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { FolderOpen, KeyRound, Trash2 } from "lucide-react";
-import type { KeyKind, PasswordActions, PasswordIdentity } from "../connectionIpc";
+import { FolderOpen, KeyRound, RefreshCw, Search, Trash2, Vault, X } from "lucide-react";
+import type { KeyKind, PasswordActions, PasswordIdentity, VaultItem } from "../connectionIpc";
 import { DeleteDialog } from "../DeleteDialog";
 import type { SshAuth, SshInput } from "../profiles";
-import { editError, identityKey, passwordIdentity } from "../sessionEditorState";
+import { editError, identityKey, passwordIdentity, splitHostInput } from "../sessionEditorState";
+import { section, updateSettings, useSettings } from "../../settings/settings";
 import { IconButton } from "../../ui/controls";
 import { Field, type FieldProps } from "./Field";
 
@@ -58,6 +59,35 @@ function PasswordStatus({ ssh, password }: Readonly<{ ssh: SshInput; password: P
   const key = identity && identityKey(identity);
   const stored = key !== null && known.get(key) === true;
   const remember = (value: boolean) => key && setKnown(map => new Map(map).set(key, value));
+  const vaultItem = section(section(useSettings(), "profiles"), targetId).vaultItem;
+  const [query, setQuery] = useState<string>();
+  const [items, setItems] = useState<readonly VaultItem[]>([]);
+  const searching = query !== undefined;
+  const { vaultSearch, vaultImport, vaultClose } = actions;
+  // 검색 창이 열린 동안만 금고 세션이 있다. 창을 닫거나 편집 창이 사라지면 잠근다.
+  useEffect(() => searching ? () => void vaultClose?.().catch(() => undefined) : undefined, [searching, vaultClose]);
+
+  async function run(task: () => Promise<void>) {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await task();
+    } catch (reason) {
+      setError(editError(reason).error);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const search = () => vaultSearch && query?.trim() && void run(async () => setItems(await vaultSearch(query)));
+  /** 확인 창에서 저장하면 항목 ID를 설정에 남긴다. 다시 가져오기는 끝난 뒤 바로 잠근다. */
+  const importItem = (itemId: string, close: boolean) => identity && vaultImport && void run(async () => {
+    if (!await vaultImport(identity, itemId, close)) return;
+    remember(true);
+    onSet?.(identity);
+    setQuery(undefined);
+    setItems([]);
+    await updateSettings({ profiles: { [targetId]: { vaultItem: itemId } } });
+  });
 
   async function set() {
     if (!identity) return;
@@ -82,7 +112,22 @@ function PasswordStatus({ ssh, password }: Readonly<{ ssh: SshInput; password: P
       <output>{stored ? "저장됨" : "없음"}</output>
       <IconButton icon={KeyRound} label="비밀번호 설정" disabled={!identity || busy} onClick={() => void set()} />
       <IconButton icon={Trash2} label="비밀번호 삭제" disabled={!stored || busy} onClick={() => setConfirming(true)} />
+      {vaultImport && <IconButton icon={Vault} label="금고에서 가져오기" disabled={!identity || busy || searching}
+        onClick={() => setQuery(ssh.host)} />}
+      {vaultImport && typeof vaultItem === "string" && <IconButton icon={RefreshCw} label="금고에서 다시 가져오기"
+        disabled={!identity || busy || searching} onClick={() => importItem(vaultItem, true)} />}
     </span>
+    {searching && <div className="vault-search">
+      <span className="path-input">
+        <input aria-label="금고 검색" value={query} spellCheck={false} onChange={event => setQuery(event.target.value)}
+          onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); search(); } }} />
+        <IconButton icon={Search} label="검색" disabled={busy || !query.trim()} onClick={search} />
+        <IconButton icon={X} label="닫기" onClick={() => { setQuery(undefined); setItems([]); }} />
+      </span>
+      {items.map(item => <button key={item.id} type="button" disabled={busy} onClick={() => importItem(item.id, false)}>
+        {item.username ? `${item.name} · ${item.username}` : item.name}
+      </button>)}
+    </div>}
     {error && <div className="field-error">{error}</div>}
     {confirming && identity && <DeleteDialog name={`${identity.account}@${identity.host}:${identity.port} 비밀번호`}
       onClose={() => setConfirming(false)}
@@ -124,7 +169,13 @@ export function SshFields({ ssh, edit, storedAuth, savedPassword = false, ssm, p
   const text = (field: keyof SshInput & ("host" | "port" | "account" | "hostKeyFingerprint"), label: string, numeric?: true) =>
     <Field label={label} error={error(`ssh.${field}`)}>
       <input value={ssh[field]} inputMode={numeric && "numeric"} spellCheck={false}
-        onChange={event => edit({ [field]: event.target.value }, `ssh.${field}`)} onBlur={() => touch(`ssh.${field}`)} />
+        onChange={event => edit({ [field]: event.target.value }, `ssh.${field}`)} onBlur={() => touch(`ssh.${field}`)}
+        onPaste={field === "host" ? event => {
+          const parts = splitHostInput(event.clipboardData.getData("text"));
+          if (!parts) return;
+          event.preventDefault();
+          edit(parts, "ssh.host");
+        } : undefined} />
     </Field>;
   return <>
     {text("host", "호스트")}

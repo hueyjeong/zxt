@@ -230,6 +230,12 @@ pub(crate) fn confirm_tunnel(window: &tauri::Window, description: String) -> Res
         .map_err(|_| "SSH 터널 승인 창을 열 수 없습니다".into())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn confirm_vault_import(window: &tauri::Window, description: String) -> Result<bool, String> {
+    dialogs::confirm(window, "금고에서 가져오기", description)
+        .map_err(|_| "금고 가져오기 확인 창을 열 수 없습니다".into())
+}
+
 pub(crate) fn confirm_remote_editor(window: &tauri::Window, description: String) -> Result<bool, String> {
     dialogs::confirm(window, "SSH nano 연동 승인", description)
         .map_err(|_| "SSH nano 연동 승인 창을 열 수 없습니다".into())

@@ -27,9 +27,9 @@ struct PasswordState {
 }
 
 /// 비밀번호 항목이 묶이는 대상 ID와 접속 신원이다. 저장 검증과 같은 규칙으로 검사한다.
-struct PasswordIdentity {
-    name: String,
-    shown: String,
+pub(crate) struct PasswordIdentity {
+    pub(crate) name: String,
+    pub(crate) shown: String,
 }
 
 impl PasswordIdentity {
@@ -41,7 +41,7 @@ impl PasswordIdentity {
         Ok(Self::new(&target_id, host, port, account))
     }
 
-    fn new(target_id: &str, host: String, port: u16, account: String) -> Result<Self, EditError> {
+    pub(crate) fn new(target_id: &str, host: String, port: u16, account: String) -> Result<Self, EditError> {
         if !secrets::SUPPORTED {
             return Err(EditError::Failed { message: "이 OS에서는 SSH 비밀번호를 저장할 수 없습니다".into() });
         }
@@ -82,7 +82,7 @@ struct Saved {
 /// 그룹과 대상 편집 명령, 시험 뒤 저장(`connection_save`)의 오류다. 편집 창이 필드 옆이나 상태 줄에 표시한다.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-pub(super) enum EditError {
+pub(crate) enum EditError {
     Invalid { field: &'static str },
     Conflict,
     Referenced { targets: Vec<String> },

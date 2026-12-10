@@ -13,6 +13,7 @@ fn main() {
         "terminal_close", "terminal_ai_report", "elevation_open", "elevation_open_remote", "workspace_window",
         "connection_test_start", "connection_test_wait", "connection_test_cancel", "connection_save",
         "connection_capabilities", "connection_password_state", "connection_password_set", "connection_password_delete",
+        "vault_search", "vault_import", "vault_close",
         "connection_ssh_test_attach",
         "connections_load",
         "register_saved_ssh_host", "trust_saved_ssh_host", "connection_pick_key_file",
