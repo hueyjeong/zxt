@@ -401,6 +401,10 @@ impl History {
         if let Some(xml) = &snapshot { parts.push(Part::Screen(xml.clone())); }
         self.messages.push(Message { role: Role::User, parts });
         let mut tools = tools::definitions(host.policy().0);
+        // 지침과 스킬은 메시지를 보낼 때마다 다시 읽는다.
+        let home = instructions::home();
+        tools.extend(crate::ai::skills::tools(home.as_deref()));
+        let system = instructions::system(m.system(), home.as_deref(), m.binding.window);
         let mut rounds = 0;
         loop {
             self.maybe_compact(m, &tools, emit, undo).await?;
@@ -441,10 +445,6 @@ fn context_error(error: &str) -> bool {
     if error == super::OllamaError::RequestTooLarge.to_string() { return true; }
     let e = error.to_ascii_lowercase();
     (e.starts_with("http 400:") || e.starts_with("http 413:") || e.starts_with("http 422:")) &&
-        // 지침과 스킬은 메시지를 보낼 때마다 다시 읽는다.
-        let home = instructions::home();
-        tools.extend(crate::ai::skills::tools(home.as_deref()));
-        let system = instructions::system(m.system(), home.as_deref(), m.binding.window);
         ["context_length_exceeded", "maximum context length", "context window", "prompt is too long", "input token count exceeds", "input token count ("].iter().any(|s| e.contains(s))
 }
 
