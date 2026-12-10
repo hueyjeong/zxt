@@ -1,5 +1,5 @@
 //! 사용자에게 보낸 요청과 답만 메모리에 확정한다. 도구는 화면 읽기, 연결 목록, 승인된 명령 실행이다.
-mod command;
+pub(crate) mod command;
 mod compaction;
 mod permission;
 mod tools;

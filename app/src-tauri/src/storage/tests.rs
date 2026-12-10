@@ -627,3 +627,26 @@ async fn refreshed_external_credentials_from_another_account_stop_s3_requests() 
     // STS 한 번 뒤 S3 요청은 나가지 않는다.
     assert_eq!(transport.actual_requests().count(), 1);
 }
+
+#[tokio::test]
+async fn account_mismatch_is_remembered_without_exporting_again() {
+    use aws_credential_types::provider::{ProvideCredentials, future::ProvideCredentials as ProvideFuture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 내보내기를 흉내 낸다. 호출마다 횟수를 세고 늘 다른 계정이라고 답한다.
+    #[derive(Debug)]
+    struct Exports(std::sync::Arc<AtomicUsize>);
+    impl ProvideCredentials for Exports {
+        fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ProvideFuture::ready(Err(CredentialsError::provider_error(super::auth::ExportFailed(crate::ssm::CliError::CallerChanged))))
+        }
+    }
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let provider = super::auth::StopAfterMismatch::new(Exports(calls.clone()));
+    for _ in 0..3 {
+        let error = provider.provide_credentials().await.unwrap_err();
+        assert_eq!(sdk_error(Stage::ListBuckets, SdkError::<aws_sdk_s3::operation::list_buckets::ListBucketsError, HttpResponse>::construction_failure(error)).failure,
+            Failure::AccountMismatch);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

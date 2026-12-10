@@ -201,7 +201,7 @@ impl AwsS3 {
     /// `expected`가 없으면 연결 시험이다. 돌려준 STS 계정이 `tested_account_id`가 된다.
     async fn for_external_profile(scope: crate::ssm::Scope, expected: Option<&str>) -> Result<(Self, String), Error> {
         let region = scope.region().to_owned();
-        let provider = SharedCredentialsProvider::new(auth::External::new(scope, expected.map(str::to_owned)));
+        let provider = SharedCredentialsProvider::new(auth::StopAfterMismatch::new(auth::External::new(scope, expected.map(str::to_owned))));
         Self::verified_provider(&region, provider, expected, https(), SharedTimeSource::default()).await
     }
 

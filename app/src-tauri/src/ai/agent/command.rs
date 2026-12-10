@@ -55,7 +55,7 @@ impl Capture {
 }
 
 #[cfg(windows)]
-mod tree {
+pub(crate) mod tree {
     use std::{io, mem::size_of, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, ptr};
     use windows_sys::Win32::System::{
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -64,14 +64,14 @@ mod tree {
     };
 
     /// 자식과 그 자손을 묶은 작업 개체다. 핸들을 닫으면 남은 프로세스도 끝난다.
-    pub(super) struct Tree(OwnedHandle);
+    pub(crate) struct Tree(OwnedHandle);
 
-    pub(super) fn configure(command: &mut tokio::process::Command) {
+    pub(crate) fn configure(command: &mut tokio::process::Command) {
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
     impl Tree {
-        pub(super) fn adopt(child: &tokio::process::Child) -> io::Result<Self> {
+        pub(crate) fn adopt(child: &tokio::process::Child) -> io::Result<Self> {
             // SAFETY: 이름 없는 작업 개체를 만들고 성공한 핸들만 소유한다.
             let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
             if handle.is_null() { return Err(io::Error::last_os_error()); }
@@ -91,7 +91,7 @@ mod tree {
             Ok(job)
         }
 
-        pub(super) fn kill(&self) {
+        pub(crate) fn kill(&self) {
             // SAFETY: 소유한 작업 개체 핸들이다. 빈 작업 개체에도 성공한다.
             unsafe { TerminateJobObject(self.0.as_raw_handle(), 1); }
         }
@@ -99,13 +99,13 @@ mod tree {
 }
 
 #[cfg(unix)]
-mod tree {
+pub(crate) mod tree {
     use std::io;
 
     /// `setsid`로 만든 새 세션의 프로세스 그룹이다.
-    pub(super) struct Tree(libc::pid_t);
+    pub(crate) struct Tree(libc::pid_t);
 
-    pub(super) fn configure(command: &mut tokio::process::Command) {
+    pub(crate) fn configure(command: &mut tokio::process::Command) {
         // SAFETY: fork와 exec 사이에는 async-signal-safe인 setsid만 부른다.
         unsafe {
             command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
@@ -113,12 +113,12 @@ mod tree {
     }
 
     impl Tree {
-        pub(super) fn adopt(child: &tokio::process::Child) -> io::Result<Self> {
+        pub(crate) fn adopt(child: &tokio::process::Child) -> io::Result<Self> {
             let pid = child.id().ok_or(io::ErrorKind::NotFound)?;
             Ok(Self(libc::pid_t::try_from(pid).map_err(|_| io::ErrorKind::InvalidData)?))
         }
 
-        pub(super) fn kill(&self) {
+        pub(crate) fn kill(&self) {
             // SAFETY: 자식이 만든 그룹 번호로 신호만 보낸다. 그룹이 이미 없으면 ESRCH로 끝난다.
             unsafe { libc::killpg(self.0, libc::SIGKILL); }
         }

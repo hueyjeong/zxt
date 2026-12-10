@@ -161,3 +161,40 @@ impl ProvideCredentials for Provider {
         })
     }
 }
+
+/// 계정 불일치를 한 번 본 공급자는 탭이 살아 있는 동안 다시 내보내지 않는다.
+/// 생체 인증 창을 띄우는 `credential_process`가 S3 작업마다 다시 뜨지 않게 한다.
+#[derive(Debug)]
+pub(super) struct StopAfterMismatch<P> {
+    inner: P,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl<P> StopAfterMismatch<P> {
+    pub(super) fn new(inner: P) -> Self {
+        Self { inner, stopped: std::sync::atomic::AtomicBool::new(false) }
+    }
+}
+
+fn mismatch() -> CredentialsError {
+    CredentialsError::provider_error(ExportFailed(crate::ssm::CliError::CallerChanged))
+}
+
+impl<P: ProvideCredentials> ProvideCredentials for StopAfterMismatch<P> {
+    fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+        use std::{error::Error as _, sync::atomic::Ordering};
+        ProvideFuture::new(async move {
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(mismatch());
+            }
+            let result = self.inner.provide_credentials().await;
+            if let Err(error) = &result
+                && error.source().and_then(|source| source.downcast_ref::<ExportFailed>())
+                    .is_some_and(|ExportFailed(error)| *error == crate::ssm::CliError::CallerChanged)
+            {
+                self.stopped.store(true, Ordering::SeqCst);
+            }
+            result
+        })
+    }
+}

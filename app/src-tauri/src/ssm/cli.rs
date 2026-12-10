@@ -270,12 +270,13 @@ impl CommandSpec {
         if let Some((_, credentials)) = &self.bound {
             credentials.require_current()?;
         }
-        capture(self.command(), self.tool, timeout, cancel).await
+        // 사용자 설정 내보내기는 `credential_process`가 띄운 자손까지 한도에서 끝낸다.
+        capture(self.command(), self.tool, timeout, cancel, self.user_files.is_some()).await
     }
 
     #[cfg(test)]
     pub(super) async fn capture_fixture(&self, cancel: &CancellationToken, timeout: Duration) -> Result<Captured, CliError> {
-        capture(self.command(), self.tool, timeout, cancel).await
+        capture(self.command(), self.tool, timeout, cancel, false).await
     }
 
     pub(super) async fn capture_in(
@@ -285,7 +286,7 @@ impl CommandSpec {
     ) -> Result<Captured, CliError> {
         let mut cmd = self.command();
         cmd.current_dir(cwd);
-        capture(cmd, self.tool, LOOKUP_TIMEOUT, cancel).await
+        capture(cmd, self.tool, LOOKUP_TIMEOUT, cancel, false).await
     }
 
     pub(super) async fn login_with_config(
@@ -297,7 +298,7 @@ impl CommandSpec {
         if let Some(cache) = login_cache {
             command.env("AWS_LOGIN_CACHE_DIRECTORY", cache);
         }
-        capture(command, self.tool, LOGIN_TIMEOUT, cancel).await?.success()?;
+        capture(command, self.tool, LOGIN_TIMEOUT, cancel, false).await?.success()?;
         Ok(())
     }
 }
@@ -323,9 +324,14 @@ async fn capture(
     tool: Tool,
     time_limit: Duration,
     cancel: &CancellationToken,
+    tree: bool,
 ) -> Result<Captured, CliError> {
+    use crate::ai::agent::command::tree::{self, Tree};
     if cancel.is_cancelled() {
         return Err(CliError::Cancelled);
+    }
+    if tree {
+        tree::configure(&mut cmd);
     }
 
     let mut child = cmd
@@ -339,6 +345,19 @@ async fn capture(
             (io::ErrorKind::NotFound, Tool::Plugin) => CliError::PluginMissing,
             _ => CliError::ProcessIo,
         })?;
+    /// 끝날 때 남은 자손을 모두 끝낸다(Windows 작업 개체, Unix 프로세스 그룹).
+    struct KillTree(Tree);
+    impl Drop for KillTree {
+        fn drop(&mut self) { self.0.kill(); }
+    }
+    let _tree = match tree.then(|| Tree::adopt(&child)).transpose() {
+        Ok(tree) => tree.map(KillTree),
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(CliError::ProcessIo);
+        }
+    };
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let read_result = async {
