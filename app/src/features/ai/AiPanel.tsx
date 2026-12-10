@@ -391,7 +391,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
               <option value="side">사이드</option>
               <option value="main">메인</option>
             </select>
-            {place === "main" && <select className="a01-chip" aria-label="대상 탭" value={mainTab} onChange={(event) => setMainTab(event.target.value)}>
+            {place === "main" && <select className="a01-chip a01-target" aria-label="대상 탭" value={mainTab} onChange={(event) => setMainTab(event.target.value)}>
               <option value="">포커스 탭</option>
               {(props.terminalTabs ?? []).map((tab) => <option key={tab.sessionId} value={tab.sessionId}>{tab.name}</option>)}
             </select>}
