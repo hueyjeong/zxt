@@ -16,6 +16,8 @@ const PROMPT: PromptSpec = PromptSpec {
     charset: Charset::Utf8,
 };
 const IDLE: Duration = Duration::from_secs(5 * 60);
+// 앱 종료가 멈춘 `bw lock`을 기다리는 한도다.
+const EXIT_LIMIT: Duration = Duration::from_secs(3);
 
 /// 잠금을 푼 금고와 그 금고를 연 창·문서 번호, 마지막 사용 시각이다.
 struct Open {
@@ -29,6 +31,8 @@ struct Open {
 #[derive(Clone)]
 pub(crate) struct VaultSession {
     open: Arc<Mutex<Option<Open>>>,
+    /// 창마다 닫기 요청을 센다. 금고를 꺼내 쓰는 동안 값이 바뀌었으면 되돌리지 않고 잠근다.
+    closes: Arc<Mutex<std::collections::HashMap<String, u64>>>,
     idle: Duration,
 }
 
@@ -40,11 +44,16 @@ impl Default for VaultSession {
 
 impl VaultSession {
     fn with_idle(idle: Duration) -> Self {
-        Self { open: Arc::default(), idle }
+        Self { open: Arc::default(), closes: Arc::default(), idle }
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Open>> {
         self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 이 창의 닫기 요청 수다. 금고를 꺼내기 전에 읽어 `keep`에 넘긴다.
+    fn closes(&self, label: &str) -> u64 {
+        self.closes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(label).copied().unwrap_or(0)
     }
 
     /// 같은 창·문서가 유휴 한도 안에 연 금고만 꺼낸다. 다른 창·문서의 금고나 오래된 금고는 잠근다.
@@ -58,9 +67,10 @@ impl VaultSession {
         None
     }
 
-    /// 꺼낸 금고를 되돌린다. 그 문서가 이미 끝났으면(`alive`가 거짓) 잠근다. 유휴 한도가 지나면 스스로 잠근다.
-    async fn keep(&self, label: &str, document: u64, mut vault: Bitwarden, alive: bool) {
-        if !alive {
+    /// 꺼낸 금고를 되돌린다. 그 문서가 이미 끝났거나(`alive`가 거짓) 꺼낸 뒤 닫기 요청이 왔으면(`seen`과 다름) 잠근다.
+    /// 유휴 한도가 지나면 스스로 잠근다.
+    async fn keep(&self, label: &str, document: u64, mut vault: Bitwarden, alive: bool, seen: u64) {
+        if !alive || self.closes(label) != seen {
             vault.lock().await;
             return;
         }
@@ -83,6 +93,9 @@ impl VaultSession {
 
     /// 창의 문서가 끝나면 그 창이 연 금고를 잠근다. `None`이면 앱 종료라 창과 관계없이 잠근다.
     pub(crate) async fn end(&self, label: Option<&str>) {
+        if let Some(label) = label {
+            *self.closes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(label.into()).or_default() += 1;
+        }
         let open = {
             let mut slot = self.slot();
             if slot.as_ref().is_some_and(|open| label.is_none_or(|label| open.label == label)) { slot.take() } else { None }
@@ -90,6 +103,16 @@ impl VaultSession {
         if let Some(mut open) = open {
             open.vault.lock().await;
         }
+    }
+
+    /// 앱 종료에서 부른다. `bw lock`이 한도 안에 끝나지 않으면 자식을 끝내고 세션 키를 지운 채 돌아온다.
+    pub(crate) async fn shutdown(&self) {
+        self.end_within(EXIT_LIMIT).await;
+    }
+
+    async fn end_within(&self, limit: Duration) {
+        // 시간이 넘으면 꺼낸 금고와 실행 중인 `bw` 자식(`kill_on_drop`)이 함께 버려진다.
+        let _ = tokio::time::timeout(limit, self.end(None)).await;
     }
 
     /// 문서 이동과 창 닫기 콜백에서 부른다. `bw lock`은 백그라운드에서 끝낸다.
@@ -100,7 +123,7 @@ impl VaultSession {
 }
 
 pub(crate) fn dispatch(invoke: Invoke) {
-    let handler: fn(Invoke) -> bool = tauri::generate_handler![vault_search, vault_import, vault_close];
+    let handler: fn(Invoke) -> bool = tauri::generate_handler![vault_search, vault_import, vault_reimport, vault_close];
     handler(invoke);
 }
 
@@ -146,8 +169,11 @@ async fn opened(session: &VaultSession, caller: &Webview, document: u64) -> Resu
 
 /// 확인 창에 넣는 금고 값이다. 제어 문자는 `\u{..}`로 바꾸고 80자에서 자른다.
 fn shown(text: &str) -> String {
+    // 제어 문자와 글자 순서를 바꾸는 서식 문자(양방향, 폭 없는 문자)를 드러낸다.
+    let hidden = |c: char| c.is_control()
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
     let mut shown: String = text.chars().take(80).flat_map(|c| {
-        if c.is_control() { c.escape_unicode().collect::<Vec<_>>() } else { vec![c] }
+        if hidden(c) { c.escape_unicode().collect::<Vec<_>>() } else { vec![c] }
     }).collect();
     if text.chars().nth(80).is_some() {
         shown.push('…');
@@ -187,9 +213,10 @@ async fn confirm(caller: &Webview, text: String) -> Result<bool, String> {
 #[tauri::command]
 async fn vault_search(webview: Webview, state: State<'_, VaultSession>, query: String) -> Result<Vec<Item>, String> {
     let document = current_document(&webview)?;
+    let seen = state.closes(webview.label());
     let vault = opened(&state, &webview, document).await?;
     let result = vault.search(&query).await.map_err(message);
-    state.keep(webview.label(), document, vault, alive(&webview, document)).await;
+    state.keep(webview.label(), document, vault, alive(&webview, document), seen).await;
     result
 }
 
@@ -209,6 +236,7 @@ async fn vault_import(
         return Err(message(Error::InvalidRequest));
     }
     let document = current_document(&webview)?;
+    let seen = state.closes(webview.label());
     let mut vault = opened(&state, &webview, document).await?;
     let result = async {
         let item = vault.item(&item_id).await.map_err(message)?;
@@ -229,9 +257,28 @@ async fn vault_import(
     if close {
         vault.lock().await;
     } else {
-        state.keep(webview.label(), document, vault, alive(&webview, document)).await;
+        state.keep(webview.label(), document, vault, alive(&webview, document), seen).await;
     }
     result
+}
+
+/// 설정에 남은 대상의 금고 항목 ID다.
+fn vault_item(settings: &crate::settings::Settings, target_id: &str) -> Option<String> {
+    let item = settings.get("profiles")?.get(target_id)?.get("vaultItem")?.as_str()?;
+    valid_item(item).then(|| item.into())
+}
+
+/// 터미널 탭의 저장 비밀번호 인증 실패 뒤 부른다. 접속 신원은 저장된 연결 설정에서,
+/// 항목 ID는 `profiles.<대상 ID>.vaultItem`에서 읽고 WebView 인자로 받지 않는다. 끝나면 금고를 잠근다.
+#[tauri::command]
+async fn vault_reimport(webview: Webview, state: State<'_, VaultSession>, target_id: String) -> Result<bool, String> {
+    let directory = webview.path().app_config_dir().map_err(|_| "앱 설정 디렉터리를 찾을 수 없습니다".to_string())?;
+    let ssh = crate::connections::with_saved_ssh(&directory, &target_id, |saved| saved.map(|(_, ssh)| ssh))?
+        .filter(|ssh| matches!(ssh.auth, crate::connections::profile::SshAuth::SavedPassword {}))
+        .ok_or("저장 비밀번호 SSH 대상이 아닙니다")?;
+    let home = crate::home::zxt_home().ok_or("홈 디렉터리를 찾을 수 없습니다")?;
+    let item = vault_item(&crate::settings::load(&home)?.settings, &target_id).ok_or("금고 항목 기록 없음")?;
+    vault_import(webview, state, target_id, ssh.host, ssh.port, ssh.account, item, true).await
 }
 
 /// 가져오기 창을 닫을 때 부른다. 이 창이 연 금고만 잠근다.
@@ -258,6 +305,18 @@ mod tests {
         let text = confirm_text(&forged, "t", "a@h:22");
         assert_eq!(text.matches('\n').count(), 4, "{text}");
         assert!(text.contains("x\\u{a}대상: 가짜") && text.contains('…'), "{text}");
+        let reversed = confirm_text(&Item { name: "a\u{202E}b\u{2066}c\u{200B}".into(), username: None, id: String::new() }, "t", "a@h:22");
+        assert!(reversed.contains("a\\u{202e}b\\u{2066}c\\u{200b}"), "{reversed}");
+    }
+
+    #[test]
+    fn reimport_reads_only_a_valid_item_recorded_for_the_target() {
+        let item = "21eb36c3-234d-439d-9e1f-1d3cc5ba8125";
+        let settings = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let saved = settings(serde_json::json!({ "profiles": { "server": { "vaultItem": item } } }));
+        assert_eq!(vault_item(&saved, "server").as_deref(), Some(item));
+        assert_eq!(vault_item(&saved, "other"), None);
+        assert_eq!(vault_item(&settings(serde_json::json!({ "profiles": { "server": { "vaultItem": "--session" } } })), "server"), None);
     }
 
     async fn unlocked() -> (tempfile::TempDir, Bitwarden) {
@@ -270,12 +329,12 @@ mod tests {
     async fn another_document_gets_no_session_and_the_old_one_is_locked() {
         let session = VaultSession::default();
         let (dir, vault) = unlocked().await;
-        session.keep("main", 1, vault, true).await;
+        session.keep("main", 1, vault, true, 0).await;
         assert!(session.take("main", 2).await.is_none());
         assert!(session.slot().is_none());
         assert_eq!(super::super::vault::tests::events(&dir).matches("lock\n").count(), 1);
         let (_dir, vault) = unlocked().await;
-        session.keep("main", 1, vault, true).await;
+        session.keep("main", 1, vault, true, 0).await;
         assert!(session.take("main", 1).await.is_some_and(|vault| vault.has_session()));
     }
 
@@ -283,28 +342,55 @@ mod tests {
     async fn ending_the_owner_document_or_app_runs_bw_lock() {
         let session = VaultSession::default();
         let (dir, vault) = unlocked().await;
-        session.keep("main", 1, vault, true).await;
+        session.keep("main", 1, vault, true, 0).await;
         session.end(Some("other")).await;
         assert!(session.slot().is_some());
         session.end(Some("main")).await;
         assert!(session.slot().is_none());
         assert_eq!(super::super::vault::tests::events(&dir).matches("lock\n").count(), 1);
         let (dir, vault) = unlocked().await;
-        session.keep("main", 1, vault, true).await;
-        session.end(None).await;
+        session.keep("main", 1, vault, true, 0).await;
+        session.shutdown().await;
         assert_eq!(super::super::vault::tests::events(&dir).matches("lock\n").count(), 1);
         // 명령이 쓰는 동안 문서가 끝났으면 되돌리지 않고 잠근다.
         let (dir, vault) = unlocked().await;
-        session.keep("main", 1, vault, false).await;
+        session.keep("main", 1, vault, false, 0).await;
         assert!(session.slot().is_none());
         assert_eq!(super::super::vault::tests::events(&dir).matches("lock\n").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_close_while_a_command_holds_the_vault_locks_it_instead_of_keeping_it() {
+        let session = VaultSession::default();
+        let (dir, vault) = unlocked().await;
+        session.keep("main", 1, vault, true, 0).await;
+        let seen = session.closes("main");
+        let vault = session.take("main", 1).await.unwrap();
+        // 명령이 금고를 꺼내 쓰는 동안 검색 칸이 닫혔다.
+        session.end(Some("main")).await;
+        assert_eq!(super::super::vault::tests::events(&dir).matches("lock\n").count(), 0);
+        session.keep("main", 1, vault, true, seen).await;
+        assert!(session.slot().is_none());
+        assert_eq!(super::super::vault::tests::events(&dir).matches("lock\n").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn app_exit_stops_waiting_for_a_stuck_bw_lock_and_drops_the_key() {
+        let session = VaultSession::default();
+        let (dir, vault) = unlocked().await;
+        session.keep("main", 1, vault, true, 0).await;
+        std::fs::write(dir.path().join("mode"), "stuck-lock").unwrap();
+        let started = Instant::now();
+        session.end_within(Duration::from_millis(500)).await;
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(session.slot().is_none());
     }
 
     #[tokio::test]
     async fn the_session_is_locked_after_the_idle_limit() {
         let session = VaultSession::with_idle(Duration::from_millis(200));
         let (dir, vault) = unlocked().await;
-        session.keep("main", 1, vault, true).await;
+        session.keep("main", 1, vault, true, 0).await;
         for _ in 0..100 {
             if session.slot().is_none() && super::super::vault::tests::events(&dir).contains("lock\n") { return; }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -318,7 +404,7 @@ mod tests {
         let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
         let acl = context.runtime_authority_mut();
         let remote = Origin::Remote { url: "https://remote.example.invalid".parse().unwrap() };
-        for command in ["vault_search", "vault_import", "vault_close"] {
+        for command in ["vault_search", "vault_import", "vault_reimport", "vault_close"] {
             assert!(acl.resolve_access(command, "main", "main", &Origin::Local).is_some(), "{command}");
             assert!(acl.resolve_access(command, "main", "secondary", &Origin::Local).is_none(), "{command}");
             assert!(acl.resolve_access(command, "main", "main", &remote).is_none(), "{command}");

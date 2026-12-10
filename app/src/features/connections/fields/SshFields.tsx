@@ -171,7 +171,7 @@ function PathInput({ label, value, onChange, onBlur, onPick, ...aria }: PathInpu
 export function SshFields({ ssh, edit, storedAuth, savedPassword = false, ssm, pickKeyFile, password, error, touch }: Props) {
   const { auth } = ssh;
   const [pickError, setPickError] = useState<string>();
-  const [pasteError, setPasteError] = useState<string>();
+  const [pasteError, setPasteError] = useState<{ field: string; text: string }>();
   const keyPathError = pickError ?? error("ssh.auth.keyPath");
   // 취소(null)이면 입력값을 바꾸지 않는다. 실패는 입력 필드의 오류로 보인다.
   const pick = (kind: KeyKind, apply: (path: string) => void) => pickKeyFile && (() => {
@@ -179,17 +179,22 @@ export function SshFields({ ssh, edit, storedAuth, savedPassword = false, ssm, p
     pickKeyFile(kind).then(path => { if (path !== null) apply(path); }, reason => setPickError(editError(reason).error));
   });
   const text = (field: keyof SshInput & ("host" | "port" | "account" | "hostKeyFingerprint"), label: string, numeric?: true) =>
-    <Field label={label} error={(field === "host" && pasteError) || error(`ssh.${field}`)}>
+    <Field label={label} error={(field === pasteError?.field && pasteError.text) || error(`ssh.${field}`)}>
       <input value={ssh[field]} inputMode={numeric && "numeric"} spellCheck={false}
-        onChange={event => { if (field === "host") setPasteError(undefined); edit({ [field]: event.target.value }, `ssh.${field}`); }}
+        onChange={event => { if (field === pasteError?.field) setPasteError(undefined); edit({ [field]: event.target.value }, `ssh.${field}`); }}
         onBlur={() => touch(`ssh.${field}`)}
-        onPaste={field === "host" ? event => {
+        onPaste={field === "account" ? event => {
+          // 계정 칸에도 비밀번호가 든 주소는 넣지 않는다.
+          if (splitHostInput(event.clipboardData.getData("text")) !== "password") return;
+          event.preventDefault();
+          setPasteError({ field, text: "비밀번호가 든 주소" });
+        } : field === "host" ? event => {
           const parts = splitHostInput(event.clipboardData.getData("text"));
           const input = event.currentTarget;
           // 비밀번호가 든 주소는 어느 칸에도 넣지 않는다. 나누기는 칸 전체를 바꾸는 붙여 넣기에서만 한다.
           if (parts === "password") {
             event.preventDefault();
-            setPasteError("비밀번호가 든 주소");
+            setPasteError({ field, text: "비밀번호가 든 주소" });
           } else if (parts && (input.value === "" || (input.selectionStart === 0 && input.selectionEnd === input.value.length))) {
             event.preventDefault();
             setPasteError(undefined);

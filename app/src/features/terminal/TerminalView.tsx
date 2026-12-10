@@ -1,7 +1,8 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { RotateCcw } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { RotateCcw, Vault } from "lucide-react";
 import { registerScreen, terminalLines } from "../ai/screen";
 import { rightClick, type TerminalClipboard } from "./rightClick";
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
@@ -11,6 +12,7 @@ import { IconButton } from "../ui/controls";
 import { connectLocalTerminal, tauriIpc, type LocalTerminal, type LocalTerminalIpc, type TerminalStatus } from "./session";
 import { watchAiRun } from "./aiRun";
 import { useTerminalAppearance, type TerminalAppearance } from "./appearance";
+import { section, useSettings } from "../settings/settings";
 import "./terminal.css";
 
 export interface TerminalViewProps {
@@ -32,7 +34,11 @@ export interface TerminalViewProps {
   /** 열기에 실패하면 다시 연결 단추를 보인다. */
   readonly reconnect?: boolean;
   readonly ssoIpc?: SsoLoginIpc;
+  /** 저장 비밀번호 인증 실패 뒤 금고에서 다시 가져온다. 저장하면 true다. */
+  readonly vaultReimport?: (targetId: string) => Promise<boolean>;
 }
+
+const reimportFromVault = (targetId: string) => invoke<boolean>("vault_reimport", { targetId });
 
 function text(status: TerminalStatus) {
   switch (status.kind) {
@@ -45,7 +51,7 @@ function text(status: TerminalStatus) {
   }
 }
 
-export function TerminalView({ active, focusRequested, focusSeq, clipboard, label, targetId, ipc, remote, ssh, remoteEditor, elevation, closing, closeRef, onStatus, reconnect, ssoIpc }: TerminalViewProps) {
+export function TerminalView({ active, focusRequested, focusSeq, clipboard, label, targetId, ipc, remote, ssh, remoteEditor, elevation, closing, closeRef, onStatus, reconnect, ssoIpc, vaultReimport = reimportFromVault }: TerminalViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const session = useRef<LocalTerminal | undefined>(undefined);
   const clipboardRef = useRef(clipboard);
@@ -64,6 +70,8 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
   const applyAppearance = useRef<((next: TerminalAppearance) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus>({ kind: "opening" });
   const [aiRunning, setAiRunning] = useState(false);
+  const [vaultError, setVaultError] = useState<string>();
+  const settings = useSettings();
   const statusListener = useRef(onStatus);
   useLayoutEffect(() => { statusListener.current = onStatus; }, [onStatus]);
   // 세대를 올리면 기존 세션을 닫고 같은 대상으로 새 세션을 연다.
@@ -213,11 +221,21 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
   const message = text(status);
   const failed = status.kind === "failed" && !closing;
   const expired = failed && !!targetId && !elevation && ssoExpired(status.value);
+  const vaultItem = targetId === undefined ? undefined : section(section(settings, "profiles"), targetId).vaultItem;
+  const rejected = status.kind === "disconnected" && status.code === "authRejected" && typeof vaultItem === "string" && !closing;
+  const reimport = () => {
+    if (!targetId) return;
+    setVaultError(undefined);
+    vaultReimport(targetId).then(saved => { if (saved && !closingNow.current) reopen(); },
+      (error: unknown) => setVaultError(String(error)));
+  };
   return (
     <section className="terminal-view" aria-label={label} hidden={!active}>
       <div className="terminal-screen" ref={host} data-screen-source="" inert={closing || status.kind !== "running"} />
       {(message || aiRunning || expired || (failed && reconnect)) && <div className="terminal-status">
         {message && <span role="status">{message}</span>}
+        {rejected && <IconButton icon={Vault} label="금고에서 다시 가져오기" small onClick={reimport} />}
+        {rejected && vaultError && <span role="alert">{vaultError}</span>}
         {aiRunning && <span role="status">AI 실행 중</span>}
         {expired ? <SsoLoginAction login={ssoLogin} />
           : failed && reconnect && <IconButton icon={RotateCcw} label="다시 연결" small onClick={reopen} />}

@@ -18,6 +18,12 @@ const states = {
   starting: "준비 중", ready: "수신 준비됨", failed: "시작 실패", disconnected: "끊김",
 } satisfies Record<TunnelStatus["state"], string>;
 
+/** 목적지 포트를 채우는 서비스 목록이다. */
+export const SERVICES = {
+  rdp: ["RDP", 3389], vnc: ["VNC", 5900], postgresql: ["PostgreSQL", 5432], mysql: ["MySQL", 3306],
+  redis: ["Redis", 6379], http: ["HTTP", 80], https: ["HTTPS", 443],
+} as const;
+
 export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDesktop, ssoIpc }: Props) {
   const windows = /Windows/.test(navigator.userAgent);
   const [direction, setDirection] = useState<Exclude<TunnelRequest["direction"], "ssm">>("local");
@@ -110,8 +116,14 @@ export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDe
     void run(() => begin(request));
   }
 
-  const service = <label>서비스 <select name="protocol">
-    <option value="">TCP</option><option value="rdp">RDP</option><option value="vnc">VNC</option>
+  // 서비스를 고르면 목적지 포트를 채운다. RDP·VNC는 원격 화면 열기의 프로토콜도 정한다.
+  const service = <label>서비스 <select name="protocol" onChange={event => {
+    const port = event.target.form?.elements.namedItem("port");
+    const chosen = SERVICES[event.target.value as keyof typeof SERVICES];
+    if (chosen && port instanceof HTMLInputElement) port.value = String(chosen[1]);
+  }}>
+    <option value="">TCP</option>
+    {Object.entries(SERVICES).map(([value, [label]]) => <option key={value} value={value}>{label}</option>)}
   </select></label>;
 
   return <section className="tunnel-panel" aria-label="터널">

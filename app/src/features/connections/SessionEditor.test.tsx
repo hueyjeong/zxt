@@ -581,6 +581,11 @@ describe("손 입력 줄이기", () => {
     expect([control("호스트")!.value, control("포트")!.value, control("계정")!.value]).toEqual(["dev.example.test", "22", "deploy"]);
     expect(errorOf("호스트")).toBe("비밀번호가 든 주소");
     expect(host.innerHTML).not.toContain("Secret123");
+    const account = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(account, "clipboardData", { value: { getData: () => "ssh admin:Secret 123@10.0.0.5" } });
+    await act(async () => { control("계정")!.dispatchEvent(account); });
+    expect(account.defaultPrevented).toBe(true);
+    expect(errorOf("계정")).toBe("비밀번호가 든 주소");
   });
 
   const vaultActions = () => ({

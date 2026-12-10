@@ -55,7 +55,7 @@ struct VaultSession;
 #[cfg(not(any(windows, target_os = "linux")))]
 impl VaultSession {
     fn end_later(&self, _: &str) {}
-    async fn end(&self, _: Option<&str>) {}
+    async fn shutdown(&self) {}
 }
 
 use editor::registry::LocalEditors;
@@ -178,7 +178,7 @@ pub fn run() {
                     invoke.resolver.reject("이 빌드에서는 저장 인증 기반 sudo 승격을 사용할 수 없습니다");
                     true
                 }
-            } else if matches!(invoke.message.command(), "vault_search" | "vault_import" | "vault_close") {
+            } else if matches!(invoke.message.command(), "vault_search" | "vault_import" | "vault_reimport" | "vault_close") {
                 #[cfg(any(windows, target_os = "linux"))]
                 local_auth::vault_ipc::dispatch(invoke);
                 #[cfg(not(any(windows, target_os = "linux")))]
@@ -264,7 +264,7 @@ pub fn run() {
                 app.state::<LocalEditors>().destroy("main");
                 app.state::<SftpIpc>().shutdown();
                 app.state::<StorageIpc>().shutdown();
-                tauri::async_runtime::block_on(app.state::<VaultSession>().end(None));
+                tauri::async_runtime::block_on(app.state::<VaultSession>().shutdown());
                 app.state::<Sessions>().shutdown();
             }
             _ => {}

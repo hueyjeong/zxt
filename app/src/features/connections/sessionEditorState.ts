@@ -70,7 +70,8 @@ export function passwordIdentity(targetId: string, ssh: Pick<SshInput, "host" | 
  */
 export function splitHostInput(text: string): Readonly<{ host: string; port?: string; account?: string }> | "password" | null {
   const address = text.trim().replace(/^ssh:\/\//i, "").replace(/\/$/, "");
-  if (/^[^@\s/]*:[^@\s]*@/.test(address)) return "password";
+  // 앞에 다른 글자가 있거나 비밀번호에 공백이 있어도 `계정:비밀번호@`를 찾는다.
+  if (/[^\s@]*:[^@]*@/.test(address)) return "password";
   const match = /^(?:([^@\s:/[\]]+)@)?(\[[^\]\s]+\]|[^:@\s/[\]]+)(?::(\d{1,5}))?$/.exec(address);
   if (!match || (!match[1] && !match[3]) || (match[3] && !portValid(match[3]))) return null;
   const [, account, host, port] = match;

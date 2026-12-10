@@ -363,3 +363,24 @@ mod stored {
         assert_eq!(result.err().unwrap(), "저장된 SSH 암호 승인이 만료되었습니다");
     }
 }
+
+#[test]
+fn saved_password_rejection_needs_delivery_exit_255_and_a_final_ssh_denial() {
+    let tail = |text: &str| {
+        let mut tail = AuthTail::default();
+        // 앞부분이 한도를 넘어도 마지막 줄은 남는다.
+        tail.record(&[b'x'; 2048]);
+        tail.record(text.as_bytes());
+        tail
+    };
+    let denied = tail("\r\ndeploy@dev.example.test: Permission denied (publickey,password).\r\n");
+    assert!(denied.rejected(true, 255));
+    // 비밀번호를 건네기 전에 끝남(호스트 키 거부, 연결 실패)
+    assert!(!denied.rejected(false, 255));
+    assert!(!denied.rejected(true, 0));
+    // 셸이 열린 뒤 끊김: 마지막 줄이 인증 거부가 아니다.
+    let dropped = tail("deploy@dev.example.test: Permission denied (publickey,password).\r\n$ ls\r\nConnection to dev.example.test closed by remote host.\r\n");
+    assert!(!dropped.rejected(true, 255));
+    let shell_message = tail("bash: ./run: Permission denied\r\n");
+    assert!(!shell_message.rejected(true, 255));
+}

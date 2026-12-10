@@ -556,6 +556,29 @@ pub(crate) fn stored_error(error: &crate::local_auth::Error) -> String {
     }
 }
 
+/// 저장 비밀번호 ssh 자식의 마지막 출력이다. 인증 실패 판정에만 쓰고 다른 곳으로 보내지 않는다.
+#[derive(Default)]
+pub(crate) struct AuthTail(Vec<u8>);
+
+impl AuthTail {
+    const LIMIT: usize = 512;
+
+    pub(crate) fn record(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(&bytes[bytes.len().saturating_sub(Self::LIMIT)..]);
+        let excess = self.0.len().saturating_sub(Self::LIMIT);
+        self.0.drain(..excess);
+    }
+
+    /// askpass가 저장 비밀번호를 건넨 뒤, 셸이 열리기 전에 ssh가 255로 끝났는지다.
+    /// ssh는 인증 성공을 따로 알리지 않으므로, 마지막 출력 줄이 OpenSSH의 인증 거부
+    /// (`계정@호스트: Permission denied (방식).`)이면 셸이 열리지 않은 것으로 본다.
+    pub(crate) fn rejected(&self, delivered: bool, exit: u32) -> bool {
+        let last = self.0.split(|&b| b == b'\n').map(<[u8]>::trim_ascii).rfind(|line| !line.is_empty());
+        const DENIED: &[u8] = b": Permission denied (";
+        delivered && exit == 255 && last.is_some_and(|line| line.windows(DENIED.len()).any(|part| part == DENIED))
+    }
+}
+
 /// 탭이 열린 뒤 교환이 실패하면 사용자에게 금고 오류를 상태로 알린다.
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn stored_failure(error: &crate::local_auth::Error) -> Option<String> {

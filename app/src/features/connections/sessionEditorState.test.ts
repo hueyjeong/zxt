@@ -459,6 +459,9 @@ describe("호스트 칸 붙여 넣기", () => {
     ["user@[fe80::1]", { host: "fe80::1", account: "user" }],
     ["deploy:Secret123@10.0.0.5:22", "password"],
     ["ssh://deploy:Secret123@10.0.0.5", "password"],
+    ["deploy:pa ss@10.0.0.5", "password"],
+    ["ssh deploy:Secret123@10.0.0.5", "password"],
+    ["user@[fe80::1%eth0]:22", { host: "fe80::1%eth0", port: "22", account: "user" }],
     ["dev.example.test:99999", null],
     ["dev.example.test:0", null],
   ])("%s", (text, expected) => {

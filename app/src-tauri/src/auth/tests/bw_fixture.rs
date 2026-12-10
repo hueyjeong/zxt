@@ -45,6 +45,9 @@ fn main() {
         }
         ["lock"] => {
             assert_eq!(session.as_deref(), Some(SESSION));
+            if mode == "stuck-lock" {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
             writeln!(events, "lock").unwrap();
             print!("Your vault is locked.");
         }

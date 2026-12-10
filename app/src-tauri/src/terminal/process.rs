@@ -348,6 +348,8 @@ impl Session {
             }
         };
         let send = Arc::new(Mutex::new(send));
+        // askpass가 저장 비밀번호를 건넸는지다. 종료 코드와 함께 인증 실패를 판정한다.
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let send_event = |event| (send.lock().unwrap())(event);
         thread::scope(|scope| {
             let (event_tx, event_rx) = mpsc::sync_channel(1);
@@ -359,8 +361,9 @@ impl Session {
                     }).unwrap());
                 }
                 let mut diagnostic = ssm.then(remote::StartDiagnostic::new);
-                let end = self.drain(reader, &send_event, diagnostic.as_mut());
-                let _ = diagnostic_tx.send(if end.is_ok() { diagnostic } else { None });
+                let mut tail = crate::ssh::terminal::AuthTail::default();
+                let end = self.drain(reader, &send_event, diagnostic.as_mut(), &mut tail);
+                let _ = diagnostic_tx.send(if end.is_ok() { (diagnostic, Some(tail)) } else { (None, None) });
                 if let Err(error) = end {
                     self.stop(Stop::Disconnected(error));
                 }
@@ -549,9 +552,10 @@ impl Session {
                         let cancel = CancellationToken::new();
                         flow.stored = Some(cancel.clone());
                         let events = Arc::clone(&send);
+                        let delivered = Arc::clone(&delivered);
                         // 교환 결과를 관찰해 승인 뒤 금고 오류를 사용자 상태로 전달한다.
                         let _ = thread::Builder::new().name("stored-auth".into())
-                            .spawn(move || watch_stored(exchange, cancel, events));
+                            .spawn(move || watch_stored(exchange, cancel, events, delivered));
                     }
                     #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
                     if let Some(exchange) = elevation_exchange.take() {
@@ -647,12 +651,17 @@ impl Session {
             self.writer.lock().unwrap().take();
             let event = match event {
                 Some(Event::Exited(254)) if ssm && !connected => {
-                    if let Some(error) = diagnostic_rx.recv().ok().flatten().and_then(|output| output.rejection(254)) {
+                    if let Some(error) = diagnostic_rx.recv().ok().and_then(|(output, _)| output).and_then(|output| output.rejection(254)) {
                         drop(remote.take());
                         Some(Event::Disconnected(error))
                     } else {
                         Some(Event::Exited(254))
                     }
+                }
+                // 저장 비밀번호를 건넨 뒤 인증 거부로 끝났으면 구조화된 코드로 알린다.
+                Some(Event::Exited(255)) if delivered.load(std::sync::atomic::Ordering::Relaxed) => {
+                    let rejected = diagnostic_rx.recv().ok().and_then(|(_, tail)| tail).is_some_and(|tail| tail.rejected(true, 255));
+                    Some(if rejected { Event::AuthRejected } else { Event::Exited(255) })
                 }
                 event => event,
             };
@@ -872,7 +881,8 @@ impl Session {
         self.terminate(child, Some(master));
     }
 
-    fn drain(&self, mut reader: Box<dyn Read + Send>, send: &impl Fn(Event) -> Result<(), String>, mut diagnostic: Option<&mut remote::StartDiagnostic>) -> Result<(), String> {
+    fn drain(&self, mut reader: Box<dyn Read + Send>, send: &impl Fn(Event) -> Result<(), String>, mut diagnostic: Option<&mut remote::StartDiagnostic>,
+        tail: &mut crate::ssh::terminal::AuthTail) -> Result<(), String> {
         let mut buffer = [0; CHUNK];
         let mut startup: Option<Startup> = None;
         loop {
@@ -923,6 +933,7 @@ impl Session {
             };
             let bytes = &buffer[..count];
             if let Some(output) = &mut diagnostic { output.record(bytes); }
+            tail.record(bytes);
             if let Some(filter) = &mut startup {
                 filter.filter(bytes, |part| self.send_output(part, send));
                 // 시작 서명이 다시 보이면 다른 세션이 로그인을 가로챈 것으로 보고 세션을 끝낸다.
@@ -1464,6 +1475,7 @@ fn watch_stored(
     mut exchange: crate::local_auth::Exchange,
     cancel: CancellationToken,
     events: Arc<Mutex<impl Fn(Event) -> Result<(), String> + Send + 'static>>,
+    delivered: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let outcome = tauri::async_runtime::block_on(async {
         tokio::select! {
@@ -1475,6 +1487,9 @@ fn watch_stored(
             result = exchange.result() => Some(result),
         }
     });
+    if let Some(Ok(())) = outcome {
+        delivered.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(Err(error)) = outcome
         && let Some(message) = crate::ssh::terminal::stored_failure(&error)
     {
@@ -1560,6 +1575,7 @@ fn ssh_over_ssm_tab_keeps_a_cancel_token_without_becoming_an_ssm_shell() {
 #[cfg(all(test, any(windows, target_os = "linux")))]
 #[test]
 fn stored_exchange_failure_is_reported_as_notice() {
+    let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reported = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&reported);
     let events = Arc::new(Mutex::new(move |event: Event| {
@@ -1570,7 +1586,9 @@ fn stored_exchange_failure_is_reported_as_notice() {
         crate::local_auth::Exchange::fixture_result(Err(crate::local_auth::Error::VaultLocked)),
         CancellationToken::new(),
         events,
+        Arc::clone(&delivered),
     );
+    assert!(!delivered.load(std::sync::atomic::Ordering::Relaxed));
     let failure = reported.lock().unwrap().join(" ");
     assert!(failure.contains("Notice") && failure.contains("Bitwarden 금고가 잠겨 있습니다"), "{failure}");
 
@@ -1584,6 +1602,9 @@ fn stored_exchange_failure_is_reported_as_notice() {
         crate::local_auth::Exchange::fixture_result(Ok(())),
         CancellationToken::new(),
         events,
+        Arc::clone(&delivered),
     );
     assert!(silent.lock().unwrap().is_empty());
+    // 비밀번호를 건넨 교환만 인증 실패 판정의 전제가 된다.
+    assert!(delivered.load(std::sync::atomic::Ordering::Relaxed));
 }
