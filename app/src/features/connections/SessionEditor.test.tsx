@@ -12,7 +12,9 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: () => false }
 vi.mock("../terminal/TerminalView", () => ({ TerminalView: () => null }));
 vi.mock("../ssm/ssmDiscovery", () => ({
   createSsmDiscovery: () => ({
-    listProfiles: async () => ({ ok: true, value: ["company-sso"] }),
+    listProfiles: async () => ({ ok: true, value: [{ name: "company-sso", kind: "sso" }] }),
+    firstLogin: async () => ({ ok: true, value: undefined }),
+    openInstallGuide: async () => ({ ok: true, value: undefined }),
     configuredRegion: async () => ({ ok: true, value: "ap-northeast-2" }),
     listOnlineNodes: async () => ({ ok: true, value: [
       { instanceId: "i-0123456789abcdef0", name: "web" }, { instanceId: "i-0fedcba9876543210", name: "api" },

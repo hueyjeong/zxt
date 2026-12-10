@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type RefObject } from "react";
 import { score } from "../workspace/QuickOpen";
-import { reloginCause, type SsmFailure, type SsmOnlineNode, type SsmSelection } from "./ssm";
+import { reloginCause, validRegion, type SsmFailure, type SsmOnlineNode, type SsmProfileKind, type SsmSelection } from "./ssm";
 import "./ssm.css";
 
 export const failureText: Record<SsmFailure, string> = {
@@ -16,7 +16,7 @@ export const failureText: Record<SsmFailure, string> = {
   ProfileNotFound: "선택한 AWS 프로필을 찾을 수 없음",
   UnsupportedProfile: "지원하지 않는 AWS 프로필",
   InvalidRegion: "리전 오류",
-  InvalidConfiguration: "AWS 구성 또는 설치 오류. Linux에서는 AWS CLI v2와 Session Manager 플러그인의 관리자 관리 시스템 설치가 필요합니다.",
+  InvalidConfiguration: "AWS 구성 또는 설치 오류",
   CredentialsUnavailable: "AWS 자격 증명 없음",
   CredentialsExpired: "AWS 자격 증명 만료",
   SsoLoginRequired: "AWS 로그인 만료",
@@ -26,6 +26,8 @@ export const failureText: Record<SsmFailure, string> = {
   TimedOut: "시간 초과",
   Unknown: "분류되지 않은 오류",
 };
+
+const kindLabel: Record<SsmProfileKind, string> = { sso: "SSO", login: "aws login" };
 
 /** 리전 입력 후보. 상업 리전만 둔다. */
 const knownRegions = [
@@ -42,7 +44,10 @@ function Failure({ prefix, error, state, fields, relogin }: {
   prefix: string; error: SsmFailure; state: SsmSelection; fields: Fields; relogin?: boolean;
 }) {
   const [label, run] = relogin && reloginCause(error) ? ["다시 로그인", state.requestRelogin]
-    : error === "InvalidRegion" ? ["리전 입력", () => fields.region.current?.focus()]
+    : error === "AwsCliMissing" || error === "AwsCliNotV2" || error === "AwsCliUpgradeRequired"
+      ? ["설치 안내 열기", () => state.openInstallGuide("awsCli")]
+      : error === "PluginMissing" ? ["설치 안내 열기", () => state.openInstallGuide("plugin")]
+        : error === "InvalidRegion" ? ["리전 입력", () => fields.region.current?.focus()]
       : error === "CallerChanged" ? ["프로필 다시 선택", () => fields.profile.current?.focus()]
         : ["다시 시도", state.retry];
   return <>
@@ -52,22 +57,25 @@ function Failure({ prefix, error, state, fields, relogin }: {
 }
 
 function RegionField({ state, input, regions }: { state: SsmSelection; input: Fields["region"]; regions: readonly string[] }) {
-  const { profile, region, regionInput, regionPending, editRegion, chooseRegion } = state;
+  const { profile, profiles, region, regionInput, regionPending, editRegion, chooseRegion } = state;
   const list = useId();
   const candidate = regionInput.trim();
-  const valid = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(candidate);
-  const canApply = !!profile && valid && candidate !== region;
+  const canApply = !!profile && validRegion(candidate) && candidate !== region;
+  const noProfiles = (profiles.kind === "ready" && profiles.values.length === 0) || profiles.kind === "login-error";
   return <div>
-    <label>리전{" "}<input ref={input} value={regionInput} disabled={!profile} spellCheck={false} list={list}
+    <label>리전{" "}<input ref={input} value={regionInput} disabled={!profile && !noProfiles} spellCheck={false} list={list}
       onChange={(event) => editRegion(event.currentTarget.value)} onKeyDown={(event) => {
         if (event.key !== "Enter") return;
         event.preventDefault();
         if (canApply) chooseRegion(candidate);
+        else if (noProfiles) state.firstLogin();
       }} /></label>
     <datalist id={list}>
       {[...new Set([region, ...regions, ...knownRegions])].filter(Boolean).map((value) => <option key={value} value={value} />)}
     </datalist>
-    <button type="button" disabled={!canApply} onClick={() => chooseRegion(candidate)}>리전 적용</button>
+    {noProfiles
+      ? <button type="button" disabled={!validRegion(candidate)} onClick={state.firstLogin}>AWS 로그인</button>
+      : <button type="button" disabled={!canApply} onClick={() => chooseRegion(candidate)}>리전 적용</button>}
     {regionPending && <div role="status">리전 변경 미적용</div>}
   </div>;
 }
@@ -121,13 +129,17 @@ export function SsmSelectionView({ state, regions = [] }: { state: SsmSelection;
           <select ref={fields.profile} value={profile} disabled={profiles.kind !== "ready" || profiles.values.length === 0}
             onChange={(event) => chooseProfile(event.currentTarget.value)}>
             <option value="">프로필 선택</option>
-            {profiles.kind === "ready" && profiles.values.map((value) => <option key={value} value={value}>{value}</option>)}
+            {profiles.kind === "ready" && profiles.values.map(({ name, kind }) => (
+              <option key={name} value={name}>{name} ({kindLabel[kind]})</option>
+            ))}
           </select>
         </label>
       </div>
       {profiles.kind === "loading" && <p role="status">프로필 조회 중</p>}
       {profiles.kind === "ready" && profiles.values.length === 0 && <p role="status">AWS 프로필 없음</p>}
       {profiles.kind === "error" && <Failure prefix="프로필 조회" error={profiles.error} state={state} fields={fields} />}
+      {profiles.kind === "logging-in" && <p role="status">AWS 로그인 중</p>}
+      {profiles.kind === "login-error" && <Failure prefix="AWS 로그인" error={profiles.error} state={state} fields={fields} />}
       <RegionField state={state} input={fields.region} regions={regions} />
       {step.kind === "region-loading" && <p role="status">기본 리전 조회 중</p>}
       {step.kind === "region-required" && <p role="status">선택된 리전 없음</p>}

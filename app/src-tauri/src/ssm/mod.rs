@@ -12,7 +12,7 @@ pub(crate) mod windows_acl;
 
 pub use cli::{CliError, CommandSpec};
 pub(crate) use home::{sso_cache_entry, user_home};
-pub(crate) use profile::{DirectSsoConfig, ProfileAuth};
+pub(crate) use profile::{DirectSsoConfig, ProfileAuth, ProfileKind};
 pub use session::{SessionLookup, StartPermit, StartRequest, VerificationError, VerifiedSession};
 pub(crate) use session::{AssumedRole, ForwardGuard, ForwardPermit, SessionDocument, start_rejection, valid_session_id};
 #[cfg(test)]
@@ -126,11 +126,36 @@ impl AwsCli {
         Ok(())
     }
 
-    pub async fn profiles(&self, cancel: &CancellationToken) -> Result<Vec<String>, CliError> {
+    pub async fn profiles(&self, cancel: &CancellationToken) -> Result<Vec<(String, ProfileKind)>, CliError> {
         let profiles = Profiles::load()?;
         let output = self.profiles_command().capture(cancel).await?.success()?;
         // `aws login`을 모르는 CLI에서는 login 프로필을 고를 수 없게 목록에서 뺀다.
-        filter_profiles(&profiles, &output, self.1)
+        filter_profiles(&profiles, &output, self.1)?
+            .into_iter()
+            .map(|name| profiles.auth(&name).map(|auth| (name, auth.kind())))
+            .collect()
+    }
+
+    /// 프로필이 하나도 없는 사용자를 위해 `aws login`으로 `default` 프로필을 만든다.
+    /// CLI가 사용자 설정 파일에 직접 쓰므로, 이미 `default`가 있으면 어떤 종류든 실행하지 않는다.
+    pub async fn first_login(&self, region: &str, cancel: &CancellationToken) -> Result<(), CliError> {
+        if !valid_region(region) {
+            return Err(CliError::InvalidRegion);
+        }
+        if !self.1 {
+            return Err(CliError::AwsCliUpgradeRequired { minimum: LOGIN_CLI_MINIMUM });
+        }
+        if Profiles::load()?.known("default") {
+            return Err(CliError::UnsupportedProfile);
+        }
+        let config = profile::config_path()?;
+        let cache = profile::login_cache_dir()?;
+        self.first_login_command(region).login_with_config(&config, Some(&cache), cancel).await
+    }
+
+    // 리전을 넘겨 새 프로필의 대화형 리전 질문을 막는다.
+    fn first_login_command(&self, region: &str) -> CommandSpec {
+        CommandSpec::aws(&self.0, &["login", "--profile", "default", "--region", region])
     }
 
     pub async fn configured_region(

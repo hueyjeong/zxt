@@ -1,4 +1,4 @@
-use super::{AwsCli, CancellationToken, CliError, Scope};
+use super::{AwsCli, CancellationToken, CliError, ProfileKind, Scope, aws_install};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -105,15 +105,23 @@ enum Operation {
     ListProfiles,
     ConfiguredRegion { profile: String },
     ListOnlineNodes { profile: String, region: String },
+    FirstLogin { region: String },
+    InstallGuide { guide: aws_install::Guide },
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Value {
     Empty,
-    Profiles(Vec<String>),
+    Profiles(Vec<Profile>),
     Region(Option<String>),
     Nodes(Vec<Node>),
+}
+
+#[derive(Serialize)]
+struct Profile {
+    name: String,
+    kind: ProfileKind,
 }
 
 #[derive(Serialize)]
@@ -242,12 +250,22 @@ async fn execute(
     if cancel.is_cancelled() {
         return (Err(CliError::Cancelled), None);
     }
+    // 설치 안내는 AWS CLI가 없을 때도 열려야 한다.
+    if let Work::Discover(Operation::InstallGuide { guide }) = work {
+        return (aws_install::open_guide(guide).await.map(|()| Value::Empty), None);
+    }
     let cli = match AwsCli::probe(cancel).await {
         Ok(cli) => cli,
         Err(error) => return (Err(error), None),
     };
     let result = match work {
-        Work::Discover(Operation::ListProfiles) => cli.profiles(cancel).await.map(Value::Profiles),
+        Work::Discover(Operation::ListProfiles) => cli.profiles(cancel).await.map(|profiles| {
+            Value::Profiles(profiles.into_iter().map(|(name, kind)| Profile { name, kind }).collect())
+        }),
+        Work::Discover(Operation::FirstLogin { region }) => {
+            cli.first_login(&region, cancel).await.map(|()| Value::Empty)
+        }
+        Work::Discover(Operation::InstallGuide { .. }) => unreachable!("설치 안내는 CLI 확인 전에 처리한다"),
         Work::Discover(Operation::ConfiguredRegion { profile }) => cli
             .configured_region(&profile, cancel)
             .await

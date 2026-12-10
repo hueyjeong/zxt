@@ -62,7 +62,22 @@ pub(crate) enum ProfileAuth {
     Login(LoginConfig),
 }
 
+/// 선택 화면에 표시하는 프로필 종류.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ProfileKind {
+    Sso,
+    Login,
+}
+
 impl ProfileAuth {
+    pub(super) fn kind(&self) -> ProfileKind {
+        match self {
+            Self::Sso(_) => ProfileKind::Sso,
+            Self::Login(_) => ProfileKind::Login,
+        }
+    }
+
     /// 자격 갱신에는 리전이 필요하다. 프로필에 리전이 없으면 대상 리전을 쓴다.
     pub(super) fn cli_ini_for(&self, profile: &str, fallback_region: &str) -> String {
         match self {
@@ -81,6 +96,11 @@ impl LoginConfig {
     }
 }
 
+/// 사용자 AWS CLI의 설정 파일. 프로필 목록과 첫 `aws login`이 같은 경로를 쓴다.
+pub(super) fn config_path() -> Result<PathBuf, CliError> {
+    path("AWS_CONFIG_FILE", "config")
+}
+
 /// 사용자 AWS CLI와 같은 로그인 캐시 디렉터리.
 pub(super) fn login_cache_dir() -> Result<PathBuf, CliError> {
     path("AWS_LOGIN_CACHE_DIRECTORY", "login/cache")
@@ -94,7 +114,7 @@ pub(super) struct Profiles {
 
 impl Profiles {
     pub(super) fn load() -> Result<Self, CliError> {
-        let config = read(&path("AWS_CONFIG_FILE", "config")?)?;
+        let config = read(&config_path()?)?;
         let credentials = read(&path("AWS_SHARED_CREDENTIALS_FILE", "credentials")?)?;
         Self::parse(&config, &credentials)
     }
@@ -107,6 +127,11 @@ impl Profiles {
         } else {
             Err(CliError::ProfileNotFound)
         }
+    }
+
+    /// 설정이나 자격 파일 어디에든 이 이름의 프로필이 있다. 지원하지 않는 종류도 포함한다.
+    pub(super) fn known(&self, name: &str) -> bool {
+        self.known.contains(name)
     }
 
     pub(super) fn is_login(&self, name: &str) -> bool {

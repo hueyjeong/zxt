@@ -264,3 +264,30 @@ fn sso_session_registration_scopes_survive_the_snapshot() {
     );
     assert_eq!(profiles.require("odd"), Err(CliError::UnsupportedProfile));
 }
+
+#[test]
+fn profile_kinds_and_first_login_guard() {
+    let config = "[profile corp]\nsso_account_id = 123456789012\nsso_role_name = Fixture\nsso_region = us-east-1\nsso_start_url = https://example.invalid/start\n\
+        [profile console]\nlogin_session = arn:aws:iam::123456789012:root\n";
+    let profiles = Profiles::parse(config, "").unwrap();
+    assert_eq!(profiles.auth("corp").unwrap().kind(), ProfileKind::Sso);
+    assert_eq!(profiles.auth("console").unwrap().kind(), ProfileKind::Login);
+    assert_eq!(serde_json::to_value([ProfileKind::Sso, ProfileKind::Login]).unwrap(), serde_json::json!(["sso", "login"]));
+    // 첫 로그인은 어떤 종류든 default가 이미 있으면 사용자 설정을 건드리지 않는다.
+    assert!(!profiles.known("default"));
+    assert!(Profiles::parse("", "[default]\naws_access_key_id = synthetic\n").unwrap().known("default"));
+    assert!(Profiles::parse("[default]\ncredential_process = never-run\n", "").unwrap().known("default"));
+    let spec = fixture_cli().first_login_command("ap-northeast-2");
+    assert_eq!(spec.args(), ["login", "--profile", "default", "--region", "ap-northeast-2", "--no-cli-pager", "--no-cli-auto-prompt"]);
+}
+
+#[tokio::test]
+async fn first_login_rejects_invalid_region_before_any_command() {
+    let cancel = CancellationToken::new();
+    assert_eq!(fixture_cli().first_login("not a region", &cancel).await, Err(CliError::InvalidRegion));
+    let old = crate::ssm::AwsCli(fixture_cli().0, false);
+    assert_eq!(
+        old.first_login("us-east-1", &cancel).await,
+        Err(CliError::AwsCliUpgradeRequired { minimum: "2.32.0" })
+    );
+}
