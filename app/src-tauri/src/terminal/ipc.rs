@@ -101,6 +101,12 @@ pub(crate) async fn terminal_input(webview: WebviewWindow, id: String, bytes: Ve
     }).await
 }
 
+/// 프런트가 감지한 AI 실행 표지 보고다. PTY에 쓰지 않는다.
+#[tauri::command]
+pub(crate) fn terminal_ai_report(webview: WebviewWindow, id: String, nonce: String, report: super::ai_run::AiReport) -> Result<(), String> {
+    webview.state::<Sessions>().ai_report(webview.label(), &id, &nonce, report)
+}
+
 #[tauri::command]
 pub(crate) async fn terminal_resize(webview: WebviewWindow, id: String, rows: u16, cols: u16) -> Result<(), String> {
     blocking(move || webview.state::<Sessions>().resize(webview.label(), &id, size(rows, cols))).await

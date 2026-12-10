@@ -1,4 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { AiRunEvent, AiRunReport } from "./aiRun";
 import type { ConnectionTestRun } from "../connections/profiles";
 import type { ElevationRequest } from "../elevation/elevation";
 
@@ -18,9 +20,12 @@ export interface LocalTerminalIpc {
   resize(id: string, size: Dimensions): Promise<void>;
   ack(id: string, position: number): Promise<void>;
   close(id: string): Promise<unknown>;
+  /** Rust가 AI 명령 실행을 시작·종료할 때 알린다. 구독 해제 함수를 돌려준다. */
+  aiRuns?(listener: (event: AiRunEvent) => void): () => void;
+  aiReport?(id: string, nonce: string, report: AiRunReport): Promise<void>;
 }
 
-const tauriIpc: LocalTerminalIpc = {
+export const tauriIpc: LocalTerminalIpc = {
   open: (size, receive, targetId, remoteEditor, elevation) => elevation === undefined
     ? invoke("terminal_open", {
       ...size, output: new Channel(receive), ...(targetId === undefined ? {} : { targetId }),
@@ -39,6 +44,11 @@ const tauriIpc: LocalTerminalIpc = {
   resize: (id, size) => invoke("terminal_resize", { id, ...size }),
   ack: (id, position) => invoke("terminal_ack", { id, position }),
   close: (id) => invoke("terminal_close", { id }),
+  aiRuns: (listener) => {
+    const stop = listen<AiRunEvent>("terminal-ai-run", (event) => listener(event.payload));
+    return () => { void stop.then((unlisten) => unlisten(), () => {}); };
+  },
+  aiReport: (id, nonce, report) => invoke("terminal_ai_report", { id, nonce, report }),
 };
 
 export function sshTestIpc(run: ConnectionTestRun, cancel: () => Promise<void>): LocalTerminalIpc {

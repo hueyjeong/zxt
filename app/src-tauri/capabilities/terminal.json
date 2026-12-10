@@ -13,6 +13,7 @@
     "allow-terminal-resize",
     "allow-terminal-ack",
     "allow-terminal-close",
+    "allow-terminal-ai-report",
     "allow-elevation-open",
     "allow-elevation-open-remote"
   ]

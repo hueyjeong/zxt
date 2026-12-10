@@ -9,7 +9,8 @@ import type { ElevationRequest } from "../elevation/elevation";
 import { SsoLoginAction, ssoExpired, useSsoLogin, type SsoLoginIpc } from "../ssm/ssoLogin";
 import { useTerminalSettings, type TerminalSettings } from "../settings/settings";
 import { IconButton } from "../ui/controls";
-import { connectLocalTerminal, type LocalTerminal, type LocalTerminalIpc, type TerminalStatus } from "./session";
+import { connectLocalTerminal, tauriIpc, type LocalTerminal, type LocalTerminalIpc, type TerminalStatus } from "./session";
+import { watchAiRun } from "./aiRun";
 import "./terminal.css";
 
 export interface TerminalViewProps {
@@ -62,6 +63,7 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
   appearanceRef.current = appearance;
   const applyAppearance = useRef<((next: TerminalSettings) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus>({ kind: "opening" });
+  const [aiRunning, setAiRunning] = useState(false);
   const statusListener = useRef(onStatus);
   useLayoutEffect(() => { statusListener.current = onStatus; }, [onStatus]);
   // 세대를 올리면 기존 세션을 닫고 같은 대상으로 새 세션을 연다.
@@ -139,6 +141,28 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     };
     element.addEventListener("contextmenu", onContextMenu, { capture: true });
     const subscription = term.onData((data) => session.current?.input(data, "terminal"));
+    // AI 명령은 Rust가 이 탭의 세션 ID로 입력한다. 여기서는 입력 지점 표지를 걸고 종료 표지를 보고한다.
+    const terminalIpc = ipc ?? tauriIpc;
+    let sessionId: string | undefined;
+    let aiRun: { readonly nonce: string; dispose(): void } | undefined;
+    const endAiRun = () => {
+      aiRun?.dispose();
+      aiRun = undefined;
+      setAiRunning(false);
+    };
+    const stopAiRuns = terminalIpc.aiRuns?.((event) => {
+      if (disposed || event.id !== sessionId) return;
+      if (!event.active) {
+        if (aiRun?.nonce === event.nonce) endAiRun();
+        return;
+      }
+      endAiRun();
+      setAiRunning(true);
+      const watch = watchAiRun(term, event, (report) => {
+        void terminalIpc.aiReport?.(event.id, event.nonce, report).catch(() => {});
+      });
+      aiRun = { nonce: event.nonce, dispose: () => watch.dispose() };
+    });
     const layout = () => {
       if (!element.clientWidth || !element.clientHeight) return;
       fit.fit();
@@ -146,6 +170,7 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
       if (!session.current) {
         if (stopRequested.current) return;
         session.current = connectLocalTerminal(dimensions, (bytes, parsed) => term.write(bytes, parsed), (next, id) => {
+          if (id !== undefined) sessionId = id;
           setStatus(next);
           statusListener.current?.(next, id);
         }, ipc, targetId, remote, !!(remote || ssh), remoteEditor, elevation);
@@ -175,6 +200,8 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
       applyAppearance.current = null;
       observer.disconnect();
       subscription.dispose();
+      stopAiRuns?.();
+      endAiRun();
       if (remote) for (const type of inputEvents) element.removeEventListener(type, blockUserInput, true);
       disposed = true;
       window.removeEventListener("mousedown", onPress, true);
@@ -197,8 +224,9 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
   return (
     <section className="terminal-view" aria-label={label} hidden={!active}>
       <div className="terminal-screen" ref={host} data-screen-source="" inert={closing || status.kind !== "running"} />
-      {(message || expired || (failed && reconnect)) && <div className="terminal-status">
+      {(message || aiRunning || expired || (failed && reconnect)) && <div className="terminal-status">
         {message && <span role="status">{message}</span>}
+        {aiRunning && <span role="status">AI 실행 중</span>}
         {expired ? <SsoLoginAction login={ssoLogin} />
           : failed && reconnect && <IconButton icon={RotateCcw} label="다시 연결" small onClick={reopen} />}
       </div>}

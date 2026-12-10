@@ -55,7 +55,7 @@ use workspace_window::workspace_window;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let other_commands: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
-        terminal_start, terminal_input, terminal_resize, terminal_ack, terminal_close,
+        terminal_start, terminal_input, terminal_resize, terminal_ack, terminal_close, terminal_ai_report,
         workspace_window,
         ssm::target_login::ssm_target_relogin, ssm::target_login::ssm_target_relogin_cancel,
         settings::settings_get, settings::settings_update,
