@@ -486,6 +486,7 @@ async fn tool_results(parts: &[Part], snapshot: Option<&str>, window: u32, next:
                 Err(e) => e,
             },
             "run_command" => { commands.push((i, args)); continue; }
+            "load_skill" | "read_skill_file" => crate::ai::skills::call(instructions::home().as_deref(), name, args).unwrap_or_default(),
             _ => "허용되지 않은 도구 호출입니다".into(),
         } };
     }
@@ -526,7 +527,6 @@ impl Host for AppHost<'_> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let request = self.with_slot(|slot| {
             slot.screens = slot.screens.wrapping_add(1).max(1);
-            "load_skill" | "read_skill_file" => crate::ai::skills::call(instructions::home().as_deref(), name, args).unwrap_or_default(),
             slot.screen = Some((slot.screens, sender));
             slot.screens
         })?;
