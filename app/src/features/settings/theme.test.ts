@@ -48,6 +48,7 @@ it("주석·끝 쉼표·BOM이 있는 JSON을 읽고 문자열 안의 같은 글
   expect(themes.map(t => t.id)).toEqual(["zxt-dark", "zxt-light", "ok.json"]);
   expect(errors).toHaveLength(2);
   expect(errors[1]).toBe("big.json: 1 MiB 초과");
+  expect(themeList([{ file: "dup.json", text: '{"name": "ZXT Dark"}' }]).themes[2].name).toBe("ZXT Dark (dup.json)");
 });
 
 it("적용 함수가 --bg-app을 포함한 CSS 변수와 color-scheme을 낸다", () => {

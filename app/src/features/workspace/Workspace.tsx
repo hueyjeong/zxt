@@ -21,13 +21,13 @@ import { subscribeRemoteNanoOpen, type RemoteNanoFile } from "../editor/nanoOpen
 import { RdpTab, type RdpTabActions } from "../rdp/RdpTab";
 import { DesktopRouteError, openDesktopProfile, type DesktopPreset, type DesktopProfile } from "../remoteDesktop/desktopProfile";
 import { SettingsDialog } from "../settings/SettingsDialog";
+import { forgetProfiles } from "../settings/settings";
 import { SftpPanel, type SftpPanelActions } from "../sftp/SftpPanel";
 import { sftpError } from "../sftp/sftpIpc";
 import type { SsmTarget } from "../ssm/ssm";
 import { SsoLoginAction, ssoExpired, useSsoLogin } from "../ssm/ssoLogin";
 import { CompatibleStorageTab } from "../storage/CompatibleStorageTab";
 import { StorageTab } from "../storage/StorageTab";
-import { pruneProfileAppearance } from "../terminal/appearance";
 import { TerminalView } from "../terminal/TerminalView";
 import type { TerminalStatus } from "../terminal/session";
 import { TunnelTab } from "../tunnels/TunnelTab";
@@ -515,11 +515,6 @@ export function Workspace() {
     }
     setTreeFocus(value => value + 1);
   }
-
-  // 지워진 대상의 프로필별 모양 설정을 정리한다. 목록을 읽은 경우에만 한다.
-  useEffect(() => {
-    if (profileLoad.kind === "ready" && profileLoad.profiles) pruneProfileAppearance(profileLoad.profiles.targets.map(({ profile }) => profile.id));
-  }, [profileLoad]);
 
   /** 저장 충돌 뒤 목록을 바로 다시 읽어 화면에 반영하고 돌려준다. */
   async function refreshProfiles() {
@@ -1257,6 +1252,8 @@ export function Workspace() {
           try {
             if (deleting.kind === "group") await connections.deleteGroup(profile.id, revision, deleting.contents.expected);
             else await connections.deleteTarget(profile.id, revision);
+            forgetProfiles(deleting.kind === "group"
+              ? deleting.contents.expected.flatMap(entry => entry.kind === "target" ? [entry.id] : []) : [profile.id]);
           } catch (failure) {
             await refreshDeleting(failure);
           }

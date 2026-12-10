@@ -189,7 +189,10 @@ export function themeList(files: readonly ThemeFile[]): ThemeList {
   for (const { file, text, error } of files) {
     if (text === undefined) { errors.push(`${file}: ${error ?? "읽을 수 없음"}`); continue; }
     try {
-      themes.push(themeFromJson(parseJsonc(text), file, file.replace(/\.json$/i, "")));
+      const theme = themeFromJson(parseJsonc(text), file, file.replace(/\.json$/i, ""));
+      // 이름이 겹치면 선택지에서 구분되도록 파일 이름을 붙인다.
+      if (themes.some(t => t.name === theme.name)) theme.name = `${theme.name} (${file})`;
+      themes.push(theme);
     } catch (reason) {
       errors.push(`${file}: ${reason instanceof Error ? reason.message : String(reason)}`);
     }

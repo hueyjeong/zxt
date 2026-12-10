@@ -2812,11 +2812,14 @@ describe("세션 편집 창", () => {
     expect(connectionCalls("connection_target_delete")).toHaveLength(0);
     await act(async () => { dialog.querySelector("button")!.click(); });
     expect(dialog.querySelector("[role=alert]")?.textContent).toBe("참조 중인 세션: 작업 셸");
+    expect(connectionCalls("settings_update")).toEqual([]);
     await act(async () => { dialog.querySelector("button")!.click(); });
     expect(dialog.querySelector("[role=alert]")?.textContent).toBe("다른 작업이 세션을 변경했습니다");
     const loads = connectionCalls("connections_load").length;
     await act(async () => { dialog.querySelector("button")!.click(); });
     expect(connectionCalls("connection_target_delete").map(([, args]) => args)).toEqual([2, 2, 3].map(revision => ({ id: "shell", revision })));
+    // 삭제에 성공한 대상의 설정 항목만 지운다. 다른 대상의 항목은 패치에 들어가지 않는다.
+    expect(connectionCalls("settings_update")).toEqual([["settings_update", { patch: { profiles: { shell: null } } }]]);
     expect(host.querySelector('dialog[aria-label="삭제"]')).toBeNull();
     expect(connectionCalls("connections_load")).toHaveLength(loads + 1);
   });
@@ -2998,6 +3001,7 @@ describe("연결 트리 메뉴", () => {
       { id: "a", revision: 4, expected: seen },
       { id: "a", revision: 5, expected: [...seen, { kind: "target", id: "s4", revision: 1 }] },
     ]);
+    expect(connectionCalls("settings_update")).toEqual([["settings_update", { patch: { profiles: { s1: null, s2: null, s4: null } } }]]);
     expect(host.querySelector('dialog[aria-label="삭제"]')).toBeNull();
     expect(tree().textContent).not.toContain("s1 셸");
     // 지운 행 대신 트리의 현재 행으로 포커스를 돌린다.

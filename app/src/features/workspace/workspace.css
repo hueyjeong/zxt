@@ -316,7 +316,7 @@
 .splitter-left, .splitter-right { inset-block: 0; width: 6px; cursor: col-resize; }
 .splitter-left { left: calc(var(--rail-width) + var(--tree-width) - 3px); }
 .splitter-right { right: calc(var(--ai-width) - 3px); }
-.workspace-splitter:hover, .workspace-splitter:focus-visible { background: rgb(95 209 168 / 30%); }
+.workspace-splitter:hover, .workspace-splitter:focus-visible { background: color-mix(in srgb, var(--accent) 30%, transparent); }
 
 /* 상태줄 */
 .workspace-status {

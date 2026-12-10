@@ -122,6 +122,14 @@ export function useTerminalSettings(): TerminalSettings {
   return useMemo(() => terminalSettings(raw), [raw]);
 }
 
+/**
+ * 삭제에 성공한 대상의 `profiles.<id>` 항목(모양, 금고 연결 등) 전체를 지운다. 다른 대상의 항목은 그대로 둔다.
+ * 연결 목록과의 차이로 추론하지 않는다. 연결 파일이 없거나 다른 PC와 설정을 공유할 때 살아 있는 대상의 항목이 지워진다.
+ */
+export function forgetProfiles(targetIds: readonly string[]) {
+  if (targetIds.length) void updateSettings({ profiles: Object.fromEntries(targetIds.map(id => [id, null])) }).catch(() => {});
+}
+
 /** JSON Merge Patch로 바꾼다. 값을 `null`로 보내면 키를 지워 기본값으로 되돌린다. */
 export async function updateSettings(patch: RawSettings) {
   publish(await invoke<Loaded>("settings_update", { patch }));
