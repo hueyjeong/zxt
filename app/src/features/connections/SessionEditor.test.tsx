@@ -284,6 +284,17 @@ describe("세션 편집", () => {
     expect(actions.saveTarget).toHaveBeenCalledWith({ version: 2, targetRevision: 7, target: { ...target.profile, ssh: { ...target.profile.ssh, port: 2222 } } });
   });
 
+  it("본문 스크롤은 fieldset이 아닌 요소가 맡고 그 안의 fieldset이 입력과 모양 영역을 잠근다", async () => {
+    const target = sshTarget("server", "서버", { kind: "agent", publicKeyPath: "C:\\keys\\id.pub" });
+    await render({ request: { target: target.profile, revision: 7 } });
+    const body = host.querySelector(".editor-form > .editor-body")!;
+    expect(body.tagName).toBe("DIV");
+    const lock = body.querySelector(":scope > fieldset.editor-lock")!;
+    expect(lock).not.toBeNull();
+    expect(lock.contains(control("이름")!)).toBe(true);
+    expect(lock.contains(host.querySelector(".profile-appearance"))).toBe(true);
+  });
+
   it("시험에 성공하면 티켓으로 저장하고 시험 중 표시와 성공을 상태 줄에 둔다", async () => {
     const target = { id: "bucket", displayName: "버킷", defaultMethod: "s3",
       s3: { profile: "company", region: "ap-northeast-2", bucket: "dev", prefix: "" } } satisfies SavedTarget;
