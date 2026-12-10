@@ -334,6 +334,7 @@ async fn start_requires_an_online_node_from_the_same_scope() {
             },
         )
         .await
+        .map(|(_, nodes)| nodes)
         .unwrap();
     assert_eq!(
         captured,
@@ -913,6 +914,7 @@ async fn external_export_reads_only_the_named_user_files_and_keeps_the_owner_on_
             },
         )
         .await
+        .map(|(_, nodes)| nodes)
         .unwrap();
     assert_eq!(captured, ["export-credentials", "get-caller-identity", "describe-instance-information"]);
     assert_eq!(nodes[0].require_account(Some("123456789012")), Ok(()));
@@ -939,4 +941,19 @@ async fn external_export_reads_only_the_named_user_files_and_keeps_the_owner_on_
     let before = started.credentials.clone();
     assert_eq!(started.adopt(fresh), Err(VerificationError::Unconfirmed));
     assert!(Arc::ptr_eq(&started.credentials, &before));
+}
+
+#[tokio::test]
+async fn isolated_export_without_token_or_expiration_is_rejected() {
+    let result = fixture_cli()
+        .online_nodes_with(
+            &request().scope,
+            super::super::Source::Isolated { config: "[default]\n".into(), home: Arc::new(super::super::home::CliHome::new().unwrap()) },
+            |spec| {
+                assert_eq!(spec.args()[1], "export-credentials");
+                std::future::ready(Ok(capture(br#"{"Version":1,"AccessKeyId":"k","SecretAccessKey":"s"}"#.to_vec())))
+            },
+        )
+        .await;
+    assert_eq!(result.err(), Some(CliError::InvalidResponse));
 }

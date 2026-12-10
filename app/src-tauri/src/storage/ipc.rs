@@ -219,7 +219,7 @@ impl StorageIpc {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(unavailable(Stage::Profile)),
-            result = tokio::time::timeout(Duration::from_secs(25), operation) =>
+            result = tokio::time::timeout(OPEN_TIMEOUT, operation) =>
                 result.unwrap_or_else(|_| Err(Error::at(Stage::Identity, Failure::TimedOut))),
         };
         let mut registry = self.0.lock().unwrap();
@@ -774,6 +774,9 @@ async fn until_closed<T>(
     }
 }
 
+/// S3 열기 전체 한도. 사용자 설정 내보내기 한도(`EXTERNAL_EXPORT_TIMEOUT`)보다 길어야 한다.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(25);
+
 fn unavailable(stage: Stage) -> Error {
     Error::at(stage, Failure::Request)
 }
@@ -802,7 +805,7 @@ fn verified_selection(directory: &std::path::Path, target_id: &str) -> Result<Ve
         // STS 계정은 여는 때 `tested_account_id`와 대조한다.
         ProfileAuth::External(_) => S3Auth::External { scope: scope.clone(), account },
         // aws login 프로필은 S3에서 쓰지 않는다.
-        ProfileAuth::Login(_) => return Err(Error::at(Stage::Profile, Failure::SsoProfileRequired)),
+        ProfileAuth::Login(_) => return Err(Error::at(Stage::Profile, Failure::LoginProfileUnsupported)),
     };
     Ok(VerifiedStorageSelection { sso: VerifiedSsoSelection { scope, auth }, location })
 }
@@ -2052,6 +2055,11 @@ mod tests {
             scope: Scope::new("keys".into(), "eu-west-1".into()).unwrap(), account: "123456789012".into(),
         });
         assert_eq!(verified_selection(&directory, "mfa").err().unwrap().failure, Failure::InteractiveRequired);
-        assert_eq!(verified_selection(&directory, "login").err().unwrap().failure, Failure::SsoProfileRequired);
+        assert_eq!(verified_selection(&directory, "login").err().unwrap().failure, Failure::LoginProfileUnsupported);
+    }
+
+    #[test]
+    fn external_export_gives_up_before_the_open_limit() {
+        assert!(crate::ssm::EXTERNAL_EXPORT_TIMEOUT < OPEN_TIMEOUT);
     }
 }

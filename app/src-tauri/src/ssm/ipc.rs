@@ -1,4 +1,4 @@
-use super::{AwsCli, CancellationToken, CliError, ProfileKind, Scope, aws_install};
+use super::{AwsCli, CancellationToken, CliError, ProfileKind, Scope, aws_install, session};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -121,10 +121,9 @@ enum Value {
 }
 
 /// 선택 화면에 표시하는 STS 호출자와 노드 목록.
-/// shortcut: 호출자는 노드에서 읽으므로 노드가 없으면 비어 있다. 빈 목록에서도 필요해지면 `online_nodes`가 호출자를 따로 돌려준다.
 #[derive(Serialize)]
 struct Inventory {
-    caller: Option<Caller>,
+    caller: Caller,
     nodes: Vec<Node>,
 }
 
@@ -291,18 +290,18 @@ async fn execute(
                 Ok(scope) => scope,
                 Err(error) => return (Err(error), None),
             };
-            match cli.online_nodes(&scope, cancel).await {
+            match cli.online_inventory(&scope, cancel).await {
                 // 재로그인 권한은 호출자의 오류 인자가 아니라 이 조회 결과에서 발급한다.
                 Err(error @ (CliError::SsoLoginRequired | CliError::CredentialsExpired)) => {
                     return (Err(error), Some(scope));
                 }
                 Err(error) => Err(error),
-                Ok(mut nodes) => cli.apply_name_tags(&mut nodes, cancel).await.map(|()| {
+                Ok((owner, mut nodes)) => cli.apply_name_tags(&mut nodes, cancel).await.map(|()| {
                     Value::Nodes(Inventory {
-                        caller: nodes.first().map(|node| Caller {
-                            account: node.account_id().to_owned(),
-                            arn: node.caller_arn().to_owned(),
-                        }),
+                        caller: Caller {
+                            account: session::caller_account_id(&owner).to_owned(),
+                            arn: owner.to_string(),
+                        },
                         nodes: nodes
                             .iter()
                             .map(|node| Node {

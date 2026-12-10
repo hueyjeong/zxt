@@ -89,13 +89,15 @@ fn wire_contract_accepts_only_discovery_and_masks_failures() {
         assert!(operation(bad).is_err());
     }
     assert_eq!(
-        serde_json::to_value(Value::Nodes(Inventory { caller: None, nodes: vec![] })).unwrap(),
-        json!({"caller":null,"nodes":[]})
+        serde_json::to_value(Value::Nodes(Inventory { caller: Caller {
+            account: "123456789012".into(), arn: "arn:aws:iam::123456789012:user/fixture".into(),
+        }, nodes: vec![] })).unwrap(),
+        json!({"caller":{"account":"123456789012","arn":"arn:aws:iam::123456789012:user/fixture"},"nodes":[]})
     );
     assert_eq!(
-        serde_json::to_value(Value::Nodes(Inventory { caller: Some(Caller {
+        serde_json::to_value(Value::Nodes(Inventory { caller: Caller {
             account: "123456789012".into(), arn: "arn:aws:iam::123456789012:user/fixture".into(),
-        }), nodes: vec![
+        }, nodes: vec![
             Node {
                 instance_id: "i-0123456789abcdef0".into(),
                 name: None,

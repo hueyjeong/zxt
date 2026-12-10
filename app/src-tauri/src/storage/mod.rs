@@ -79,7 +79,8 @@ pub(crate) enum Stage {
 )]
 pub(crate) enum Failure {
     InvalidSsoProfile,
-    SsoProfileRequired,
+    /// `aws login` 프로필은 S3에서 쓰지 않는다.
+    LoginProfileUnsupported,
     RetestRequired,
     AccountMismatch,
     InvalidRegion,
@@ -200,7 +201,7 @@ impl AwsS3 {
     /// `expected`가 없으면 연결 시험이다. 돌려준 STS 계정이 `tested_account_id`가 된다.
     async fn for_external_profile(scope: crate::ssm::Scope, expected: Option<&str>) -> Result<(Self, String), Error> {
         let region = scope.region().to_owned();
-        let provider = SharedCredentialsProvider::new(auth::External::new(scope));
+        let provider = SharedCredentialsProvider::new(auth::External::new(scope, expected.map(str::to_owned)));
         Self::verified_provider(&region, provider, expected, https(), SharedTimeSource::default()).await
     }
 
@@ -511,6 +512,17 @@ fn accepts_region(region: &str, actual: &str) -> bool {
     crate::ssm::valid_region(actual) && partition(region) == partition(actual)
 }
 
+/// S3 `Failure`에는 역할 거부·원천 SSO 만료를 나눌 변형이 없어 나머지는 자격 오류로 둔다.
+fn export_failure(error: &crate::ssm::CliError) -> Failure {
+    use crate::ssm::CliError;
+    match error {
+        CliError::InteractiveRequired => Failure::InteractiveRequired,
+        CliError::CallerChanged => Failure::AccountMismatch,
+        CliError::TimedOut => Failure::TimedOut,
+        _ => Failure::Credentials,
+    }
+}
+
 fn response_timeout() -> TimeoutConfig {
     TimeoutConfig::builder().connect_timeout(Duration::from_secs(5)).operation_timeout(Duration::from_secs(20)).build()
 }
@@ -599,8 +611,8 @@ fn sdk_error<E: ProvideErrorMetadata + StdError + 'static>(
                     failure = Failure::SsoLoginRequired;
                     break;
                 }
-                if source.is::<auth::InteractiveRequired>() {
-                    failure = Failure::InteractiveRequired;
+                if let Some(auth::ExportFailed(error)) = source.downcast_ref() {
+                    failure = export_failure(error);
                     break;
                 }
                 cause = source.source();

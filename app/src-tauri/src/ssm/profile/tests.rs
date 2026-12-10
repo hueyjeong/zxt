@@ -305,6 +305,7 @@ fn static_process_and_role_profiles_are_external() {
         format!("[profile role-from-environment]\n{role}credential_source = Environment\n"),
         "[profile web]\nweb_identity_token_file = fixture\n".into(),
         "[profile half-key]\naws_access_key_id = synthetic\n".into(),
+        "[profile empty-mfa]\ncredential_process = fixture-process\nmfa_serial =\n".into(),
     ]
     .concat();
     let credentials = "[static-file]\naws_access_key_id = synthetic\naws_secret_access_key = synthetic\n";
@@ -323,6 +324,7 @@ fn static_process_and_role_profiles_are_external() {
     }
     assert!(matches!(profiles.auth("mfa-role"), Ok(ProfileAuth::External(ExternalConfig { interactive: true, .. }))));
     assert!(matches!(profiles.auth("role"), Ok(ProfileAuth::External(ExternalConfig { interactive: false, .. }))));
+    assert!(matches!(profiles.auth("empty-mfa"), Ok(ProfileAuth::External(ExternalConfig { interactive: false, .. }))));
     for name in ["role-without-source", "role-from-environment", "web", "half-key"] {
         assert_eq!(profiles.require(name), Err(CliError::UnsupportedProfile), "{name}");
     }

@@ -21,19 +21,22 @@ impl std::fmt::Display for LoginRequired {
 }
 impl std::error::Error for LoginRequired {}
 
+/// 사용자 설정으로 자격을 내보내지 못한 이유. `sdk_error`가 화면 오류로 바꾼다.
 #[derive(Debug)]
-pub(super) struct InteractiveRequired;
+pub(super) struct ExportFailed(pub(super) crate::ssm::CliError);
 
-impl std::fmt::Display for InteractiveRequired {
+impl std::fmt::Display for ExportFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AWS profile requires input")
+        f.write_str("AWS profile export failed")
     }
 }
-impl std::error::Error for InteractiveRequired {}
+impl std::error::Error for ExportFailed {}
 
 /// 정적 키·`credential_process`·역할 프로필의 자격을 사용자 실제 설정으로 내보낸다.
 pub(super) struct External {
     scope: crate::ssm::Scope,
+    /// 저장 때 시험한 계정. 다시 내보낼 때마다 대조한다. 연결 시험이면 없다.
+    expected: Option<String>,
     cache: ExpiringCache<Credentials, CredentialsError>,
 }
 
@@ -47,16 +50,14 @@ impl std::fmt::Debug for External {
 const EXTERNAL_REFRESH: Duration = Duration::from_secs(15 * 60);
 
 impl External {
-    pub(super) fn new(scope: crate::ssm::Scope) -> Self {
-        Self { scope, cache: ExpiringCache::new(Duration::from_secs(60)) }
+    pub(super) fn new(scope: crate::ssm::Scope, expected: Option<String>) -> Self {
+        Self { scope, expected, cache: ExpiringCache::new(Duration::from_secs(60)) }
     }
 
     async fn fetch(&self) -> Result<(Credentials, SystemTime), CredentialsError> {
-        let credentials = crate::ssm::export_external(&self.scope, &crate::ssm::CancellationToken::new()).await
-            .map_err(|error| match error {
-                crate::ssm::CliError::InteractiveRequired => CredentialsError::provider_error(InteractiveRequired),
-                _ => CredentialsError::not_loaded("AWS profile export failed"),
-            })?;
+        // 열기 한도에 걸려 이 future가 버려지면 `kill_on_drop`이 자식을 끝낸다.
+        let credentials = crate::ssm::export_external(&self.scope, self.expected.as_deref(), &crate::ssm::CancellationToken::new()).await
+            .map_err(|error| CredentialsError::provider_error(ExportFailed(error)))?;
         let refresh = SystemTime::now() + EXTERNAL_REFRESH;
         let expiry = credentials.expiry().map_or(refresh, |expiry| expiry.min(refresh));
         Ok((credentials, expiry))

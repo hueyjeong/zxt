@@ -90,6 +90,10 @@ impl Credentials {
         Ok(())
     }
 
+    pub(super) fn is_temporary(&self) -> bool {
+        self.expires.is_some() && !self.export.session_token.is_empty()
+    }
+
     /// S3 SDK 공급자에 넘길 값. 키는 이 호출에서만 복사한다.
     pub(crate) fn sdk(&self, provider: &'static str) -> aws_credential_types::Credentials {
         let mut builder = aws_credential_types::Credentials::builder()

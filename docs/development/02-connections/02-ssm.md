@@ -38,13 +38,13 @@ JS는 문서에서 `window.__ZXT_SSM_DOCUMENT__`를 읽는다. 아직 값이 없
 | `{ action: "run", requestId, operation: { kind: "firstLogin", region } }` | `null` |
 | `{ action: "run", requestId, operation: { kind: "installGuide", guide: "awsCli" \| "plugin" } }` | `null` |
 | `{ action: "run", requestId, operation: { kind: "configuredRegion", profile } }` | `string \| null` |
-| `{ action: "run", requestId, operation: { kind: "listOnlineNodes", profile, region } }` | `{ caller: { account: string, arn: string } \| null, nodes: { instanceId: string, name?: string, ip?: string, platform?: string }[] }` |
+| `{ action: "run", requestId, operation: { kind: "listOnlineNodes", profile, region } }` | `{ caller: { account: string, arn: string }, nodes: { instanceId: string, name?: string, ip?: string, platform?: string }[] }` |
 | `{ action: "relogin", requestId }` | `null` |
 | `{ action: "cancel", requestId }` | `null` |
 
 명령 실패는 `{ code }`로 거부된다. `code`는 `ssm::ipc::Code`의 값이며(`PluginMissing`, `AwsCliUpgradeRequired`, `CallerChanged` 포함) 프런트는 목록에 없는 값만 `Unknown`으로 바꾼다. 선택 화면은 코드마다 문구와 단추 하나를 둔다: `SsoLoginRequired`·`CredentialsExpired`는 **다시 로그인**, `AwsCliMissing`·`AwsCliNotV2`·`AwsCliUpgradeRequired`·`PluginMissing`은 **설치 안내 열기**, `InvalidRegion`은 **리전 입력**(리전 칸으로 포커스), `CallerChanged`·`InteractiveRequired`는 **프로필 다시 선택**(프로필 칸으로 포커스), 그 밖은 **다시 시도**. `SsoLoginRequired` 또는 `CredentialsExpired`를 반환한 노드 조회만 해당 ID로 한 번 재로그인할 수 있다.
 
-프로필 목록은 종류(SSO, `aws login`, 액세스 키, `credential_process`, 역할)를 함께 보여 준다. 노드 목록 아래에는 노드를 조회한 STS 호출자의 계정 번호와 ARN(`caller`)을 표시한다. 온라인 노드가 없으면 `caller`는 `null`이다. 지원하는 프로필이 하나도 없으면 리전 칸과 **AWS 로그인** 단추가 나온다. `firstLogin`은 AWS CLI 2.32.0 이상에서 `aws login --profile default --region <region>`을 사용자 설정 파일(프로필 목록을 읽은 `AWS_CONFIG_FILE` 또는 `~/.aws/config`)과 사용자 로그인 캐시로 실행한다. 리전을 넘겨 새 프로필의 대화형 리전 질문을 막는다. 설정이나 자격 파일에 프로필이 하나라도 있으면 종류와 무관하게 실행하지 않고 `UnsupportedProfile`로 끝난다. 로그인 중에는 **취소** 단추로 요청을 취소한다. 로그인 뒤 목록 읽기가 실패하면 **다시 시도**로 다시 읽을 때 `default`를 고른다. 성공하면 목록을 다시 읽고 `default`를 골라 노드 목록까지 조회한다.
+프로필 목록은 종류(SSO, `aws login`, 액세스 키, `credential_process`, 역할)를 함께 보여 준다. 노드 목록 아래에는 노드를 조회한 STS 호출자의 계정 번호와 ARN(`caller`)을 노드 수와 관계없이 표시한다. 지원하는 프로필이 하나도 없으면 리전 칸과 **AWS 로그인** 단추가 나온다. `firstLogin`은 AWS CLI 2.32.0 이상에서 `aws login --profile default --region <region>`을 사용자 설정 파일(프로필 목록을 읽은 `AWS_CONFIG_FILE` 또는 `~/.aws/config`)과 사용자 로그인 캐시로 실행한다. 리전을 넘겨 새 프로필의 대화형 리전 질문을 막는다. 설정이나 자격 파일에 프로필이 하나라도 있으면 종류와 무관하게 실행하지 않고 `UnsupportedProfile`로 끝난다. 로그인 중에는 **취소** 단추로 요청을 취소한다. 로그인 뒤 목록 읽기가 실패하면 **다시 시도**로 다시 읽을 때 `default`를 고른다. 성공하면 목록을 다시 읽고 `default`를 골라 노드 목록까지 조회한다.
 
 `installGuide`는 Rust에 고정된 AWS 공식 설치 문서(AWS CLI는 설치 안내, 플러그인은 OS별 안내)만 OS 기본 브라우저로 연다(Windows는 `GetWindowsDirectoryW` 아래 `explorer.exe`, macOS `/usr/bin/open`, Linux `/usr/bin/xdg-open`). 여는 프로그램을 시작만 하고 끝나기를 기다리지 않는다. 시작하지 못하면 단추 옆에 `설치 안내 열기 실패: <오류>`를 표시한다. WebView는 종류 값만 보내며 URL을 넘길 수 없다. AWS CLI가 없어도 열리도록 CLI 확인 전에 처리한다. 사용자가 재로그인을 고르면 같은 ID를 보내고, 성공하면 새 ID로 같은 프로필·리전을 조회한다. 취소가 ID 발급보다 먼저 오면 발급 직후 `cancel`만 호출한다. 프로필·리전 전환 또는 편집 창 닫기에서는 대기 중인 요청과 미사용 만료 ID를 `cancel`로 정리한다. 문서 전환·창 종료에서는 Rust가 해당 문서의 요청을 취소한다.
 
@@ -94,7 +94,7 @@ AWS CLI 2.32 이상의 `aws login`이 만든 프로필(`login_session`과 선택
 - 내보낸 자격에 `SessionToken`이 없거나 비어 있으면 `AWS_SESSION_TOKEN`을 넣지 않는다. `Expiration`이 없으면 만료 검사를 통과하고 세션 중 갱신하지 않으며, 세션을 시작할 때마다 다시 내보낸다. 만료 시각이 있으면 다른 종류와 같이 남은 수명이 2분보다 짧을 때 다시 내보내고 호출자 ARN이 같을 때만 바꾼다.
 - 다시 로그인은 해당하지 않는다(`SsoLoginNotApplicable`).
 
-**신원 고정.** 저장된 SSM 대상을 열 때 노드를 조회한 STS 계정을 연결 시험에서 기록한 계정(`tested_account_id`)과 대조하고, 다르면 `CallerChanged`로 끝난다. S3 대상은 STS 계정이 다르면 `AccountMismatch`다. S3는 같은 공급자를 15분마다, 만료 시각이 있으면 그 1분 전에 다시 내보낸다. SSH-over-SSM 대상에는 기록한 계정이 없고, 호스트 키 핀과 인스턴스 ID가 신원을 맡는다.
+**신원 고정.** 저장된 SSM 대상을 열 때 노드를 조회한 STS 계정을 연결 시험에서 기록한 계정(`tested_account_id`)과 대조하고, 다르면 `CallerChanged`로 끝난다. S3 대상은 STS 계정이 다르면 `AccountMismatch`다. S3는 같은 공급자를 15분마다, 만료 시각이 있으면 그 1분 전에 다시 내보내고, 그때마다 STS 계정을 다시 대조한다. S3 경로의 내보내기 한도는 20초로, S3 열기 전체 한도(25초)보다 짧아 입력 대기가 `입력이 필요한 AWS 프로필`로 보인다. SSH-over-SSM 대상에는 기록한 계정이 없고, 호스트 키 핀과 인스턴스 ID가 신원을 맡는다.
 
 격리 시험: `cargo test --manifest-path app/src-tauri/Cargo.toml ssm::profile ssm::session ssm::tests storage`.
 

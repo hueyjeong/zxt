@@ -356,7 +356,7 @@ fn external_config(options: &Options<'_>) -> Option<ExternalConfig> {
     } else {
         return None;
     };
-    Some(ExternalConfig { kind, interactive: options.contains_key("mfa_serial") })
+    Some(ExternalConfig { kind, interactive: present("mfa_serial") })
 }
 
 fn login_config(options: &Options<'_>) -> Option<LoginConfig> {

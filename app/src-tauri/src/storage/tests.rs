@@ -579,3 +579,29 @@ async fn external_credentials_open_only_for_the_tested_account() {
         assert_eq!(transport.actual_requests().count(), 1);
     }
 }
+
+#[tokio::test]
+async fn external_export_failures_reach_the_s3_screen() {
+    use aws_credential_types::provider::{ProvideCredentials, future::ProvideCredentials as ProvideFuture};
+    #[derive(Debug)]
+    struct Failing(crate::ssm::CliError);
+    impl ProvideCredentials for Failing {
+        fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+            ProvideFuture::ready(Err(CredentialsError::provider_error(super::auth::ExportFailed(self.0.clone()))))
+        }
+    }
+    use crate::ssm::CliError;
+    for (error, failure) in [
+        // 입력을 기다리다 내보내기 한도를 넘긴 프로필
+        (CliError::InteractiveRequired, Failure::InteractiveRequired),
+        // 다시 내보낸 자격의 STS 계정이 저장 때와 다르다
+        (CliError::CallerChanged, Failure::AccountMismatch),
+        (CliError::AccessDenied, Failure::Credentials),
+    ] {
+        let transport = replay([]);
+        let result = AwsS3::verified_provider("eu-west-1", SharedCredentialsProvider::new(Failing(error)), Some("123456789012"),
+            SharedHttpClient::new(transport.clone()), SharedTimeSource::default()).await;
+        assert_eq!(result.err().map(|error| error.failure), Some(failure));
+        assert_eq!(transport.actual_requests().count(), 0);
+    }
+}

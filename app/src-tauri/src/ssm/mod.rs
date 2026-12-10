@@ -173,6 +173,15 @@ impl AwsCli {
         scope: &Scope,
         cancel: &CancellationToken,
     ) -> Result<Vec<OnlineNode>, CliError> {
+        self.online_inventory(scope, cancel).await.map(|(_, nodes)| nodes)
+    }
+
+    /// 노드 목록과, 노드 수와 관계없이 그 목록을 조회한 STS 호출자 ARN.
+    pub(crate) async fn online_inventory(
+        &self,
+        scope: &Scope,
+        cancel: &CancellationToken,
+    ) -> Result<(Arc<str>, Vec<OnlineNode>), CliError> {
         #[cfg(test)]
         if LIVE_EXPORT_PROFILE.get().is_some_and(|live| live == scope.profile()) {
             let source = Source::Isolated { config: String::new(), home: Arc::new(home::CliHome::new()?) };
@@ -227,7 +236,7 @@ impl AwsCli {
         scope: &Scope,
         source: Source,
         mut capture: impl FnMut(CommandSpec) -> F + Send,
-    ) -> Result<Vec<OnlineNode>, CliError>
+    ) -> Result<(Arc<str>, Vec<OnlineNode>), CliError>
     where
         F: Future<Output = Result<Captured, CliError>> + Send,
     {
@@ -237,7 +246,7 @@ impl AwsCli {
                 .with_credentials(scope, &credentials),
         )
         .await?;
-        self.parse_online_nodes(scope, owner, role, credentials, result)
+        self.parse_online_nodes(scope, owner.clone(), role, credentials, result).map(|nodes| (owner, nodes))
     }
 
     async fn caller_with<F>(
@@ -279,6 +288,10 @@ impl AwsCli {
         )
         .with_config(snapshot.path(), home.clone());
         let credentials = Arc::new(Credentials::parse(capture(export).await?)?);
+        // SSO·aws login은 임시 자격만 낸다. 토큰이나 만료가 빠졌으면 응답 오류다.
+        if !credentials.is_temporary() {
+            return Err(CliError::InvalidResponse);
+        }
         drop(snapshot);
         // 마지막 참조이므로 `aws login` 갱신 잠금도 여기서 풀린다. 신원 조회는 잠금 밖에서 한다.
         drop(home);
@@ -457,8 +470,12 @@ fn interactive_on_timeout(result: Result<Captured, CliError>) -> Result<Captured
     }
 }
 
+/// S3 경로의 내보내기 한도. S3 열기 전체 한도(25초)보다 짧아야 입력 대기가 `InteractiveRequired`로 보인다.
+pub(crate) const EXTERNAL_EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// `External` 프로필의 자격을 사용자 실제 설정으로 내보낸다. S3 SDK 공급자가 쓴다.
-pub(crate) async fn export_external(scope: &Scope, cancel: &CancellationToken) -> Result<aws_credential_types::Credentials, CliError> {
+/// `expected`가 있으면 내보낼 때마다 STS 계정을 대조해, 다르면 `CallerChanged`다.
+pub(crate) async fn export_external(scope: &Scope, expected: Option<&str>, cancel: &CancellationToken) -> Result<aws_credential_types::Credentials, CliError> {
     match scope.auth()? {
         ProfileAuth::External(ExternalConfig { interactive: true, .. }) => return Err(CliError::InteractiveRequired),
         ProfileAuth::External(_) => {}
@@ -466,8 +483,15 @@ pub(crate) async fn export_external(scope: &Scope, cancel: &CancellationToken) -
     }
     let (config, credentials) = (profile::config_path()?, profile::credentials_path()?);
     let cli = AwsCli::probe(cancel).await?;
-    let exported = interactive_on_timeout(cli.user_export_command(scope.profile(), config, credentials)?.capture(cancel).await);
-    Ok(Credentials::parse(exported?)?.sdk("zxt-external"))
+    let export = cli.user_export_command(scope.profile(), config, credentials)?;
+    let exported = Arc::new(Credentials::parse(interactive_on_timeout(export.capture_with_timeout(cancel, EXTERNAL_EXPORT_TIMEOUT).await)?)?);
+    if let Some(expected) = expected {
+        let (owner, _) = session::captured_caller(session::identity_command(&cli.0, scope, &exported).capture(cancel).await?)?;
+        if session::caller_account_id(&owner) != expected {
+            return Err(CliError::CallerChanged);
+        }
+    }
+    Ok(exported.sdk("zxt-external"))
 }
 
 fn filter_profiles(profiles: &Profiles, output: &[u8], login: bool) -> Result<Vec<String>, CliError> {
@@ -568,11 +592,6 @@ pub struct OnlineNode {
 impl OnlineNode {
     pub fn instance_id(&self) -> &str {
         &self.instance_id
-    }
-
-    /// 노드 목록을 조회한 STS 호출자 ARN.
-    pub fn caller_arn(&self) -> &str {
-        &self.owner
     }
 
     /// 노드 목록을 조회한 STS 호출자의 계정.

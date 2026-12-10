@@ -11,13 +11,13 @@ pub(crate) async fn run(s3: &S3) -> Result<String, String> {
             ProfileAuth::Sso(config) => AwsS3::for_sso_profile_with_account(scope.region(), config).await?,
             ProfileAuth::External(ExternalConfig { interactive: true, .. }) => return Err(Error::at(super::Stage::Profile, Failure::InteractiveRequired)),
             ProfileAuth::External(_) => AwsS3::for_external_profile(scope, None).await?,
-            ProfileAuth::Login(_) => return Err(Error::at(super::Stage::Profile, Failure::SsoProfileRequired)),
+            ProfileAuth::Login(_) => return Err(Error::at(super::Stage::Profile, Failure::LoginProfileUnsupported)),
         };
         confirm_prefix(verified, s3).await
     }.await;
     result.map_err(|error| match error.failure {
         Failure::SsoLoginRequired => "S3 시험: 선택한 AWS 프로필에 SSO 로그인이 필요합니다".into(),
-        Failure::SsoProfileRequired => "S3 시험: aws login 프로필은 S3에서 쓸 수 없습니다".into(),
+        Failure::LoginProfileUnsupported => "S3 시험: aws login 프로필은 S3에서 쓸 수 없습니다".into(),
         Failure::InteractiveRequired => "S3 시험: 입력이 필요한 AWS 프로필".into(),
         failure => format!("S3 시험 ({:?}): {failure:?}", error.stage),
     })
