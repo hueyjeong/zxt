@@ -35,7 +35,12 @@ pub(crate) enum TerminalShell {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Marker { Osc, Text }
+enum Marker {
+    Osc,
+    /// ConPTY가 OSC를 전달하지 않는 환경의 대체 표지다. 기본 방식이 모두 OSC라 상수를 바꿀 때만 만들어진다.
+    #[allow(dead_code, reason = "WINDOWS_MARKER를 Text로 바꿀 때 쓴다")]
+    Text,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct AiStart {
@@ -561,6 +566,85 @@ mod tests {
         });
         assert_eq!(result, Err(TIMED_OUT.into()));
         assert!(fixture.written.text().contains("ls; command printf"));
+    }
+
+    /// 실제 PTY의 원시 출력을 모으며 흐름 확인(ack)과 ConPTY의 첫 커서 위치 질의 응답을 한다.
+    #[cfg(windows)]
+    struct Pty<'a> { sessions: &'a Sessions, id: String, rx: mpsc::Receiver<crate::terminal::Event>, bytes: Vec<u8> }
+
+    #[cfg(windows)]
+    impl Pty<'_> {
+        fn read_until(&mut self, from: usize, found: impl Fn(&[u8]) -> bool) -> usize {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !found(&self.bytes[from..]) {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match self.rx.recv_timeout(wait) {
+                    Ok(crate::terminal::Event::Bytes(bytes)) => {
+                        let answered = self.bytes.windows(4).any(|window| window == b"\x1b[6n");
+                        self.bytes.extend_from_slice(&bytes);
+                        let _ = self.sessions.ack(OWNER, &self.id, self.bytes.len() as u64);
+                        if !answered && self.bytes.windows(4).any(|window| window == b"\x1b[6n") {
+                            self.sessions.input(OWNER, &self.id, b"\x1b[1;1R").unwrap();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => panic!("PTY 출력 대기: {error}; {:?}", String::from_utf8_lossy(&self.bytes[from..])),
+                }
+            }
+            self.bytes.len()
+        }
+    }
+
+    fn count(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack.windows(needle.len()).filter(|window| *window == needle).count()
+    }
+
+    /// §9의 4·5번 측정: 이 PC의 로컬 셸을 실제 ConPTY로 열고 AI 입력 진입점으로 명령을 넣는다.
+    /// ConPTY가 OSC 7711을 그대로 내보내는지, 텍스트 표지는 출력 줄에만 이어진 문자열로 나오는지 원시 바이트로 확인한다.
+    #[cfg(windows)]
+    #[test]
+    fn w11a_real_conpty_passes_osc_marker_and_text_marker_only_on_output_lines() {
+        let mut shells = vec![(super::super::shell(), TerminalShell::PowerShell, "cmd /c exit 3", 3)];
+        let git_bash = std::path::Path::new(r"C:\Program Files\Git\bin\bash.exe");
+        if git_bash.exists() {
+            let mut bash = portable_pty::CommandBuilder::new(git_bash);
+            bash.args(["--noprofile", "--norc", "-i"]);
+            shells.push((bash, TerminalShell::Posix, "sh -c 'exit 5'", 5));
+        }
+        for (command, shell, failing, code) in shells {
+            let sessions = Sessions::default();
+            let (tx, rx) = mpsc::channel();
+            let size = portable_pty::PtySize { rows: 24, cols: 200, pixel_width: 0, pixel_height: 0 };
+            let id = sessions.open(OWNER, size, command, move |event| tx.send(event).map_err(|error| error.to_string())).unwrap();
+            sessions.start(OWNER, &id).unwrap();
+            let mut pty = Pty { sessions: &sessions, id: id.clone(), rx, bytes: Vec::new() };
+            let prompt: &[u8] = if shell == TerminalShell::PowerShell { b"PS " } else { b"$ " };
+            let mut from = pty.read_until(0, |bytes| count(bytes, prompt) > 0);
+            thread::sleep(Duration::from_millis(500));
+
+            // OSC 표지: Rust 진입점으로 입력하고, 원시 출력에서 표지를 찾아 프런트처럼 보고한다.
+            let (started, started_rx) = mpsc::channel();
+            let result = thread::scope(|scope| {
+                let runner = scope.spawn(|| sessions.run_with(OWNER, 0, &id, failing, shell, &CancellationToken::new(), |event| {
+                    started.send(event.clone()).map_err(|error| error.to_string())
+                }, TIMING));
+                let start = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                sessions.ai_report(OWNER, &id, &start.nonce, AiReport::Armed { alternate: false }).unwrap();
+                let osc = format!("\x1b]7711;{};{code}\x07", start.nonce);
+                from = pty.read_until(from, |bytes| count(bytes, osc.as_bytes()) > 0);
+                sessions.ai_report(OWNER, &id, &start.nonce, AiReport::Exit { code: Some(code), output: String::new() }).unwrap();
+                runner.join().unwrap()
+            });
+            assert_eq!(result, Ok(AiExit { code: Some(code), output: String::new() }), "{shell:?}");
+
+            // 텍스트 표지: 에코된 입력 줄에는 이어진 표지 문자열이 없고 출력 줄에만 한 번 나온다.
+            let session = sessions.get(OWNER, &id).unwrap();
+            session.ai_input(line(failing, shell, "t1", Marker::Text).as_bytes()).unwrap();
+            let marker = format!("__ZXTt1:{code}");
+            let end = pty.read_until(from, |bytes| count(bytes, marker.as_bytes()) > 0 && count(bytes, prompt) > 0);
+            assert_eq!(count(&pty.bytes[from..end], b"__ZXTt1:"), 1, "{shell:?}: {:?}", String::from_utf8_lossy(&pty.bytes[from..end]));
+            let _ = sessions.close(OWNER, &id);
+        }
     }
 
     #[test]
