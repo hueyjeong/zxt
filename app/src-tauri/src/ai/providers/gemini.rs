@@ -37,7 +37,7 @@ pub(super) fn body(request: &Request<'_>) -> Value {
     }
     if !request.tools.is_empty() {
         let declarations: Vec<_> = request.tools.iter().map(|tool| json!({
-            "name": tool.name, "description": tool.description, "parameters": tool.parameters,
+            "name": tool.name, "description": tool.description, "parameters": schema(&tool.parameters, false),
         })).collect();
         body["tools"] = json!([{"functionDeclarations": declarations}]);
     }
@@ -45,6 +45,17 @@ pub(super) fn body(request: &Request<'_>) -> Value {
         body["generationConfig"] = json!({"maxOutputTokens": max});
     }
     body
+}
+
+/// Gemini `parameters`는 OpenAPI 부분 집합이라 JSON Schema 전용 키를 재귀로 뺀다. `properties` 아래의 키는 속성 이름이라 그대로 둔다.
+fn schema(value: &Value, properties: bool) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(map.iter()
+            .filter(|(key, _)| properties || !matches!(key.as_str(), "$schema" | "additionalProperties" | "$ref" | "definitions" | "$defs"))
+            .map(|(key, value)| (key.clone(), schema(value, !properties && key == "properties"))).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(|item| schema(item, false)).collect()),
+        other => other.clone(),
+    }
 }
 
 pub(super) fn reply(value: &Value) -> Option<Reply> {
@@ -121,4 +132,23 @@ pub(super) fn parse_models(value: &Value) -> Option<Vec<Model>> {
 pub(super) async fn models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
     // shortcut: 한 쪽(최대 1000개)만 읽는다. 모델이 더 많아지면 `nextPageToken`으로 이어 읽는다.
     parse_models(&endpoint.get("/models?pageSize=1000").await?).ok_or_else(|| INVALID.into())
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_tool_schemas_lose_json_schema_only_keys_for_gemini() {
+        let raw = json!({"$schema": "x", "type": "object", "additionalProperties": false, "definitions": {"a": {}}, "$defs": {}, "properties": {
+            "additionalProperties": {"type": "string"},
+            "q": {"$ref": "#/definitions/a", "type": "object", "additionalProperties": false, "properties": {"n": {"type": "integer"}}},
+            "list": {"type": "array", "items": {"$schema": "x", "type": "string"}},
+        }});
+        assert_eq!(schema(&raw, false), json!({"type": "object", "properties": {
+            "additionalProperties": {"type": "string"},
+            "q": {"type": "object", "properties": {"n": {"type": "integer"}}},
+            "list": {"type": "array", "items": {"type": "string"}},
+        }}));
+    }
 }

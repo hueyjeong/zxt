@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 
 type Server = { name: string; state: "disabled" | "error" | "unapproved" | "running" | "stopped"; tools: number; error?: string; stderr?: string };
-export type McpOverview = { servers: Server[]; error?: string };
+export type McpOverview = { servers: Server[]; error?: string; imported?: string[] };
 
 const STATES: Record<Server["state"], string> = { disabled: "꺼짐", error: "오류", unapproved: "미승인", running: "실행 중", stopped: "중지" };
 
@@ -19,12 +19,13 @@ export function McpPanel({ close }: { close(): void }) {
   return <>
     {error && <p role="alert">{error}</p>}
     {state.error && <p role="alert">{state.error}</p>}
+    {state.imported && <p role="status">{state.imported.length ? `가져옴: ${state.imported.join(", ")}` : "가져온 서버 없음"}</p>}
     <h3>MCP 서버</h3>
     <ul aria-label="MCP 서버">
       {state.servers.map(server => <li key={server.name}>
         <strong>{server.name}</strong> {STATES[server.state]}{server.state === "running" && ` · 도구 ${server.tools}개`}
         {server.error && <span role="alert"> {server.error}</span>}
-        {server.state === "running" && <button type="button" onClick={() => run(invoke<McpOverview>("ai_mcp_restart", { name: server.name }))}>다시 시작</button>}
+        {["running", "error", "unapproved"].includes(server.state) && <button type="button" onClick={() => run(invoke<McpOverview>("ai_mcp_restart", { name: server.name }))}>다시 시작</button>}
         {server.stderr && <details><summary>stderr</summary><pre>{server.stderr}</pre></details>}
       </li>)}
     </ul>

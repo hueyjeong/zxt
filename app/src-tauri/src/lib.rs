@@ -272,7 +272,7 @@ pub fn run() {
                 app.state::<SftpIpc>().shutdown();
                 app.state::<StorageIpc>().shutdown();
                 tauri::async_runtime::block_on(app.state::<VaultSession>().shutdown());
-                tauri::async_runtime::block_on(ai::mcp::manager().shutdown());
+                tauri::async_runtime::block_on(async { let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ai::mcp::manager().shutdown()).await; });
                 app.state::<Sessions>().shutdown();
             }
             _ => {}

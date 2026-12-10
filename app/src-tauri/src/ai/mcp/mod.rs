@@ -23,11 +23,14 @@ pub(crate) struct Overview {
     servers: Vec<client::Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// 가져오기로 더한 서버 이름이다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported: Option<Vec<String>>,
 }
 
 async fn overview() -> Overview {
     let (servers, error) = manager().statuses().await;
-    Overview { servers, error }
+    Overview { servers, error, imported: None }
 }
 
 #[tauri::command]
@@ -51,7 +54,11 @@ pub(crate) async fn ai_mcp_open() -> Result<(), String> {
     let path = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
         std::fs::create_dir_all(&home).map_err(|error| error.to_string())?;
         let path = home.join(config::FILE);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&path) {
             Ok(mut file) => std::io::Write::write_all(&mut file, b"{\n  \"mcpServers\": {}\n}\n").map_err(|error| error.to_string())?,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.to_string()),
@@ -65,12 +72,13 @@ pub(crate) async fn ai_mcp_open() -> Result<(), String> {
 #[tauri::command]
 pub(crate) async fn ai_mcp_import(window: tauri::Window) -> Result<Overview, String> {
     let picked = rfd::AsyncFileDialog::new().set_parent(&window).set_title("MCP 설정 가져오기").add_filter("JSON", &["json"]).pick_file().await;
-    if let Some(file) = picked {
-        let home = crate::home::zxt_home().ok_or("홈 디렉터리를 찾을 수 없습니다")?;
-        let source = file.path().to_owned();
-        tokio::task::spawn_blocking(move || import(&home, &source)).await.map_err(|error| error.to_string())??;
-    }
-    Ok(overview().await)
+    let Some(file) = picked else { return Ok(overview().await) };
+    let home = crate::home::zxt_home().ok_or("홈 디렉터리를 찾을 수 없습니다")?;
+    let source = file.path().to_owned();
+    let target = home.clone();
+    let added = tokio::task::spawn_blocking(move || import(&target, &source)).await.map_err(|error| error.to_string())??;
+    manager().refresh(&home).await;
+    Ok(Overview { imported: Some(added), ..overview().await })
 }
 
 /// 가져온 서버 이름 목록이다.
@@ -96,7 +104,7 @@ pub(crate) fn import(home: &std::path::Path, source: &std::path::Path) -> Result
         added.push(name);
     }
     let temp = home.join(format!("{}.tmp", config::FILE));
-    std::fs::write(&temp, serde_json::to_vec_pretty(&current).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+    config::write_private(&temp, &serde_json::to_vec_pretty(&current).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
     std::fs::rename(&temp, &path).map_err(|error| error.to_string())?;
     Ok(added)
 }

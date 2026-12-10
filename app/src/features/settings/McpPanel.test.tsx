@@ -29,7 +29,7 @@ it("lists servers with status, tool count, errors and stderr and restarts a runn
   ] });
   expect(invoke).toHaveBeenCalledWith("ai_mcp_status");
   const items = [...host.querySelectorAll("li")].map(li => li.textContent);
-  expect(items).toEqual(["files 실행 중 · 도구 3개다시 시작stderrstarted", "web 오류 환경 변수 없음: TOKEN", "off 꺼짐"]);
+  expect(items).toEqual(["files 실행 중 · 도구 3개다시 시작stderrstarted", "web 오류 환경 변수 없음: TOKEN다시 시작", "off 꺼짐"]);
   invoke.mockResolvedValueOnce({ servers: [{ name: "files", state: "stopped", tools: 0 }] });
   await act(async () => button(host, "다시 시작").click());
   expect(invoke).toHaveBeenLastCalledWith("ai_mcp_restart", { name: "files" });
@@ -44,6 +44,12 @@ it("opens the config file, imports and shows a config error", async () => {
   await act(async () => button(host, "설정 파일 열기").click());
   expect(invoke).toHaveBeenLastCalledWith("ai_mcp_open");
   expect(close).toHaveBeenCalled();
+  invoke.mockResolvedValueOnce({ servers: [{ name: "a", state: "stopped", tools: 0 }], imported: ["a", "b"] });
+  await act(async () => button(host, "가져오기").click());
+  expect(host.querySelector("[role=status]")!.textContent).toBe("가져옴: a, b");
+  invoke.mockResolvedValueOnce({ servers: [], imported: [] });
+  await act(async () => button(host, "가져오기").click());
+  expect(host.querySelector("[role=status]")!.textContent).toBe("가져온 서버 없음");
   invoke.mockRejectedValueOnce("JSON 형식 오류");
   await act(async () => button(host, "가져오기").click());
   expect(invoke).toHaveBeenLastCalledWith("ai_mcp_import");
