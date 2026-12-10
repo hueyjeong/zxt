@@ -27,15 +27,20 @@ export type CommandCard = Readonly<{
   batchId: string; index: number; count: number; verdict: "auto" | "ask";
   /** **항상 허용** 제안 패턴(`run:명령 하위명령 *`)이다. 없으면 버튼을 그리지 않는다. */
   suggestion: string | null;
+  /** 메인 모드 카드의 대상 탭 화면 마지막 줄이다. 있으면 메인 모드 카드다. */
+  lastLine?: string;
 }>;
 export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string }
   | { kind: "saveFailed"; message: string }
-  | { kind: "screenRequest"; requestId: number } | ({ kind: "command" } & CommandCard)
+  | { kind: "screenRequest"; requestId: number; sessionId?: string } | ({ kind: "command" } & CommandCard)
   /** 스킬 도구가 읽은 스킬 이름과 스킬 폴더 기준 경로다. 본문은 오지 않는다. */
   | { kind: "skillRead"; name: string; path: string | null };
 /** `resume`은 저장한 대화의 UUID다. 슬롯의 첫 요청에서 백엔드가 그 대화를 복원한다. */
 export type AgentRequest = { conversationId: number; requestId: number; providerId: string | null; model: string; resume?: string };
-export type ChatRequest = AgentRequest & { text: string; screen?: ScreenAttachment };
+/** 메인 모드의 대상 터미널 탭이다. `profileId`는 저장 대상 ID다. */
+export type MainTab = Readonly<{ sessionId: string; name: string; kind: "local" | "ssh" | "ssm"; profileId: string | null }>;
+export type ExecutionPlace = "side" | "main";
+export type ChatRequest = AgentRequest & { text: string; screen?: ScreenAttachment; terminal?: MainTab };
 /** `~/.zxt/settings.json`의 `permissions.mode`다. 판정은 Rust가 결정 시점에 이 값을 읽어 한다. */
 export type PermissionMode = "ask" | "readAuto" | "fullAuto";
 export const PERMISSION_MODES: Record<PermissionMode, string> = { ask: "확인", readAuto: "읽기 자동", fullAuto: "전체 자동" };
@@ -114,7 +119,13 @@ export type AiPanelProps = Readonly<{
   defaultModel?: string;
   retiredConversationId?: number;
   onChooseModel?: (key: string) => void;
-  readScreen?: (maxBytes: number) => ScreenAttachment | null;
+  /** `sessionId`가 있으면 그 터미널 탭, 없으면 활성 탭 화면이다. */
+  readScreen?: (maxBytes: number, sessionId?: string) => ScreenAttachment | null;
+  /** 메인 모드 대상이 될 수 있는 열린 터미널 탭과 포커스 탭의 세션 ID다. */
+  terminalTabs?: readonly MainTab[];
+  focusedSession?: string | null;
+  place?: ExecutionPlace;
+  onPlace?: (place: ExecutionPlace) => void;
   targets: readonly ProposalTarget[];
   proposals: readonly Proposal[];
   history?: readonly DecisionRecord[];

@@ -1135,3 +1135,50 @@ describe("에이전트 명령", () => {
     expect(readScreen).toHaveBeenCalledWith(Math.floor(8192 * 4 * .15));
   });
 });
+
+describe("메인 터미널 모드", () => {
+  const tab = { sessionId: "s1", name: "로컬 1", kind: "local", profileId: null } as const;
+  const web = { sessionId: "s2", name: "웹", kind: "ssh", profileId: "web" } as const;
+  const typed = "ls; command printf '\\033]7711;n1;%s\\007' \"$?\"";
+  const main = { kind: "command", callId: "1", target: "로컬 1", command: typed, cwd: null, status: "running", code: null, detail: null, output: null,
+    title: "목록", explanation: null, steps: [{ op: null, text: "ls", risk: "normal" }], risk: "normal", shellKnown: true,
+    batchId: "1", index: 0, count: 1, verdict: "ask", suggestion: null, lastLine: "user@host:~$" } as const;
+  const change = async (label: string, value: string) => {
+    const element = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+    await act(async () => { element.value = value; element.dispatchEvent(new Event("change", { bubbles: true })); });
+  };
+
+  it("포커스 탭으로 보내고 카드에 탭 이름, 마지막 줄, 셸 상태 미확인 배지, 입력 원문과 중지가 있다", async () => {
+    const props = setup();
+    const end = Promise.withResolvers<ChatReply>();
+    const onCancel = vi.fn<NonNullable<AiPanelProps["onCancel"]>>().mockResolvedValue(undefined);
+    const onPlace = vi.fn();
+    props.onSendChat.mockImplementation(async (_, event) => { event(main); return end.promise; });
+    await render({ ...props, onCancel, place: "main", onPlace, terminalTabs: [tab, web], focusedSession: "s1" });
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="실행 위치"]')?.value).toBe("main");
+    await change("실행 위치", "side");
+    expect(onPlace).toHaveBeenCalledWith("side");
+    await type("목록 보여 줘"); await click("전송");
+    expect(props.onSendChat.mock.calls[0][0].terminal).toEqual(tab);
+    const article = host.querySelector('article[aria-label="명령"]');
+    expect(fields(article)).toEqual(["목록", "셸 상태 미확인", "로컬 1", "user@host:~$", "ls", typed]);
+    await click("중지");
+    expect(onCancel).toHaveBeenCalledWith(props.onSendChat.mock.calls[0][0].conversationId, props.onSendChat.mock.calls[0][0].requestId);
+    await act(async () => { end.resolve({ kind: "reply", content: "끝" }); });
+  });
+
+  it("고른 탭으로 보내고, 대상 탭이 없으면 보내지 않으며 사이드 위치는 탭을 보내지 않는다", async () => {
+    const props = setup();
+    await render({ ...props, place: "main", onPlace: vi.fn(), terminalTabs: [tab, web], focusedSession: null });
+    await type("확인"); await click("전송");
+    expect(props.onSendChat).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("대상 터미널 탭 없음");
+    await change("대상 탭", "s2");
+    await type("확인"); await click("전송");
+    expect(props.onSendChat.mock.calls[0][0].terminal).toEqual(web);
+    await render({ ...props, place: "side", onPlace: vi.fn(), terminalTabs: [tab], focusedSession: "s1" });
+    expect(host.querySelector('select[aria-label="대상 탭"]')).toBeNull();
+    await type("확인"); await click("전송");
+    expect(props.onSendChat.mock.calls[1][0]).not.toHaveProperty("terminal");
+  });
+});

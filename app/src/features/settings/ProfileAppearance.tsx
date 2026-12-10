@@ -1,7 +1,7 @@
 import { useId, useMemo, useState } from "react";
 import { profileAppearance } from "../terminal/appearance";
 import "./settings.css";
-import { FONT_SIZE, installedFonts, terminalSettings, updateSettings, useSettings, validFontSize } from "./settings";
+import { FONT_SIZE, installedFonts, section, terminalSettings, updateSettings, useSettings, validFontSize } from "./settings";
 import { appTheme, useThemes } from "./theme";
 
 type Typed = "fontFamily" | "fontSize";
@@ -69,4 +69,23 @@ export function ProfileAppearance({ targetId }: { targetId: string }) {
     </div>
     {error && <p role="alert">{error}</p>}
   </fieldset>;
+}
+
+/** 대상의 셸(`profiles.<targetId>.shell`)이다. AI 권한 판정과 메인 터미널 실행이 쓴다. 비우면 로컬은 기본 셸, 원격은 POSIX로 추정한다. */
+export function ProfileShell({ targetId }: { targetId: string }) {
+  const profile = section(useSettings(), "profiles")[targetId];
+  const shell = profile && typeof profile === "object" ? (profile as Record<string, unknown>).shell : undefined;
+  const [error, setError] = useState("");
+  return <div className="settings-row">
+    <label>셸<select className="ui-field" value={shell === "posix" || shell === "powershell" || shell === "none" ? shell : ""} onChange={e => {
+      setError("");
+      updateSettings({ profiles: { [targetId]: { shell: e.target.value || null } } }).catch(reason => setError(String(reason)));
+    }}>
+      <option value="">미지정</option>
+      <option value="posix">POSIX</option>
+      <option value="powershell">PowerShell</option>
+      <option value="none">기타</option>
+    </select></label>
+    {error && <p role="alert">{error}</p>}
+  </div>;
 }

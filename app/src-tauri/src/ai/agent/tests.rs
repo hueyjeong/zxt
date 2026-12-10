@@ -45,6 +45,8 @@ struct Fake {
     /// MCP 도구 `mcp__fx__echo`의 결과 텍스트와 부른 인자다.
     mcp_result: Option<&'static str>,
     mcp_calls: Mutex<Vec<Value>>,
+    /// 있으면 메인 모드이고, 대상은 이 셸의 로컬 탭 하나다.
+    terminal: Option<crate::terminal::ai_run::TerminalShell>,
 }
 
 impl Host for Fake {
@@ -62,6 +64,11 @@ impl Host for Fake {
     }
     fn policy(&self) -> (bool, u64) { (self.blocked, 1) }
     async fn targets(&self) -> Result<Vec<Target>> {
+        if let Some(shell) = self.terminal {
+            let first = self.runs.lock().unwrap().is_empty();
+            return Ok(vec![Target { id: tools::LOCAL.into(), name: "터미널 1".into(), kind: "local", revision: 0,
+                route: Route::Terminal { session: "s1".into(), shell, local: true, first } }]);
+        }
         let revision = if self.drifting { self.reads.fetch_add(1, Ordering::SeqCst) + 1 } else { 1 };
         Ok(vec![
             Target { id: tools::LOCAL.into(), name: "내 PC".into(), kind: "local", revision: 0, route: Route::Local(None) },
@@ -107,6 +114,13 @@ impl Host for Fake {
     fn close(&self) {
         *self.pending.lock().unwrap() = None;
         self.closed.fetch_add(1, Ordering::SeqCst);
+    }
+    fn main(&self) -> Option<tools::Main> { self.terminal.map(|_| tools::Main { name: "터미널 1".into(), kind: "local".into() }) }
+    async fn last_line(&self, _: &str, _: &CancellationToken) -> Result<String> { Ok("user@host:~$".into()) }
+    async fn run_terminal(&self, _: &Target, command: &str, _: &CancellationToken, started: tokio::sync::mpsc::UnboundedSender<String>) -> Outcome {
+        self.runs.lock().unwrap().push(command.into());
+        let _ = started.send(crate::terminal::ai_run::typed(command, self.terminal.unwrap(), "n1"));
+        Outcome { end: End::Exited(0), output: format!("{command} 출력") }
     }
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome {
         self.runs.lock().unwrap().push(command.into());
@@ -224,7 +238,7 @@ fn command_cards_carry_title_explanation_steps_and_risk() {
     assert_eq!(cards[0]["shellKnown"], true);
     // 셸을 모르는 대상은 POSIX 추정 판정을 그대로 쓴다.
     assert_eq!((&cards[3]["shellKnown"], &cards[3]["risk"], &cards[3]["steps"][0]["risk"]), (&json!(false), &json!("normal"), &json!("normal")));
-    let schema = tools::definitions(false).into_iter().find(|t| t.name == "run_command").unwrap().parameters;
+    let schema = tools::definitions(false, false).into_iter().find(|t| t.name == "run_command").unwrap().parameters;
     assert_eq!(schema["required"], json!(["targetId", "command", "title", "explanation"]));
 }
 
@@ -396,8 +410,8 @@ fn invalid_calls_policy_and_revision_changes_never_execute() {
     assert!(host.runs.lock().unwrap().is_empty());
 
     let host = Fake { blocked: true, allow: true, ..Fake::default() };
-    assert!(!tools::definitions(true).iter().any(|t| t.name == "run_command"));
-    assert!(tools::definitions(false).iter().any(|t| t.name == "run_command"));
+    assert!(!tools::definitions(true, false).iter().any(|t| t.name == "run_command"));
+    assert!(tools::definitions(false, false).iter().any(|t| t.name == "run_command"));
     let (texts, _) = results(&host, &parts[3..], None, 128_000);
     assert_eq!(texts, ["실행 안 함(정책 차단)"]);
     assert!(host.decisions.lock().unwrap().is_empty() && host.runs.lock().unwrap().is_empty());
@@ -724,4 +738,56 @@ fn a_command_injected_through_an_mcp_result_is_asked_and_never_run() {
         assert!(host.runs.lock().unwrap().is_empty());
         assert_eq!(serde_json::to_value(&events[0]).unwrap()["verdict"], json!("ask"));
     }
+}
+
+fn in_terminal(command: &str) -> Part { call("run_in_terminal", "1", json!({"command": command, "title": "확인", "explanation": "상태를 본다"})) }
+
+#[test]
+fn w11b_main_mode_refuses_lines_the_shell_would_continue_and_offers_only_run_in_terminal() {
+    use crate::terminal::ai_run::TerminalShell;
+    let host = Fake { terminal: Some(TerminalShell::Posix), allow: true, ..Default::default() };
+    for command in ["ls\npwd", "ls\r", "sleep 1 &", "ls \\", "ls # x", "#x", "ls; #x", "echo 'a", "echo \"a", "cat <<EOF", "cat <<-EOF",
+        "echo $(id)", "echo \"$(id)\"", "echo `id`", "ls )"] {
+        let (texts, events) = results(&host, &[in_terminal(command)], None, 100_000);
+        assert_eq!(texts, [tools::NOT_ONE_LINE], "{command:?}");
+        assert!(events.is_empty(), "{command:?}");
+    }
+    for command in ["Get-Content a.log # x", "Write-Output @'", "Get-Date <# x", "Write-Output $(1)", "Get-Date `"] {
+        assert!(!permission::one_line(command, permission::Shell::PowerShell), "{command:?}");
+    }
+    for command in ["echo 'a # b'", "echo \"#\"", "grep -c x a.log", "echo a#b", "ls && pwd", "echo '$(x)'"] {
+        assert!(permission::one_line(command, permission::Shell::Posix), "{command:?}");
+    }
+    assert!(host.runs.lock().unwrap().is_empty());
+    let (texts, _) = results(&host, &[call("run_command", "1", command("local", "ls"))], None, 100_000);
+    assert_eq!(texts, ["허용되지 않은 도구 호출입니다"]);
+    let names = |main| tools::definitions(false, main).into_iter().map(|tool| tool.name).collect::<Vec<_>>();
+    assert!(names(true).contains(&"run_in_terminal".into()) && !names(true).contains(&"run_command".into()));
+    assert!(!names(false).contains(&"run_in_terminal".into()));
+}
+
+#[test]
+fn w11b_main_cards_show_the_typed_line_tab_and_last_line_and_full_auto_is_read_auto() {
+    use crate::terminal::ai_run::{TerminalShell, typed};
+    let host = Fake { terminal: Some(TerminalShell::Posix), mode: "fullAuto", allow: true, ..Default::default() };
+    // 탭의 첫 명령은 읽기 표에 있어도 묻는다.
+    let (texts, events) = results(&host, &[in_terminal("ls -la")], None, 100_000);
+    assert_eq!(texts, ["종료 코드 0\nls -la 출력"]);
+    assert_eq!(host.decisions.lock().unwrap().len(), 1);
+    let cards: Vec<_> = events.iter().filter_map(|event| match event {
+        Event::Command { command, last_line, target, status, verdict, .. } => Some((command.clone(), last_line.clone(), target.clone(), *status, *verdict)),
+        _ => None,
+    }).collect();
+    assert_eq!(cards[0].3, "pending");
+    assert_eq!(cards[0].4, "ask");
+    assert!(cards[0].0.starts_with("ls -la; command printf"));
+    let (command, last_line, target, status, _) = cards.last().unwrap();
+    assert_eq!((command.as_str(), last_line.as_deref(), target.as_str(), *status), (typed("ls -la", TerminalShell::Posix, "n1").as_str(), Some("user@host:~$"), "터미널 1", "exited"));
+    // 두 번째 읽기 명령은 자동이고, 전체 자동이어도 읽기 표 밖 명령은 묻는다.
+    let (_, events) = results(&host, &[in_terminal("ls")], None, 100_000);
+    assert!(events.iter().all(|event| matches!(event, Event::Command { verdict: "auto", .. })));
+    assert_eq!(host.decisions.lock().unwrap().len(), 1);
+    let (_, events) = results(&host, &[in_terminal("touch a")], None, 100_000);
+    assert!(matches!(events.first(), Some(Event::Command { verdict: "ask", .. })));
+    assert_eq!(host.decisions.lock().unwrap().len(), 2);
 }

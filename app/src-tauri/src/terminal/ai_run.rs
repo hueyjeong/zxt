@@ -108,6 +108,11 @@ fn line(command: &str, shell: TerminalShell, nonce: &str, marker: Marker) -> Str
     }
 }
 
+/// 카드에 보일 원문이다. PTY에 쓰는 바이트에서 끝의 CR만 뺀다.
+pub(crate) fn typed(command: &str, shell: TerminalShell, nonce: &str) -> String {
+    line(command, shell, nonce, marker()).trim_end_matches('\r').to_owned()
+}
+
 fn marker() -> Marker {
     if cfg!(windows) { WINDOWS_MARKER } else { Marker::Osc }
 }
@@ -316,6 +321,15 @@ mod tests {
         assert!(fixture.written.text().starts_with("echo 12; command printf '"));
         assert!(fixture.written.text().ends_with("\"$?\"\r"));
         assert!(fixture.session().ai_run.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn w11b_card_text_is_the_written_bytes_without_the_final_cr() {
+        for shell in [TerminalShell::Posix, TerminalShell::PowerShell, TerminalShell::None] {
+            let fixture = Fixture::new();
+            let (_, events) = fixture.run("echo 12", shell, FAST, exits(&fixture.written, Some(0)));
+            assert_eq!(format!("{}\r", typed("echo 12", shell, &events[0].nonce)), fixture.written.text(), "{shell:?}");
+        }
     }
 
     #[test]

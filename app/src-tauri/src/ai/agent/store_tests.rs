@@ -25,7 +25,7 @@ fn sample() -> History {
 }
 
 fn card(call: &str, status: &'static str, remote: bool) -> Event {
-    Event::Command { call_id: call.into(), target: "local".into(), command: "df -h".into(), cwd: None, status, code: None, detail: None,
+    Event::Command { call_id: call.into(), target: "local".into(), command: "df -h".into(), cwd: None, last_line: None, status, code: None, detail: None,
         output: None, title: "df -h".into(), explanation: None, steps: None, risk: permission::Risk::Danger, shell_known: true,
         batch_id: call.into(), index: 0, count: 1, verdict: "ask", suggestion: None, remote }
 }
@@ -205,4 +205,26 @@ fn conversation_commands_are_registered_in_build_and_capabilities() {
         assert!(build.contains(&format!("\"{command}\"")), "{command}");
         assert!(capabilities.contains(&format!("\"allow-{}\"", command.replace('_', "-"))), "{command}");
     }
+}
+
+#[test]
+fn w11b_main_terminal_cards_reopen_like_other_cards_with_tab_and_last_line() {
+    let dir = TestDir::new();
+    let mut saved = Saved::new(ID);
+    saved.begin("메인 터미널에서 확인해 줘");
+    let Event::Command { status, .. } = card("t1", "running", true) else { unreachable!() };
+    let mut main = card("t1", status, true);
+    if let Event::Command { target, last_line, command, .. } = &mut main {
+        *target = "터미널 1".into();
+        *last_line = Some("user@host:~$".into());
+        *command = "df -h; command printf '\\033]7711;n1;%s\\007' \"$?\"".into();
+    }
+    saved.note(&main);
+    saved.record(&sample(), Some("p".into()), "m".into(), Some("끝"));
+    write(dir.path(), &saved).unwrap();
+    let view = read(dir.path(), ID).unwrap().unwrap().view();
+    assert_eq!(shape(&view), ["User:메인 터미널에서 확인해 줘", "card:t1:unconfirmed", "Assistant:끝"]);
+    let Item::Card { card } = &view.items[1] else { panic!() };
+    assert_eq!((card["target"].as_str(), card["lastLine"].as_str()), (Some("터미널 1"), Some("user@host:~$")));
+    assert!(card["command"].as_str().unwrap().contains("7711;n1;"));
 }

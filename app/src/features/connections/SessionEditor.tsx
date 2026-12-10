@@ -18,7 +18,7 @@ import { DesktopFields } from "./fields/DesktopFields";
 import { LocalFields } from "./fields/LocalFields";
 import { S3Fields } from "./fields/S3Fields";
 import { SshFields } from "./fields/SshFields";
-import { ProfileAppearance } from "../settings/ProfileAppearance";
+import { ProfileAppearance, ProfileShell } from "../settings/ProfileAppearance";
 import "./editor.css";
 
 export type SessionEditorProps = EditorActions & Readonly<{
@@ -199,6 +199,7 @@ export function SessionEditor(props: SessionEditorProps) {
             {desktop && (draft.defaultMethod === "rdp" || draft.defaultMethod === "vnc") && <DesktopFields kind={draft.defaultMethod}
               desktop={desktop} edit={editor.editDesktop} sshTargets={sshTargets} ssm={ssmView} error={error} touch={touch} />}
           </div>
+          {initial && <ProfileShell targetId={initial.id} />}
           {initial && <ProfileAppearance targetId={initial.id} />}
         </fieldset></div>
         {sshRun && sshAttempt && sshIpc && <div className="ssh-test-terminal">

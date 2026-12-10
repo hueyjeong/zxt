@@ -308,7 +308,7 @@ impl Rule {
 
 /// `~/.zxt/settings.json`의 `permissions`다. 읽지 못한 항목은 버리고, 없으면 확인 모드다.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct Permissions { pub(super) mode: Mode, allow: Vec<Rule>, ask: Vec<Rule>, deny: Vec<Rule>, shells: Vec<(String, Shell)> }
+pub(super) struct Permissions { pub(super) mode: Mode, allow: Vec<Rule>, ask: Vec<Rule>, deny: Vec<Rule>, shells: Vec<(String, Option<Shell>)> }
 
 impl Permissions {
     pub(super) fn load(settings: &Map<String, Value>) -> Self {
@@ -321,10 +321,12 @@ impl Permissions {
             _ => Mode::Ask,
         };
         // 원격 대상의 셸은 `profiles.<대상 ID>.shell`에 `posix`·`powershell`로 명시한 경우만 안다. 없거나 `none`이면 모른다.
+        // `none`은 메인 터미널에 종료 표지 없이 입력하도록 따로 남긴다.
         let shells = settings.get("profiles").and_then(Value::as_object).map_or_else(Vec::new, |profiles| profiles.iter()
             .filter_map(|(id, profile)| match profile.get("shell").and_then(Value::as_str) {
-                Some("posix") => Some((id.clone(), Shell::Posix)),
-                Some("powershell") => Some((id.clone(), Shell::PowerShell)),
+                Some("posix") => Some((id.clone(), Some(Shell::Posix))),
+                Some("powershell") => Some((id.clone(), Some(Shell::PowerShell))),
+                Some("none") => Some((id.clone(), None)),
                 _ => None,
             }).collect());
         Self { mode, allow: rules("allow"), ask: rules("ask"), deny: rules("deny"), shells }
@@ -340,7 +342,12 @@ impl Permissions {
 
     /// 원격 대상에 설정된 셸이다.
     pub(super) fn shell(&self, target: &str) -> Option<Shell> {
-        self.shells.iter().find(|(id, _)| id == target).map(|(_, shell)| *shell)
+        self.shells.iter().find(|(id, _)| id == target).and_then(|(_, shell)| *shell)
+    }
+
+    /// `profiles.<대상 ID>.shell`이 `none`이다.
+    pub(super) fn shell_none(&self, target: &str) -> bool {
+        self.shells.iter().any(|(id, shell)| id == target && shell.is_none())
     }
 }
 
@@ -705,6 +712,33 @@ pub(super) fn suggestion(segments: Option<&[Segment]>, shell: Shell, shell_known
         None if !SUBCOMMANDS.contains(&first.to_ascii_lowercase().as_str()) => Some(format!("run:{first} *")),
         _ => None,
     }
+}
+
+/// 메인 터미널에 넣을 수 있는 한 줄 명령이다. 분해 불가, 개행, 끝의 `&`·`\`, 따옴표 밖 `#` 주석, 닫히지 않은 따옴표,
+/// heredoc·here-string, 명령 치환이 있으면 거짓이다. 셸이 다음 줄을 기다리면 다음 입력이 그 안으로 들어가기 때문이다.
+pub(super) fn one_line(command: &str, shell: Shell) -> bool {
+    let trimmed = command.trim_end();
+    if trimmed.trim().is_empty() || split(command, shell).is_err() || command.contains(['\n', '\r']) || trimmed.ends_with(['&', '\\']) { return false; }
+    let escape = if shell == Shell::PowerShell { '`' } else { '\\' };
+    let (mut quote, mut previous, mut chars) = (None, ' ', command.chars().peekable());
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') if c == '\'' => quote = None,
+            Some('\'') => {}
+            _ if c == escape => { chars.next(); previous = 'x'; continue; }
+            _ if c == '$' && chars.peek() == Some(&'(') => return false,
+            _ if c == '`' => return false,
+            Some(_) if c == '"' => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '#' && (previous.is_whitespace() || matches!(previous, ';' | '|' | '&' | '(' | '<')) => return false,
+            None if c == '<' && chars.peek() == Some(&'<') => return false,
+            None if c == '@' && matches!(chars.peek(), Some('\'' | '"')) => return false,
+            None => {}
+        }
+        previous = c;
+    }
+    quote.is_none()
 }
 
 #[cfg(test)]
