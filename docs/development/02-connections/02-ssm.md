@@ -93,18 +93,22 @@ AWS CLI 2.32 이상의 `aws login`이 만든 프로필(`login_session`과 선택
 - 그 뒤의 신원·노드 조회, PTY의 CLI와 플러그인, 종료 확인은 내보낸 자격만 자식 환경으로 받고 `AWS_CONFIG_FILE`·`AWS_SHARED_CREDENTIALS_FILE`은 빈 장치다. 액세스 키 프로필에서는 장기 키가 이 자식 환경에 실린다. 앱은 키를 파일·설정·로그·WebView에 쓰지 않는다. 역할 프로필은 AWS CLI가 사용자 캐시(`~/.aws/cli/cache`)에 역할 임시 자격을 남긴다.
 - 내보낸 자격에 `SessionToken`이 없거나 비어 있으면 `AWS_SESSION_TOKEN`을 넣지 않는다. `Expiration`이 없으면 만료 검사를 통과하고 세션 중 갱신하지 않으며, 세션을 시작할 때마다 다시 내보낸다. 만료 시각이 있으면 다른 종류와 같이 남은 수명이 2분보다 짧을 때 다시 내보내고 호출자 ARN이 같을 때만 바꾼다.
 - 다시 로그인은 해당하지 않는다(`SsoLoginNotApplicable`).
-- 내보내기는 프로필 선택(노드 조회), 연결 시험, 저장 대상 열기, 터널 시작 때 실행한다. 자동 시작 터널은 문서를 열 때(앱 시작, 페이지 다시 읽기), 열린 S3 탭은 15분마다, SSM 세션은 만료 2분 전에 사용자 동작 없이 실행한다.
+- 프로필 목록을 읽을 때는 파일만 해석하고 `credential_process`를 실행하지 않는다. 내보내기는 프로필 선택(노드 조회), 연결 시험, 저장 대상 열기, 터널 시작 때 실행한다. 자동 시작 터널은 문서를 열 때(앱 시작, 페이지 다시 읽기), 열린 S3 탭은 15분마다, SSM 세션은 만료 2분 전에 사용자 동작 없이 실행한다.
 
 **신원 고정.** 저장된 SSM 대상을 열 때 노드를 조회한 STS 계정을 연결 시험에서 기록한 계정(`tested_account_id`)과 대조하고, 다르면 `CallerChanged`로 끝난다. S3 대상은 STS 계정이 다르면 `AccountMismatch`다. S3는 같은 공급자를 15분마다, 만료 시각이 있으면 그 1분 전에 다시 내보내고, 그때마다 STS 계정을 다시 대조한다. S3 경로의 내보내기 한도는 20초로, S3 열기 전체 한도(25초)보다 짧아 입력 대기가 `입력이 필요한 AWS 프로필`로 보인다. 경로별로 신원을 맡는 장치는 다음과 같다. 기록한 계정(`tested_account_id`)은 순수 SSM과 S3 대상에만 있다.
 
 | 경로 | 신원 |
 |---|---|
-| 터미널 SSM, 순수 SSM 터널, S3 | STS 계정과 기록한 계정 대조 |
+| 터미널 SSM | 시작 때 STS 계정과 기록한 계정 대조, 갱신 때 호출자 ARN 전체 비교 |
+| 순수 SSM 터널 | 시작 때 STS 계정과 기록한 계정 대조 |
+| S3 | 열 때와 다시 내보낼 때마다 STS 계정과 기록한 계정 대조 |
 | SSH over SSM 터미널·SFTP·터널 | 호스트 키 핀과 인스턴스 ID |
 | RDP(SSM 경로) | TLS 인증서 지문 핀과 인스턴스 ID |
 | VNC(SSM 경로) | 인스턴스 ID |
 
 인스턴스 ID는 계정 사이에 겹치지 않으므로, 다른 계정 자격으로 열면 `TargetNotConnected`로 끝난다.
+
+세션 중 갱신은 호출자 ARN 전체(역할 세션 이름 포함)가 같을 때만 새 자격을 받는다. `role_session_name`이 없는 역할 프로필에서 AWS CLI가 세션 이름을 새로 만들면 새 자격을 받지 않고, 그 종료 확인은 `종료 확인 불가`로 끝난다(`ssm/session.rs`의 `adopt`).
 
 격리 시험: `cargo test --manifest-path app/src-tauri/Cargo.toml ssm::profile ssm::session ssm::tests storage`.
 
