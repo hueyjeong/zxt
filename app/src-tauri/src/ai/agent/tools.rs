@@ -29,8 +29,8 @@ pub(super) enum Route {
     /// 저장된 로컬 세션이면 시작 위치를 기본 작업 위치로 쓴다.
     Local(Option<PathBuf>),
     Ssh(Box<Ssh>),
-    /// 메인 모드의 대상 탭이다. `session`은 터미널 세션 ID, `first`는 이 대화에서 아직 명령을 넣지 않은 탭이다.
-    Terminal { session: String, shell: TerminalShell, local: bool, first: bool },
+    /// 메인 모드의 대상 탭이다. `session`은 터미널 세션 ID, `prompt`는 이 대화에서 마지막으로 확인된 프롬프트 줄이다.
+    Terminal { session: String, shell: TerminalShell, local: bool, prompt: Option<String> },
     /// 순수 SSM, S3, 원격 화면, 호스트 키 미등록 SSH, 직접 입력 비밀번호 SSH다.
     None,
 }
@@ -133,6 +133,8 @@ pub(super) trait Host {
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome;
     /// 메인 모드의 대상 탭이다.
     fn main(&self) -> Option<Main> { None }
+    /// 대상 탭의 확인된 프롬프트 줄을 바꾼다.
+    fn confirm_prompt(&self, _session: &str, _line: String) {}
     /// 대상 탭 화면의 마지막 줄이다.
     async fn last_line(&self, _session: &str, _token: &CancellationToken) -> Result<String> { Ok(String::new()) }
     /// 대상 탭에 명령을 넣는다. `started`로 입력 직전에 PTY에 쓸 원문(끝의 CR 제외)을 보낸다.
@@ -200,7 +202,7 @@ struct Item {
 }
 
 /// `last_line`이 없으면 대상 탭 화면을 읽지 못한 것이다. `shell`·`session`은 묶음 시작 때의 값이다.
-struct Terminal { first: bool, last_line: Option<String>, shell: TerminalShell, session: String, typed: std::sync::Mutex<String> }
+struct Terminal { prompt: Option<String>, last_line: Option<String>, shell: TerminalShell, session: String, typed: std::sync::Mutex<String> }
 
 impl Item {
     fn card(&self, status: &'static str, code: Option<i32>, detail: Option<String>, output: Option<String>) -> Event {
@@ -224,9 +226,11 @@ impl Item {
         };
         let mut permissions = permissions.clone();
         if permissions.mode == permission::Mode::FullAuto { permissions.mode = permission::Mode::ReadAuto; }
-        match permission::classify(&self.command, self.segments.as_deref(), &permissions, &self.target_id, self.shell, shell_known, self.remote) {
-            // 화면을 읽지 못하면 프롬프트 상태를 카드에 보일 수 없어 묻는다.
-            Verdict::Allow if terminal.first || terminal.last_line.is_none() => Verdict::Ask,
+        // 메인 탭은 로컬이어도 원격과 같은 넓은 판정을 받는다.
+        match permission::classify(&self.command, self.segments.as_deref(), &permissions, &self.target_id, self.shell, shell_known, true) {
+            // 자동 판정은 입력 직전의 마지막 줄이 확인된 프롬프트 줄과 같을 때만 유지한다(첫 명령, 읽지 못한 화면, 바뀐 문맥은 묻는다).
+            // 판정한 셸과 실제 셸이 다를 수 있어 cmd.exe·셸 특수 문자 `&`·`^`·`%`가 어디든 있으면 묻는다.
+            Verdict::Allow if terminal.last_line.is_none() || terminal.last_line != terminal.prompt || self.command.contains(['&', '^', '%']) => Verdict::Ask,
             verdict => verdict,
         }
     }
@@ -305,9 +309,9 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
                 refused.push(index);
                 None
             }
-            Some(Route::Terminal { session, shell: own, first, .. }) if skip.is_none() => {
+            Some(Route::Terminal { session, shell: own, prompt, .. }) if skip.is_none() => {
                 let last_line = host.last_line(session, token).await.ok();
-                Some(Terminal { first: *first, last_line, shell: *own, session: session.clone(), typed: std::sync::Mutex::new(ai_run::typed(&command, *own, NONCE_SHOWN)) })
+                Some(Terminal { prompt: prompt.clone(), last_line, shell: *own, session: session.clone(), typed: std::sync::Mutex::new(ai_run::typed(&command, *own, NONCE_SHOWN)) })
             }
             _ => None,
         };
@@ -439,6 +443,14 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
             None => host.run(target, &item.command, item.cwd.as_deref(), token).await,
         };
         running.done = true;
+        // 확인된 프롬프트 줄: 종료 표지로 끝난 AI 명령은 끝난 뒤의 마지막 줄, 사용자가 승인해 입력된 명령은 카드에 보인 줄이다.
+        if let Some(terminal) = &item.terminal {
+            let written = matches!(outcome.end, End::Exited(_) | End::NoCode) || matches!(&outcome.end, End::Failed(detail) if detail == ai_run::TIMED_OUT);
+            let after = if matches!(outcome.end, End::Exited(_)) { host.last_line(&terminal.session, token).await.ok() } else { None };
+            if let Some(line) = after.or_else(|| terminal.last_line.clone().filter(|_| written && verdict == Verdict::Ask)) {
+                host.confirm_prompt(&terminal.session, line);
+            }
+        }
         let output = Some(bounded(&outcome.output, CARD_OUTPUT));
         if !outcome.ok() { stop = Some(format!("{n}번째 명령 실패")); }
         results.push((item.index, match outcome.end {
@@ -463,9 +475,10 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
 pub(super) async fn run_mcp(host: &impl Host, calls: Vec<(usize, &str, &Value)>, limit: usize, next: &mut u64,
     emit: &impl Fn(Event) -> Result<()>, token: &CancellationToken) -> Result<Vec<(usize, String)>> {
     let mut results = Vec::with_capacity(calls.len());
-    let (_, policy) = host.policy();
     for (index, name, args) in calls {
         *next += 1;
+        // 카드마다 정책 revision을 잡아, 앞 카드 동안 바뀌었다 돌아온 정책이 뒤 카드를 건너뛰게 하지 않는다.
+        let (_, policy) = host.policy();
         if token.is_cancelled() { results.push((index, "취소됨".into())); continue; }
         let resolved = host.mcp_resolve(name).await;
         let verdict = permission::classify_mcp(name, &host.permissions().await);

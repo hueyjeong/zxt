@@ -181,6 +181,7 @@ impl Sessions {
             session.ai_input_when_idle(line(command, shell, &nonce, marker()).as_bytes(), timing.settle, timing.typing,
                 || while reports.try_recv().is_ok() {})?;
             written = true;
+            let written_at = Instant::now();
             loop {
                 match next(deadline) {
                     Ok(Some(AiReport::Exit { code, mut output })) => {
@@ -192,7 +193,8 @@ impl Sessions {
                     Ok(Some(AiReport::Armed { .. })) => {}
                     Ok(None) => return Err(TIMED_OUT.into()),
                     Err(error) => {
-                        if error == CANCELLED { let _ = session.ai_input(b"\x03"); }
+                        // AI 입력 뒤 사용자가 그 탭에 입력했으면 사용자의 명령을 끊지 않도록 Ctrl-C를 보내지 않는다.
+                        if error == CANCELLED && !session.typed_since(written_at) { let _ = session.ai_input(b"\x03"); }
                         return Err(error);
                     }
                 }
@@ -207,6 +209,13 @@ impl Sessions {
         event.active = false;
         let _ = notify(&event);
         result
+    }
+
+    /// 메인 모드 대상 탭의 실행 종류와 입력 중인 줄 여부다. 다른 창·제어 세션·없는 탭이면 `None`이다.
+    pub(crate) fn main_facts(&self, owner: &str, id: &str) -> Option<(Option<&'static str>, bool)> {
+        let registry = self.registry.lock().unwrap();
+        let document = registry.documents.get(owner).copied().unwrap_or(0);
+        registry.main_session(owner, document, id).map(|session| (session.launch, session.typed_line()))
     }
 
     /// 프런트의 표지 보고다. nonce와 시간 한도가 맞을 때만 대기 중 실행에 전달한다.

@@ -134,7 +134,8 @@ struct Slot {
     screens: u32,
     screen: Option<(u32, tokio::sync::oneshot::Sender<Result<Screen>>)>,
     /// 이 대화에서 명령을 넣은 터미널 세션이다. 탭의 첫 명령은 읽기 표에 있어도 묻는다.
-    terminals: std::collections::HashSet<String>,
+    /// 터미널 세션별 마지막으로 확인된 프롬프트 줄이다. 입력 직전의 마지막 줄이 이 값과 같을 때만 자동 판정을 유지한다.
+    terminals: std::collections::HashMap<String, String>,
 }
 impl Drop for Slot {
     fn drop(&mut self) { if let Some((_, token)) = &self.active { token.cancel(); } }
@@ -594,6 +595,9 @@ async fn tool_results(parts: &[Part], snapshot: Option<&str>, window: u32, next:
 struct AppHost<'a> { caller: &'a Webview, id: Id, channel: &'a Channel<Event>, terminal: Option<&'a MainTab> }
 
 /// 대기 중인 항목을 다시 판정하는 주기다. 손으로 고친 설정 파일도 이 주기로 반영된다.
+/// 대상 탭에 사용자가 입력 중인 줄이 있을 때 마지막 줄 대신 싣는 상태다.
+const TYPED_LINE: &str = "입력 중인 줄 있음";
+
 const RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// 대기 중 주기적으로 읽으므로 손상 파일을 옮기는 `settings::load` 대신 읽기만 한다.
@@ -662,11 +666,14 @@ impl Host for AppHost<'_> {
     async fn targets(&self) -> Result<Vec<tools::Target>> {
         let saved = ipc::settings_blocking(self.caller, self.id.document, tools::load_targets).await?;
         let Some(tab) = self.terminal else { return Ok(saved) };
-        // 메인 모드의 대상은 지정한 탭 하나다. 셸은 `profiles.<id>.shell`, 없으면 로컬은 플랫폼 기본 셸, 원격은 POSIX다.
+        // 메인 모드의 대상은 지정한 탭 하나다. 로컬·원격은 웹뷰 값 대신 세션 등록 정보로 정하고, 저장 대상은 종류가 맞을 때만 쓴다.
+        // 셸은 `profiles.<id>.shell`, 없으면 로컬은 플랫폼 기본 셸, 원격은 POSIX다. 종류를 모르는 세션은 셸을 모르는 것으로 둔다.
         use crate::terminal::ai_run::TerminalShell;
-        let profile = tab.profile_id.as_ref().and_then(|id| saved.iter().find(|target| &target.id == id));
-        let local = profile.map_or(tab.kind == "local", |target| target.kind == "local");
-        let id = tab.profile_id.clone().unwrap_or_else(|| if local { tools::LOCAL.into() } else { tab.session_id.clone() });
+        let launch = self.caller.state::<crate::terminal::Sessions>().main_facts(self.caller.label(), &tab.session_id).map(|(launch, _)| launch);
+        let local = launch == Some(Some("local"));
+        let profile = tab.profile_id.as_ref().and_then(|id| saved.iter().find(|target| &target.id == id))
+            .filter(|target| launch == Some(Some(target.kind)));
+        let id = profile.map_or_else(|| if local { tools::LOCAL.into() } else { tab.session_id.clone() }, |target| target.id.clone());
         let permissions = self.permissions().await;
         let shell = match permissions.shell(&id) {
             Some(permission::Shell::Posix) => TerminalShell::Posix,
@@ -675,9 +682,13 @@ impl Host for AppHost<'_> {
             None if local && cfg!(windows) => TerminalShell::PowerShell,
             None => TerminalShell::Posix,
         };
-        let first = !self.with_slot(|slot| slot.terminals.contains(&tab.session_id))?;
-        Ok(vec![tools::Target { id, name: tab.name.clone(), kind: profile.map_or(if local { "local" } else { "ssh" }, |target| target.kind), revision: 0,
-            route: tools::Route::Terminal { session: tab.session_id.clone(), shell, local, first } }])
+        let prompt = self.with_slot(|slot| slot.terminals.get(&tab.session_id).cloned())?;
+        // 승격·제어 세션과 이 창에 없는 세션은 대상이 아니다.
+        let route = match launch {
+            None | Some(Some("elevated")) => tools::Route::None,
+            Some(_) => tools::Route::Terminal { session: tab.session_id.clone(), shell, local, prompt },
+        };
+        Ok(vec![tools::Target { id, name: tab.name.clone(), kind: launch.flatten().unwrap_or("unknown"), revision: 0, route }])
     }
 
     /// 메인 모드는 대상 탭 화면을 읽는다.
@@ -690,8 +701,15 @@ impl Host for AppHost<'_> {
     }
 
     async fn last_line(&self, session: &str, token: &CancellationToken) -> Result<String> {
+        if self.caller.state::<crate::terminal::Sessions>().main_facts(self.caller.label(), session).is_some_and(|(_, typed)| typed) {
+            return Ok(TYPED_LINE.into());
+        }
         let screen = self.request_screen(Some(session.into()), token).await?;
-        Ok(screen.text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default().trim_end().to_owned())
+        Ok(screen.text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default().trim_end().chars().take(200).collect())
+    }
+
+    fn confirm_prompt(&self, session: &str, line: String) {
+        let _ = self.with_slot(|slot| slot.terminals.insert(session.into(), line));
     }
 
     async fn run_terminal(&self, target: &tools::Target, command: &str, token: &CancellationToken, started: tokio::sync::mpsc::UnboundedSender<String>) -> command::Outcome {
@@ -710,10 +728,6 @@ impl Host for AppHost<'_> {
                 tauri::Emitter::emit_to(&app, owner.as_str(), ai_run::AI_RUN_EVENT, start).map_err(|error| error.to_string())
             })
         }).await;
-        // 입력이 쓰인 것이 확실한 결과(종료 보고, 시간 초과)만 탭의 첫 명령으로 센다. 입력 전 거부 뒤의 다음 명령도 묻는다.
-        if matches!(&result, Ok(Ok(_))) || matches!(&result, Ok(Err(error)) if error == ai_run::TIMED_OUT) {
-            let _ = self.with_slot(|slot| slot.terminals.insert(session.clone()));
-        }
         match result {
             Ok(Ok(ai_run::AiExit { code: Some(code), output })) => command::Outcome { end: command::End::Exited(code), output },
             Ok(Ok(ai_run::AiExit { code: None, output })) => command::Outcome { end: command::End::NoCode, output },

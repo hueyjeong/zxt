@@ -427,12 +427,14 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
               if (active.current === request) setChat({ kind: "failed", message: String(error) });
             } finally {
               if (active.current === request) active.current = null;
-              // 턴이 끝나면 실행 전 카드는 실행되지 않는다. 취소 뒤에는 백엔드의 마지막 카드가 오지 않으므로 실행 중 카드는 종료 미확인이다.
+              // 턴이 끝나면 실행 전 카드는 실행되지 않는다. 취소 뒤에는 백엔드의 마지막 카드가 오지 않으므로, 실행 중 카드는
+              // 로컬 사이드 명령이면 끝낸 것(중단됨), 원격·MCP·메인 터미널이면 종료 미확인이다.
               setCommands((previous) => previous.map((entry) => {
                 if (entry.conversationId !== request.conversationId || entry.seq <= user) return entry;
                 const { status } = entry.card;
                 if (status === "pending" || status === "queued") return { ...entry, card: { ...entry.card, status: "cancelled" } };
-                return status === "running" ? { ...entry, card: { ...entry.card, status: "unconfirmed" } } : entry;
+                if (status !== "running") return entry;
+                return { ...entry, card: { ...entry.card, status: entry.card.remote || entry.card.lastLine !== undefined ? "unconfirmed" : "cancelled" } };
               }));
             }
             return false;

@@ -1095,8 +1095,8 @@ describe("에이전트 명령", () => {
     const event = props.onSendChat.mock.calls[0][1];
     await act(async () => { event({ ...pending, count: 3, status: "running" }); event({ ...pending, callId: "3", index: 2, count: 3, status: "queued" }); });
     await act(async () => { end.resolve({ kind: "error", message: "대화 요청이 취소되었습니다" }); });
-    // 취소 뒤에는 백엔드의 마지막 카드가 오지 않으므로 실행 중 카드는 종료 미확인, 실행 전 카드는 중단됨이 된다.
-    expect(states()).toEqual(["종료 미확인", "중단됨", "중단됨"]);
+    // 취소 뒤에는 백엔드의 마지막 카드가 오지 않으므로 로컬 사이드의 실행 중 카드는 끝낸 것(중단됨), 실행 전 카드도 중단됨이 된다.
+    expect(states()).toEqual(["중단됨", "중단됨", "중단됨"]);
     await act(async () => { event({ ...pending, count: 3, status: "unconfirmed" }); });
     expect(states()).toEqual(["종료 미확인", "중단됨", "중단됨"]);
     expect(items.every((item) => !item.querySelector("button"))).toBe(true);
@@ -1168,6 +1168,8 @@ describe("메인 터미널 모드", () => {
     await click("중지");
     expect(onCancel).toHaveBeenCalledWith(props.onSendChat.mock.calls[0][0].conversationId, props.onSendChat.mock.calls[0][0].requestId);
     await act(async () => { end.resolve({ kind: "reply", content: "끝" }); });
+    // 메인 카드는 로컬 탭이어도 턴이 끝날 때 실행 중이면 종료 미확인이다.
+    expect(article?.querySelector('[role="status"]')?.textContent).toBe("종료 미확인");
   });
 
   it("고른 탭으로 보내고, 대상 탭이 없으면 보내지 않으며 사이드 위치는 탭을 보내지 않는다", async () => {
@@ -1193,7 +1195,7 @@ describe("메인 터미널 모드", () => {
 describe("MCP 카드", () => {
   const mcp = { kind: "command", callId: "1", target: "MCP fx", command: "{\"text\":\"hi\"}", cwd: null, status: "pending", code: null, detail: null, output: null,
     title: "echo", explanation: null, steps: null, risk: "normal", shellKnown: true,
-    batchId: "1", index: 0, count: 1, verdict: "ask", suggestion: "mcp:fx__echo" } as const;
+    batchId: "1", index: 0, count: 1, verdict: "ask", suggestion: "mcp:fx__echo", remote: true } as const;
 
   it("셸 판정 배지와 모델 작성 태그 없이 항상 허용 버튼 하나를 보이고, 턴이 끝날 때 실행 중이면 종료 미확인이다", async () => {
     const props = setup();

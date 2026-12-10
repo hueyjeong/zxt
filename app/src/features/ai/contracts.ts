@@ -27,6 +27,8 @@ export type CommandCard = Readonly<{
   batchId: string; index: number; count: number; verdict: "auto" | "ask";
   /** **항상 허용** 제안 패턴(`run:명령 하위명령 *`)이다. 없으면 버튼을 그리지 않는다. */
   suggestion: string | null;
+  /** 원격(SSH·MCP) 카드다. 실행 중에 끝난 턴에서 종료를 확인할 수 없다. */
+  remote?: boolean;
   /** 메인 모드 카드의 대상 탭 화면 마지막 줄이다. 있으면 메인 모드 카드이고, `null`은 화면을 읽지 못한 것이다. */
   lastLine?: string | null;
 }>;

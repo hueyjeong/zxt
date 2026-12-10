@@ -53,6 +53,9 @@ struct Fake {
     shell_after_decision: Option<crate::terminal::ai_run::TerminalShell>,
     /// 참이면 대상 탭 화면을 읽지 못한다.
     no_screen: bool,
+    /// 확인된 프롬프트 줄과, 있으면 대상 탭 화면의 마지막 줄이다(없으면 `user@host:~$`).
+    prompt: Mutex<Option<String>>,
+    line: Mutex<Option<&'static str>>,
 }
 
 impl Host for Fake {
@@ -75,10 +78,9 @@ impl Host for Fake {
     }
     async fn targets(&self) -> Result<Vec<Target>> {
         if let Some(shell) = self.terminal {
-            let first = self.runs.lock().unwrap().is_empty();
             let shell = self.shell_after_decision.filter(|_| !self.decisions.lock().unwrap().is_empty()).unwrap_or(shell);
             return Ok(vec![Target { id: tools::LOCAL.into(), name: "터미널 1".into(), kind: "local", revision: 0,
-                route: Route::Terminal { session: "s1".into(), shell, local: true, first } }]);
+                route: Route::Terminal { session: "s1".into(), shell, local: true, prompt: self.prompt.lock().unwrap().clone() } }]);
         }
         let revision = if self.drifting { self.reads.fetch_add(1, Ordering::SeqCst) + 1 } else { 1 };
         Ok(vec![
@@ -128,8 +130,9 @@ impl Host for Fake {
     }
     fn main(&self) -> Option<tools::Main> { self.terminal.map(|_| tools::Main { name: "터미널 1".into(), kind: "local".into() }) }
     async fn last_line(&self, _: &str, _: &CancellationToken) -> Result<String> {
-        if self.no_screen { Err("터미널 화면 응답 없음".into()) } else { Ok("user@host:~$".into()) }
+        if self.no_screen { Err("터미널 화면 응답 없음".into()) } else { Ok(self.line.lock().unwrap().unwrap_or("user@host:~$").into()) }
     }
+    fn confirm_prompt(&self, _: &str, line: String) { *self.prompt.lock().unwrap() = Some(line); }
     async fn run_terminal(&self, _: &Target, command: &str, _: &CancellationToken, started: tokio::sync::mpsc::UnboundedSender<String>) -> Outcome {
         self.runs.lock().unwrap().push(command.into());
         let shell = self.terminal.unwrap();
@@ -762,7 +765,7 @@ fn w11b_main_mode_refuses_lines_the_shell_would_continue_and_offers_only_run_in_
     use crate::terminal::ai_run::TerminalShell;
     let host = Fake { terminal: Some(TerminalShell::Posix), allow: true, ..Default::default() };
     for command in ["ls\npwd", "ls\r", "sleep 1 &", "ls \\", "ls # x", "#x", "ls; #x", "echo 'a", "echo \"a", "cat <<EOF", "cat <<-EOF",
-        "echo $(id)", "echo \"$(id)\"", "echo `id`", "ls )", "ls !!", "ls !?rm?", "ls !-3", "echo \"!-2\"", "^a^b", " ^a^b", "ls;",
+        "echo $(id)", "echo \"$(id)\"", "echo `id`", "ls )", "ls !!", "ls !?rm?", "ls !-3", "echo \"!-2\"", "^a^b", " ^a^b", "ls;", "echo -- !!:1 x", "echo \"!!\"",
         "ls\tx", "ls\u{85}x", "ls\u{2028}x"] {
         let (texts, events) = results(&host, &[in_terminal(command)], None, 100_000);
         assert_eq!(texts, [tools::NOT_ONE_LINE], "{command:?}");
@@ -772,7 +775,7 @@ fn w11b_main_mode_refuses_lines_the_shell_would_continue_and_offers_only_run_in_
     for command in ["Get-Content a.log # x", "Write-Output @'", "Get-Date <# x", "Write-Output $(1)", "Get-Date `", "echo a &", "ls\tx"] {
         assert!(!permission::one_line(command, permission::Shell::PowerShell), "{command:?}");
     }
-    for command in ["echo 'a # b'", "echo \"#\"", "grep -c x a.log", "echo a#b", "ls && pwd", "echo '$(x)'", "echo '!x'", "echo \\!x", "echo a \\\\",
+    for command in ["echo 'a # b'", "echo \"#\"", "grep -c x a.log", "echo a#b", "ls && pwd", "echo '$(x)'", "echo '!x'", "echo '!'", "echo \\!x", "echo a \\\\",
         "find . -exec grep x {} \\;", "grep '#' f", "echo a\\ b", "echo a^b"] {
         assert!(permission::one_line(command, permission::Shell::Posix), "{command:?}");
     }
@@ -856,7 +859,34 @@ fn w11b_main_runs_skip_after_a_shell_change_continue_without_exit_codes_and_ask_
     assert!(events.iter().filter(|event| matches!(event, Event::Command { status: "exited", code: None, .. })).count() == 2);
     // 대상 탭 화면을 읽지 못하면 카드의 마지막 줄은 null이고, 첫 명령이 아니어도 묻는다.
     let host = Fake { terminal: Some(TerminalShell::Posix), no_screen: true, allow: true, ..Default::default() };
-    host.runs.lock().unwrap().push("앞 명령".into());
+    *host.prompt.lock().unwrap() = Some("user@host:~$".into());
     let (_, events) = results(&host, &[in_terminal("ls")], None, 100_000);
     assert!(matches!(events.first(), Some(Event::Command { verdict: "ask", last_line: Some(None), .. })));
+}
+
+#[test]
+fn w11b_main_auto_runs_only_at_the_confirmed_prompt_and_never_with_cmd_specials() {
+    use crate::terminal::ai_run::TerminalShell;
+    let verdicts = |events: Vec<Event>| events.into_iter().filter_map(|event| match event { Event::Command { verdict, .. } => Some(verdict), _ => None }).next();
+    let permissions = rules(json!({"mode": "readAuto", "allow": [{"pattern": "run:uptime *"}]}));
+    let host = Fake { terminal: Some(TerminalShell::Posix), rules: Some(permissions), allow: true, ..Default::default() };
+    // 확인된 프롬프트 줄이 없으면 묻고, 승인해 끝나면 그 뒤의 마지막 줄이 확인된 줄이 된다.
+    assert_eq!(verdicts(results(&host, &[in_terminal("ls")], None, 100_000).1), Some("ask"));
+    assert_eq!(host.prompt.lock().unwrap().as_deref(), Some("user@host:~$"));
+    for command in ["ls", "uptime -p"] {
+        assert_eq!(verdicts(results(&host, &[in_terminal(command)], None, 100_000).1), Some("auto"), "{command:?}");
+    }
+    // 사용자가 그 탭에서 다른 문맥(`sudo -i` 등)으로 들어가 마지막 줄이 바뀌면 읽기 표와 허용 규칙 모두 묻는다.
+    *host.line.lock().unwrap() = Some("root@host:~#");
+    for command in ["ls", "uptime -p"] {
+        *host.prompt.lock().unwrap() = Some("user@host:~$".into());
+        assert_eq!(verdicts(results(&host, &[in_terminal(command)], None, 100_000).1), Some("ask"), "{command:?}");
+    }
+    // 승인해 종료 표지로 끝난 뒤의 마지막 줄이 새 확인된 줄이다.
+    assert_eq!(host.prompt.lock().unwrap().as_deref(), Some("root@host:~#"));
+    // 판정한 셸과 실제 셸이 다를 수 있어 `&`·`^`·`%`가 있으면 확인된 줄에서도 묻는다.
+    let host = Fake { terminal: Some(TerminalShell::PowerShell), rules: Some(modes("readAuto")), allow: true, ..Default::default() };
+    *host.prompt.lock().unwrap() = Some("user@host:~$".into());
+    assert_eq!(verdicts(results(&host, &[in_terminal("Get-Process")], None, 100_000).1), Some("auto"));
+    assert_eq!(verdicts(results(&host, &[in_terminal("Select-String 'x&calc&' a.txt")], None, 100_000).1), Some("ask"));
 }

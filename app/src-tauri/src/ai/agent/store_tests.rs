@@ -234,3 +234,17 @@ fn w11b_main_terminal_cards_reopen_like_other_cards_with_tab_and_last_line() {
     assert_eq!((card["target"].as_str(), card["lastLine"].as_str()), (Some("터미널 1"), Some("user@host:~$")));
     assert!(card["command"].as_str().unwrap().contains("7711;n1;"));
 }
+
+#[test]
+fn running_main_cards_reopen_as_unconfirmed_even_when_marked_local() {
+    let dir = TestDir::new();
+    let mut saved = Saved::new(ID);
+    saved.begin("확인");
+    let mut main = card("m1", "running", false);
+    if let Event::Command { last_line, .. } = &mut main { *last_line = Some(Some("PS C:\\>".into())); }
+    saved.note(&main);
+    saved.note(&card("l1", "running", false));
+    saved.record(&sample(), Some("p".into()), "m".into(), Some("끝"));
+    write(dir.path(), &saved).unwrap();
+    assert_eq!(shape(&read(dir.path(), ID).unwrap().unwrap().view()), ["User:확인", "card:m1:unconfirmed", "card:l1:cancelled", "Assistant:끝"]);
+}
