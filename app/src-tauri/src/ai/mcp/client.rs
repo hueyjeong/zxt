@@ -117,7 +117,14 @@ impl Manager {
                 }
             };
             let started = match result {
-                Ok(true) => Some(start(&name, &definition, stderr).await),
+                Ok(true) => {
+                    // 턴 취소로 이 future가 버려져도 실패로 남도록 시작 전에 적어 두고, 성공하면 지운다.
+                    if let Some(entry) = self.entries.lock().await.get_mut(&name).filter(|entry| entry.running.is_none()) {
+                        entry.failed = Some(definition.clone());
+                        entry.error = Some("시작이 끝나지 않음".into());
+                    }
+                    Some(start(&name, &definition, stderr).await)
+                }
                 Ok(false) => None,
                 Err(error) => Some(Err(error)),
             };
@@ -132,7 +139,7 @@ impl Manager {
             };
             match started {
                 None => { entry.declined = Some(digest); entry.error = None; }
-                Some(Ok((running, warning))) => { entry.running = Some(running); entry.error = warning; }
+                Some(Ok((running, warning))) => { entry.running = Some(running); entry.error = warning; entry.failed = None; }
                 Some(Err(error)) => { entry.failed = Some(definition); entry.error = Some(error); }
             }
         }
@@ -150,9 +157,14 @@ impl Manager {
             let mut stopping = Vec::new();
             let names: Vec<String> = entries.keys().cloned().collect();
             for name in names {
-                let keep = servers.iter().any(|server| server.name == name && !server.disabled
-                    && server.definition.as_ref().ok() == entries[&name].running.as_ref().map(|running| &running.definition));
-                if !keep { stopping.extend(entries.get_mut(&name).and_then(|entry| entry.running.take())); }
+                let server = servers.iter().find(|server| server.name == name);
+                let current = server.and_then(|server| server.definition.as_ref().ok());
+                let entry = entries.get_mut(&name).expect("키 목록에서 꺼낸 이름");
+                // 정의가 바뀌면 이전 시작 오류와 실패 기억을 지운다.
+                let known = entry.running.as_ref().map(|running| &running.definition).or(entry.failed.as_ref());
+                if known.is_some() && known != current { entry.error = None; entry.failed = None; }
+                let keep = server.is_some_and(|server| !server.disabled) && current == entry.running.as_ref().map(|running| &running.definition);
+                if !keep { stopping.extend(entry.running.take()); }
                 if !servers.iter().any(|server| server.name == name) { entries.remove(&name); }
             }
             stopping
@@ -285,12 +297,16 @@ fn redact(text: &str, secrets: &[String]) -> String {
     shown.chars().skip(skip).collect()
 }
 
-/// stderr 보관 구간이다. 넘치면 앞을 버리고, 잘린 첫 줄(값이 반만 남았을 수 있다)도 버린다.
-fn keep(kept: &mut String, chunk: &str) {
+/// stderr 보관 구간이다. 값은 보관 전에 가리고, 넘치면 앞을 버린다. 남는 구간에 줄바꿈이 있으면 잘린 첫 줄도 버린다.
+fn keep(kept: &mut String, chunk: &str, secrets: &[String]) {
     kept.push_str(chunk);
+    // 두 번에 나뉘어 온 값도 다 모인 뒤 가려진다.
+    for secret in secrets.iter().filter(|secret| secret.len() >= 4) {
+        if kept.contains(secret.as_str()) { *kept = kept.replace(secret.as_str(), "***"); }
+    }
     if kept.len() <= STDERR_KEEP { return; }
     let cut = (kept.len() - STDERR_KEEP..kept.len()).find(|&at| kept.is_char_boundary(at)).unwrap_or(kept.len());
-    let cut = kept[cut..].find('\n').map_or(kept.len(), |line| cut + line + 1);
+    let cut = kept[cut..].find('\n').map_or(cut, |line| cut + line + 1);
     kept.drain(..cut);
 }
 
@@ -315,10 +331,11 @@ async fn start(name: &str, definition: &Definition, stderr: Arc<Mutex<String>>) 
                 tree.kill();
                 return Err("표준 입출력을 열 수 없음".into());
             };
+            let secrets: Vec<String> = env.iter().map(|(_, value)| value.clone()).collect();
             tokio::spawn(async move {
                 let mut buffer = [0u8; 1024];
                 while let Ok(count) = errors.read(&mut buffer).await && count > 0 {
-                    keep(&mut stderr.lock().unwrap(), &String::from_utf8_lossy(&buffer[..count]));
+                    keep(&mut stderr.lock().unwrap(), &String::from_utf8_lossy(&buffer[..count]), &secrets);
                 }
             });
             let connected = tokio::time::timeout(START_LIMIT, async {
@@ -461,6 +478,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_start_abandoned_by_a_cancelled_turn_is_remembered_until_the_definition_changes() {
+        let (dir, exe) = fixture();
+        one(dir.path(), &exe, json!({"FIXTURE_HANG": "1"}));
+        let (home, config, record) = (dir.path().join("home"), dir.path().join("config"), dir.path().join("pids"));
+        let manager = Manager::default();
+        // 턴 취소처럼 시작을 기다리는 `ensure`를 버린다.
+        assert!(tokio::time::timeout(Duration::from_millis(1500), manager.ensure(&home, &config, |_| async { true })).await.is_err());
+        assert_eq!(pids(&record).len(), 1);
+        assert!(tokio::time::timeout(Duration::from_secs(2), manager.ensure(&home, &config, |_| async { true })).await.is_ok());
+        assert_eq!(pids(&record).len(), 1);
+        assert_eq!(manager.statuses().await.0[0].error.as_deref(), Some("시작이 끝나지 않음"));
+        // 정의를 고치면 이전 오류가 지워지고 다시 시작한다.
+        one(dir.path(), &exe, json!({}));
+        manager.refresh(&home).await;
+        let status = &manager.statuses().await.0[0];
+        assert_eq!((status.state, status.error.as_deref()), ("stopped", None));
+        manager.ensure(&home, &config, |_| async { true }).await;
+        assert_eq!(manager.statuses().await.0[0].state, "running");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn colliding_tool_names_keep_the_first_and_too_many_tools_is_a_server_error() {
         let (dir, exe) = fixture();
         one(dir.path(), &exe, json!({"FIXTURE_TOOLS": "read.file,read_file,list"}));
@@ -550,7 +589,12 @@ mod tests {
         assert_eq!(redact("key ab used abcd1234", &["abcd1234".into(), "ab".into()]), "key ab used ***");
         // 보관 구간이 넘치면 반만 남은 첫 줄을 버려 잘린 값이 남지 않는다.
         let mut kept = String::new();
-        keep(&mut kept, &format!("{}\ntoken=abcd1234\n", "x".repeat(STDERR_KEEP - 10)));
-        assert_eq!(kept, "token=abcd1234\n");
+        keep(&mut kept, &format!("{}\ntoken=", "x".repeat(STDERR_KEEP - 10)), &["abcd1234".into()]);
+        keep(&mut kept, "abcd1234\n", &["abcd1234".into()]);
+        assert_eq!(kept, "token=***\n");
+        // 줄바꿈 없는 출력은 자른 자리부터 남는다.
+        let mut kept = String::new();
+        keep(&mut kept, &"y".repeat(STDERR_KEEP + 100), &[]);
+        assert_eq!(kept.len(), STDERR_KEEP);
     }
 }

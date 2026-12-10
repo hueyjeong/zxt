@@ -14,6 +14,8 @@ fn main() {
         writeln!(file, "{}", std::process::id()).unwrap();
     }
     if std::env::var("FIXTURE_FAIL").is_ok() { std::process::exit(2); }
+    // 응답하지 않는 서버다.
+    if std::env::var("FIXTURE_HANG").is_ok() { loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
     let reply = std::env::var("FIXTURE_REPLY").ok();
     // `FIXTURE_TOOLS`(쉼표로 나눈 이름)가 있으면 그 도구들을 준다.
     let tools = std::env::var("FIXTURE_TOOLS").unwrap_or_else(|_| "echo".into()).split(',')
