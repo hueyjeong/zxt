@@ -28,6 +28,12 @@ struct Fake {
     decisions: Mutex<Vec<(String, usize)>>,
     opened: Mutex<Vec<(String, Vec<String>)>>,
     closed: AtomicU64,
+    /// 묶음을 열 때 보내는 전체 결정이다.
+    all: Option<bool>,
+    /// 참이면 정해지지 않은 항목의 결정을 끝까지 기다린다.
+    hold: bool,
+    /// 앱과 같은 결정 칸이다. `answers`는 묶음을 열 때 미리 누른 결정이다.
+    pending: Mutex<Option<Pending>>,
     runs: Mutex<Vec<String>>,
 }
 
@@ -45,13 +51,30 @@ impl Host for Fake {
     async fn screen(&self, _: &CancellationToken) -> Result<Screen> {
         self.screen.map(|text| Screen { tab: "터미널".into(), kind: "terminal".into(), text: text.into() }).ok_or_else(|| "활성 화면이 없습니다".into())
     }
-    fn open(&self, batch: &str, calls: Vec<String>) { self.opened.lock().unwrap().push((batch.into(), calls)); }
+    fn open(&self, batch: &str, calls: Vec<String>) {
+        self.opened.lock().unwrap().push((batch.into(), calls.clone()));
+        let mut pending = Pending::new(batch.into(), calls);
+        for (call, allow) in &self.answers { pending.set(Some(call), *allow); }
+        if let Some(allow) = self.all { pending.set(None, allow); }
+        *self.pending.lock().unwrap() = Some(pending);
+    }
     async fn decide(&self, call: &str, _: &CancellationToken) -> bool {
         let ran = self.runs.lock().unwrap().len();
         self.decisions.lock().unwrap().push((call.into(), ran));
-        self.answers.get(call).copied().unwrap_or(self.allow)
+        let receiver = {
+            let mut pending = self.pending.lock().unwrap();
+            let Some(pending) = pending.as_mut() else { return false };
+            match pending.take(call) {
+                Ok(allow) => return allow,
+                Err(receiver) => { if !self.hold { pending.set(Some(call), self.allow); } receiver }
+            }
+        };
+        receiver.await.unwrap_or(false)
     }
-    fn close(&self) { self.closed.fetch_add(1, Ordering::SeqCst); }
+    fn close(&self) {
+        *self.pending.lock().unwrap() = None;
+        self.closed.fetch_add(1, Ordering::SeqCst);
+    }
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome {
         self.runs.lock().unwrap().push(command.into());
         if self.real { return tools::run_target(std::env::temp_dir(), target, command, cwd, token).await; }
@@ -181,7 +204,16 @@ fn each_call_is_decided_in_order_and_a_rejection_discards_later_decisions() {
     assert_eq!(texts[1..], ["사용자가 2번째 명령부터 거부했습니다", "실행 안 함(사용자가 2번째 명령부터 거부)"]);
     assert_eq!(host.decisions.lock().unwrap().iter().map(|(call, _)| call.as_str()).collect::<Vec<_>>(), ["1", "2"]);
     assert_eq!(host.closed.load(Ordering::SeqCst), 1);
+    // 3번에 미리 받은 결정은 칸과 함께 버려진다.
+    assert!(host.pending.lock().unwrap().is_none());
     assert!(statuses(&events).ends_with(&[("1".into(), "exited"), ("2".into(), "rejected"), ("3".into(), "skipped")]));
+
+    // 모두 실행은 순서대로 실행한다.
+    let host = Fake { all: Some(true), ..Fake::default() };
+    let (texts, _) = results(&host, &parts, None, 128_000);
+    assert_eq!(*host.runs.lock().unwrap(), ["echo 1", "echo 2", "echo 3"]);
+    assert_eq!(*host.decisions.lock().unwrap(), [("1".to_string(), 0), ("2".to_string(), 1), ("3".to_string(), 2)]);
+    assert!(texts.iter().all(|text| text.starts_with("종료 코드 0")));
 
     // 미리 받은 결정은 순서대로 소비되고, 묶음 전체 결정은 정하지 않은 항목에만, 현재 묶음에만 적용된다.
     let mut pending = Pending::new("7".into(), vec!["7".into(), "8".into(), "9".into()]);
@@ -192,14 +224,45 @@ fn each_call_is_decided_in_order_and_a_rejection_discards_later_decisions() {
     assert!(!pending.set(Some("7"), false));
     let mut r = Registry::default();
     r.select(1, 2).unwrap();
-    r.slot.decision = Some(Pending::new("4".into(), vec!["4".into(), "5".into()]));
+    r.slot.decision = Some(Pending::new("4".into(), vec!["4".into(), "5".into(), "6".into()]));
     let mut receiver = r.slot.decision.as_mut().unwrap().take("4").unwrap_err();
-    r.decide_all(1, DecideAll { conversation_id: 2, batch_id: "1".into(), allow: true }).unwrap();
+    let all = |batch: &str, calls: &[&str], allow| DecideAll { conversation_id: 2, batch_id: batch.into(), call_ids: calls.iter().map(|c| c.to_string()).collect(), allow };
+    r.decide_all(1, all("1", &["4", "5"], true)).unwrap();
     assert!(receiver.try_recv().is_err());
-    r.decide_all(1, DecideAll { conversation_id: 2, batch_id: "4".into(), allow: true }).unwrap();
+    r.decide(1, Decide { conversation_id: 2, call_id: "5".into(), allow: false }).unwrap();
+    // 화면이 보낸 호출 중 아직 정하지 않은 것에만 적용한다. 6은 보내지 않았다.
+    r.decide_all(1, all("4", &["4", "5"], true)).unwrap();
     assert_eq!(receiver.try_recv(), Ok(true));
-    assert_eq!(r.slot.decision.as_mut().unwrap().take("5").ok(), Some(true));
-    assert!(DecideAll::deserialize(json!({"conversationId":2,"batchId":"4","allow":true,"command":"x"})).is_err());
+    let pending = r.slot.decision.as_mut().unwrap();
+    assert_eq!(pending.take("5").ok(), Some(false));
+    assert!(pending.take("6").is_err());
+    assert!(DecideAll::deserialize(json!({"conversationId":2,"batchId":"4","callIds":[],"allow":true,"command":"x"})).is_err());
+}
+
+#[test]
+fn a_cancelled_or_finished_turn_clears_the_decision_slot_and_late_decisions_fail() {
+    // 결정을 기다리는 중에 턴 future가 버려져도 결정 칸이 닫힌다.
+    let parts = [call("run_command", "a", command("local", "echo 1")), call("run_command", "b", command("local", "echo 2"))];
+    let host = Fake { hold: true, ..Fake::default() };
+    let dropped = run(async { tokio::time::timeout(std::time::Duration::from_millis(50),
+        tool_results(&parts, None, 128_000, &mut 0, &host, &CancellationToken::new(), &|_| Ok(()))).await });
+    assert!(dropped.is_err());
+    assert!(host.pending.lock().unwrap().is_none() && host.runs.lock().unwrap().is_empty());
+    assert_eq!(host.closed.load(Ordering::SeqCst), 1);
+
+    // 기다리던 쪽이 사라진 결정은 받지 않는다.
+    let mut pending = Pending::new("1".into(), vec!["1".into(), "2".into()]);
+    drop(pending.take("1").unwrap_err());
+    assert!(!pending.set(Some("1"), true));
+
+    // 턴이 끝나면 칸을 비우고, 뒤늦은 결정은 오류다.
+    let mut r = Registry::default();
+    r.select(1, 2).unwrap();
+    r.slot.active = Some((5, CancellationToken::new()));
+    r.slot.decision = Some(Pending::new("1".into(), vec!["1".into()]));
+    r.finish(Id { document: 1, conversation: 2, request: 5 }).unwrap();
+    assert!(r.slot.decision.is_none());
+    assert!(r.decide(1, Decide { conversation_id: 2, call_id: "1".into(), allow: true }).is_err());
 }
 
 #[test]

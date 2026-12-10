@@ -7,7 +7,8 @@ export type ModelOption = {
   /** 모델 선택에서 묶는 프로바이더 이름과 카탈로그 정보다. */
   provider?: string; info?: ModelInfo | null;
 };
-export type CommandStatus = "pending" | "queued" | "running" | "exited" | "failed" | "rejected" | "skipped";
+/** `cancelled`는 프런트가 턴 종료 때 끝나지 않은 카드에 붙인다. */
+export type CommandStatus = "pending" | "queued" | "running" | "exited" | "failed" | "rejected" | "skipped" | "cancelled";
 export type CommandRisk = "normal" | "danger";
 /** 앞 단계와 잇는 연산자다. `&&`, `||`, `;`·개행, `|`, `&` 순이다. */
 export type CommandOp = "and" | "or" | "then" | "pipe" | "background";
@@ -109,8 +110,8 @@ export type AiPanelProps = Readonly<{
   onCancel?: (conversationId: number, requestId: number) => Promise<void>;
   onReset?: (conversationId: number) => Promise<void>;
   onDecideCommand?: (conversationId: number, callId: string, allow: boolean) => Promise<void>;
-  /** 묶음에서 아직 정하지 않은 항목 전체를 정한다. */
-  onDecideAll?: (conversationId: number, batchId: string, allow: boolean) => Promise<void>;
+  /** 묶음에서 화면에 보이고 아직 정하지 않은 항목(`callIds`)을 한 번에 정한다. */
+  onDecideAll?: (conversationId: number, batchId: string, callIds: readonly string[], allow: boolean) => Promise<void>;
   onScreen?: (conversationId: number, requestId: number, screen: ScreenAttachment | null) => Promise<void>;
   onRequestProposal: (request: ProposalRequest, signal: AbortSignal) => Promise<Proposal>;
   onDecideProposal: (decision: ProposalDecision) => Promise<RecordedDecision>;

@@ -19,7 +19,7 @@ const compact: NonNullable<AiPanelProps["onCompact"]> = (request, receive) => in
 const cancel: NonNullable<AiPanelProps["onCancel"]> = (conversationId, requestId) => invoke("ai_agent_cancel", { conversationId, requestId });
 const reset: NonNullable<AiPanelProps["onReset"]> = (conversationId) => invoke("ai_agent_reset", { conversationId });
 const decideCommand: NonNullable<AiPanelProps["onDecideCommand"]> = (conversationId, callId, allow) => invoke("ai_agent_decide", { conversationId, callId, allow });
-const decideAll: NonNullable<AiPanelProps["onDecideAll"]> = (conversationId, batchId, allow) => invoke("ai_agent_decide_all", { conversationId, batchId, allow });
+const decideAll: NonNullable<AiPanelProps["onDecideAll"]> = (conversationId, batchId, callIds, allow) => invoke("ai_agent_decide_all", { conversationId, batchId, callIds, allow });
 const screen: NonNullable<AiPanelProps["onScreen"]> = (conversationId, requestId, screen) => invoke("ai_agent_screen", { conversationId, requestId, screen });
 
 let nextRequestId = 0;

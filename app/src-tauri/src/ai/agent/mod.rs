@@ -97,7 +97,7 @@ struct Reset { conversation_id: u32 }
 struct Decide { conversation_id: u32, call_id: String, allow: bool }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DecideAll { conversation_id: u32, batch_id: String, allow: bool }
+struct DecideAll { conversation_id: u32, batch_id: String, call_ids: Vec<String>, allow: bool }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScreenReply { conversation_id: u32, request_id: u32, screen: Option<Screen> }
@@ -143,7 +143,8 @@ impl Pending {
             if self.waiter.as_ref().is_some_and(|(waiting, _)| *waiting == call) {
                 let (_, sender) = self.waiter.take().unwrap();
                 self.calls.retain(|c| *c != call);
-                let _ = sender.send(allow);
+                // 기다리던 쪽이 사라졌으면 결정이 실행으로 이어지지 않으므로 받지 않는다.
+                if sender.send(allow).is_err() { return false; }
             } else {
                 self.decided.insert(call, allow);
             }
@@ -193,6 +194,8 @@ impl Registry {
         slot.latest = id.request;
         let token = CancellationToken::new();
         slot.active = Some((id.request, token.clone()));
+        // 선점된 이전 턴이 남긴 결정 칸은 그 턴이 닫지 못할 수 있다.
+        slot.decision = None;
         Ok((token, slot.history.clone()))
     }
 
@@ -216,10 +219,12 @@ impl Registry {
         else { Err("승인 대기 중인 명령이 없습니다".into()) }
     }
 
-    /// 현재 묶음이 아니면 무시한다.
+    /// 화면이 보낸 호출 중 아직 정하지 않은 것에만 적용한다. 현재 묶음이 아니면 무시한다.
     fn decide_all(&mut self, document: u64, a: DecideAll) -> Result<()> {
         let slot = self.current(document, a.conversation_id)?;
-        if let Some(pending) = slot.decision.as_mut().filter(|pending| pending.batch == a.batch_id) { pending.set(None, a.allow); }
+        if let Some(pending) = slot.decision.as_mut().filter(|pending| pending.batch == a.batch_id) {
+            for call in &a.call_ids { if !pending.decided.contains_key(call) { pending.set(Some(call), a.allow); } }
+        }
         Ok(())
     }
 
@@ -237,6 +242,7 @@ impl Registry {
         if slot.document != id.document || slot.conversation != id.conversation || slot.retired { return Err(STALE.into()); }
         if !slot.active.as_ref().is_some_and(|(request, _)| *request == id.request) { return Err(CANCELLED.into()); }
         let (_, token) = slot.active.take().unwrap();
+        slot.decision = None;
         Ok(!token.is_cancelled())
     }
 }

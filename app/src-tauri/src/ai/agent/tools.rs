@@ -203,9 +203,15 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
     // 카드가 보이기 전에 결정 칸을 열어 둬야 먼저 누른 결정을 잃지 않는다.
     let asking = !auto && !approvable.is_empty();
     if asking { host.open(&batch_id, approvable); }
-    let result = run_items(host, &items, policy, emit, token).await;
-    if asking { host.close(); }
-    result
+    // 취소되면 이 future가 버려지므로 결정 칸은 drop에서 닫는다.
+    let _close = asking.then_some(Close(host));
+    run_items(host, &items, policy, emit, token).await
+}
+
+struct Close<'a, H: Host>(&'a H);
+
+impl<H: Host> Drop for Close<'_, H> {
+    fn drop(&mut self) { self.0.close(); }
 }
 
 /// 항목을 순서대로 결정받아 실행한다. 거부·실패·취소 뒤 항목은 기다리지 않고 끝낸다.
