@@ -875,7 +875,7 @@ describe("우클릭 메뉴", () => {
 
 describe("에이전트 명령", () => {
   const pending = { kind: "command", callId: "1", target: "웹 서버", command: "df -h\n", cwd: "/srv", status: "pending", code: null, detail: null, output: null,
-    title: "디스크 확인", explanation: null, steps: [{ op: null, text: "df -h", risk: "normal" }], risk: "normal" } as const;
+    title: "디스크 확인", explanation: null, steps: [{ op: null, text: "df -h", risk: "normal" }], risk: "normal", shellKnown: true } as const;
   const fold = (article: Element | null, summary: string) =>
     [...article?.querySelectorAll("details") ?? []].find((details) => details.querySelector("summary")?.textContent === summary);
 
@@ -941,6 +941,19 @@ describe("에이전트 명령", () => {
     expect([...article!.querySelectorAll('[aria-label="단계"] li')].map((step) => step.textContent))
       .toEqual(["df -h", "성공하면rm -rf /tmp/x위험", "실패하면echo 실패", "이어서ls", "출력 전달wc -l"]);
     expect(fold(article, "원문")?.open).toBe(false);
+  });
+
+  it("셸 미확인 대상은 배지를 달고 비ASCII 공백을 코드로 드러낸다", async () => {
+    const props = setup();
+    props.onSendChat.mockImplementation(async (_, event) => {
+      event({ ...pending, command: "ls\u00a0-l", title: "목록", shellKnown: false, risk: "normal", steps: [{ op: null, text: "ls\u00a0-l", risk: "normal" }] });
+      return { kind: "reply", content: "대기" };
+    });
+    await render(props);
+    await type("확인"); await click("전송");
+    const article = host.querySelector('article[aria-label="명령"]');
+    expect(fields(article)).toEqual(["목록", "셸 미확인", "웹 서버", "/srv", "ls\\u{a0}-l", "ls\\u{a0}-l"]);
+    expect(article?.querySelector(".a01-card-head")?.textContent).toContain("모델 작성");
   });
 
   it("분해 불가 명령은 원문을 펼치고 배지를 단다", async () => {

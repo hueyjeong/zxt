@@ -289,6 +289,8 @@ enum Event {
         title: String, explanation: Option<String>,
         /// 앱이 나눈 단계다. 분해 불가면 `None`이고 `risk`는 `danger`다.
         steps: Option<Vec<permission::Step>>, risk: permission::Risk,
+        /// 거짓이면 원격 셸 종류를 몰라 POSIX로 추정해 나누고 판정한 것이다.
+        shell_known: bool,
     },
 }
 

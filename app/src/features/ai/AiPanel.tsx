@@ -72,8 +72,9 @@ const DECISION_LABEL: Record<DecisionState | "closed", string> = {
   reviewing: "기록 중", approved: "승인됨", rejected: "거절됨", cancelled: "취소됨", failed: "기록 실패", closed: "검토 종료",
 };
 
+// 일반 공백(U+0020)이 아닌 유니코드 공백도 코드로 드러낸다. 셸마다 구분자 여부가 달라서다.
 function blockText(value: string) {
-  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) =>
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|(?! )\p{Zs}/gu, (character) =>
     character === "\n" || character === "\t" ? character
       : `\\u{${character.codePointAt(0)?.toString(16)}}`);
 }
@@ -83,7 +84,7 @@ function targetKey({ targetId, generation }: ProposalTarget | Proposal["target"]
 }
 
 function visibleText(value: string) {
-  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) =>
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|(?! )\p{Zs}/gu, (character) =>
     `\\u{${character.codePointAt(0)?.toString(16)}}`);
 }
 
@@ -728,7 +729,10 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
       <header className="a01-card-head">
         <SquareTerminal className="a01-card-icon" aria-hidden="true" />
         <span className="a01-card-command" data-field="title" title="제목">{visibleText(card.title)}</span>
-        {card.risk === "danger" && <span className="a01-badge" data-state="failed" data-field="risk">{card.steps ? "위험" : "분해 불가"}</span>}
+        <span className="a01-tag">모델 작성</span>
+        {!card.shellKnown && <span className="a01-badge" data-state="failed" data-field="shell">셸 미확인</span>}
+        {(!card.steps || card.steps.some((step) => step.risk === "danger"))
+          && <span className="a01-badge" data-state="failed" data-field="risk">{card.steps ? "위험" : "분해 불가"}</span>}
         <span className="a01-badge" data-state={commandTone(card)} role="status">{commandLabel(card)}</span>
       </header>
       <div className="a01-card-target">

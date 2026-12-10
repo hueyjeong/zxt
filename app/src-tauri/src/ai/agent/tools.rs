@@ -127,6 +127,7 @@ struct Item {
     explanation: Option<String>,
     steps: Option<Vec<Step>>,
     risk: Risk,
+    shell_known: bool,
 }
 
 impl Item {
@@ -134,14 +135,16 @@ impl Item {
         Event::Command {
             call_id: self.call_id.clone(), target: self.target.clone(), command: self.command.clone(), cwd: self.cwd.clone(),
             status, code, detail, output, title: self.title.clone(), explanation: self.explanation.clone(),
-            steps: self.steps.clone(), risk: self.risk,
+            steps: self.steps.clone(), risk: self.risk, shell_known: self.shell_known,
         }
     }
 }
 
-/// 카드의 제목·단계·위험이다. 제목이 없으면 첫 단계 원문을 쓴다.
-fn describe(command: &str, title: Option<String>, target: Option<&Target>) -> (String, Option<Vec<Step>>, Risk) {
-    let shell = if cfg!(windows) && matches!(target.map(|target| &target.route), Some(Route::Local(_))) { Shell::PowerShell } else { Shell::Posix };
+/// 카드의 제목·단계·위험·셸 확인 여부다. 제목이 없으면 첫 단계 원문을 쓴다.
+/// 로컬만 셸을 안다. SSH는 원격 로그인 셸(fish, cmd.exe 등)을 모르므로 POSIX로 추정해 나누고 판정한다.
+fn describe(command: &str, title: Option<String>, target: Option<&Target>) -> (String, Option<Vec<Step>>, Risk, bool) {
+    let shell_known = matches!(target.map(|target| &target.route), Some(Route::Local(_)));
+    let shell = if cfg!(windows) && shell_known { Shell::PowerShell } else { Shell::Posix };
     let segments = permission::split(command, shell).ok();
     let title = title.map(|title| title.trim().to_owned()).filter(|title| !title.is_empty())
         .or_else(|| segments.as_ref().map(|segments| segments[0].text.clone()))
@@ -150,7 +153,7 @@ fn describe(command: &str, title: Option<String>, target: Option<&Target>) -> (S
         risk: if permission::risky(&segment, shell) { Risk::Danger } else { Risk::Normal }, op: segment.op, text: segment.text,
     }).collect());
     let risk = if steps.as_ref().is_some_and(|steps| steps.iter().all(|step| step.risk == Risk::Normal)) { Risk::Normal } else { Risk::Danger };
-    (title.chars().take(40).collect(), steps, risk)
+    (title.chars().take(40).collect(), steps, risk, shell_known)
 }
 
 fn text(args: &Value, key: &str) -> Option<String> {
@@ -176,11 +179,11 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
             else if found.is_none() { Some("대상 없음") }
             else if !found.is_some_and(Target::runnable) { Some("실행할 수 없는 대상") }
             else { None };
-        let (title, steps, risk) = describe(&command, text(args, "title"), found);
+        let (title, steps, risk, shell_known) = describe(&command, text(args, "title"), found);
         items.push(Item {
             index, call_id: next.to_string(), target: found.map_or_else(|| target_id.clone(), |target| target.name.clone()), target_id,
             revision: found.map_or(0, |target| target.revision), command, cwd, skip,
-            title, explanation: text(args, "explanation").filter(|text| !text.trim().is_empty()), steps, risk,
+            title, explanation: text(args, "explanation").filter(|text| !text.trim().is_empty()), steps, risk, shell_known,
         });
     }
     let auto = host.auto();

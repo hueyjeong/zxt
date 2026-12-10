@@ -46,11 +46,14 @@ struct Scan<'a> {
     words: Vec<String>,
     word: Option<String>,
     redirect: bool,
+    /// 현재 단어에 따옴표 밖 `{`가 있었다. POSIX 중괄호 확장 검사에 쓴다.
+    brace: bool,
 }
 
 impl Scan<'_> {
     fn end_word(&mut self) {
         if let Some(word) = self.word.take() { self.words.push(word); }
+        self.brace = false;
     }
 
     fn word(&mut self) -> &mut String { self.word.get_or_insert_with(String::new) }
@@ -89,7 +92,7 @@ pub(super) fn split(command: &str, shell: Shell) -> Result<Vec<Segment>, Unparsa
     let chars: Vec<(usize, char)> = command.char_indices().collect();
     let at = |i: usize| chars.get(i).map(|&(_, c)| c);
     let offset = |i: usize| chars.get(i).map_or(command.len(), |&(offset, _)| offset);
-    let mut scan = Scan { command, segments: Vec::new(), op: None, start: 0, words: Vec::new(), word: None, redirect: false };
+    let mut scan = Scan { command, segments: Vec::new(), op: None, start: 0, words: Vec::new(), word: None, redirect: false, brace: false };
     let mut i = 0;
     while let Some(c) = at(i) {
         let next = at(i + 1);
@@ -100,6 +103,8 @@ pub(super) fn split(command: &str, shell: Shell) -> Result<Vec<Segment>, Unparsa
                 loop {
                     let c = at(i).ok_or(Unparsable)?;
                     i += 1;
+                    // fish는 작은따옴표 안의 `\'`를 이스케이프로 읽는다.
+                    if c == '\'' && !ps && at(i.wrapping_sub(2)) == Some('\\') { return Err(Unparsable); }
                     if c == '\'' { break; }
                     scan.word().push(c);
                 }
@@ -138,6 +143,12 @@ pub(super) fn split(command: &str, shell: Shell) -> Result<Vec<Segment>, Unparsa
             '{' | '}' if ps => return Err(Unparsable),
             '@' if ps && matches!(next, Some('(' | '{' | '"' | '\'')) => return Err(Unparsable),
             '#' if scan.word.is_none() => return Err(Unparsable),
+            // ANSI-C 따옴표 `$'…'`는 `\'`를 이스케이프로 읽고, `$"…"`는 로캘 번역이다.
+            '$' if !ps && matches!(next, Some('\'' | '"')) => return Err(Unparsable),
+            '{' if !ps => { scan.brace = true; scan.word().push(c); }
+            // 중괄호 확장 `{a,b}`, `{1..3}`은 한 단어를 여러 단어로 바꾼다.
+            ',' if !ps && scan.brace => return Err(Unparsable),
+            '.' if !ps && scan.brace && next == Some('.') => return Err(Unparsable),
             '<' if ps || next == Some('<') => return Err(Unparsable),
             '<' | '>' => {
                 scan.redirect = true;
@@ -163,6 +174,8 @@ pub(super) fn split(command: &str, shell: Shell) -> Result<Vec<Segment>, Unparsa
                 continue;
             }
             ' ' | '\t' => scan.end_word(),
+            // NBSP 같은 유니코드 공백은 셸마다 구분자 여부가 다르다.
+            c if c.is_whitespace() => return Err(Unparsable),
             c => scan.word().push(c),
         }
         i += 1;
@@ -172,23 +185,31 @@ pub(super) fn split(command: &str, shell: Shell) -> Result<Vec<Segment>, Unparsa
     Ok(scan.segments)
 }
 
-/// 위험 목록(계획 W9a)에 걸리는 조각이면 참이다.
+/// 위험 목록(계획 W9a)에 걸리는 조각이면 참이다. 명령 이름을 정할 수 없으면 위험이다.
 pub(super) fn risky(segment: &Segment, shell: Shell) -> bool {
-    if shell == Shell::PowerShell {
-        return segment.words.iter().any(|word| {
-            let word = word.to_ascii_lowercase();
-            word.starts_with("format-") || matches!(word.as_str(), "remove-item" | "rm" | "del" | "ri" | "rd" | "rmdir" | "erase"
-                | "iex" | "invoke-expression" | "clear-disk" | "stop-computer" | "restart-computer" | "stop-process" | "kill" | "spps")
-        });
-    }
-    let mut words = segment.words.iter().map(String::as_str).skip_while(|word| word.contains('='));
-    let Some(name) = words.next() else { return false };
+    if shell == Shell::PowerShell { return risky_powershell(&segment.words); }
+    let mut words = segment.words.iter().map(String::as_str);
+    // 앞에 붙은 리다이렉션과 그 대상을 건너뛴다. `2>&1`처럼 대상이 붙은 단어는 하나만 건너뛴다.
+    let name = loop {
+        let Some(word) = words.next() else { return false };
+        let operator = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        if !(operator.starts_with(['<', '>']) || operator.starts_with("&>")) { break word; }
+        if operator.chars().all(|c| matches!(c, '<' | '>' | '&' | '|')) { words.next(); }
+    };
+    // 대입 접두(`LD_PRELOAD=… ls`)와 확장으로 바뀌는 이름은 실제 명령을 알 수 없다.
+    if name != "[" && name.contains(['=', '$', '{', '*', '?', '[']) { return true; }
     let name = name.rsplit('/').next().unwrap_or(name);
     let rest: Vec<&str> = words.collect();
     let has = |word: &str| rest.contains(&word);
+    let short = |flag: char| rest.iter().any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains(flag));
     match name {
-        "rm" | "rmdir" | "dd" | "shred" | "truncate" | "kill" | "pkill" | "shutdown" | "reboot" | "sudo" => true,
-        "chmod" | "chown" => rest.iter().any(|word| *word == "--recursive" || (word.starts_with('-') && !word.starts_with("--") && word.contains('R'))),
+        "rm" | "rmdir" | "dd" | "shred" | "truncate" | "kill" | "pkill" | "shutdown" | "reboot" => true,
+        // 래퍼는 뒤의 명령을 실행한다.
+        "sudo" | "doas" | "eval" | "env" | "command" | "exec" | "xargs" | "nohup" | "time" | "timeout" | "nice"
+            | "noglob" | "repeat" | "nocorrect" => true,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => short('c') || has("--command"),
+        "find" => rest.iter().any(|word| *word == "-delete" || word.starts_with("-exec") || word.starts_with("-ok")),
+        "chmod" | "chown" => has("--recursive") || short('R'),
         "systemctl" => has("stop") || has("restart") || has("disable"),
         "git" => (has("push") && rest.iter().any(|word| *word == "-f" || word.starts_with("--force")))
             || (has("reset") && has("--hard")) || has("clean"),
@@ -197,6 +218,26 @@ pub(super) fn risky(segment: &Segment, shell: Shell) -> bool {
         "terraform" => has("apply") || has("destroy"),
         _ => name.starts_with("mkfs"),
     }
+}
+
+/// PowerShell은 대소문자를 가리지 않고, `&`·모듈 한정 이름·`.exe`를 벗겨 비교한다.
+fn risky_powershell(words: &[String]) -> bool {
+    let bare = |word: &str| {
+        let word = word.trim_start_matches('&').to_ascii_lowercase();
+        let word = word.rsplit('\\').next().unwrap_or_default().to_owned();
+        word.strip_suffix(".exe").map_or(word.clone(), str::to_owned)
+    };
+    // 명령 위치는 호출 연산자 `&`·`.` 뒤의 단어다.
+    let mut position = words.iter().map(String::as_str).skip_while(|word| matches!(*word, "&" | "."));
+    let name = position.next().map(bare).unwrap_or_default();
+    if name.starts_with('$') || matches!(name.as_str(), "%" | "foreach-object" | "foreach") { return true; }
+    words.iter().any(|word| {
+        let word = bare(word);
+        word.starts_with("format-") || matches!(word.as_str(), "remove-item" | "rm" | "del" | "ri" | "rd" | "rmdir" | "erase"
+            | "iex" | "invoke-expression" | "clear-disk" | "stop-computer" | "restart-computer" | "stop-process" | "kill" | "spps"
+            | "set-content" | "sc" | "clear-content" | "clc" | "stop-service" | "spsv" | "start-process" | "saps" | "start"
+            | "invoke-command" | "icm" | "invoke-item" | "ii")
+    })
 }
 
 #[cfg(test)]
@@ -252,12 +293,15 @@ mod tests {
         for command in ["", "  \n ", "git status $(rm -rf ~)", "echo \"$(id)\"", "echo `id`", "echo \"`id`\"", "diff <(ls a) b", "tee >(cat)",
             "cat <<EOF\nx\nEOF", "cat <<< x", "echo 'open", "echo \"open", "echo x\\", "(cd /; rm x)", "{ ls; }", "if true; then rm x; fi",
             "for f in *; do rm $f; done", "case x in a) ls;; esac", "true; or rm x", "ls # ; rm x", "a &&", "&& a", "a | | b", "a ; ; b",
-            "; a", "a |& b", "sleep 1 &", "ls\r\nrm x", "ls\u{1b}[2J", "ls\u{2028}rm x", "! rm x"] {
+            "; a", "a |& b", "sleep 1 &", "ls\r\nrm x", "ls\u{1b}[2J", "ls\u{2028}rm x", "! rm x",
+            // 리뷰 재현: ANSI-C·로캘 따옴표, fish의 `\'`, 중괄호 확장, 유니코드 공백.
+            r"echo $'a\' b' ; rm -rf ~ ; echo 'x\'", "echo $\"x\"; ls", r"echo 'a\' b' ; rm -rf ~ ; echo 'x\'",
+            "{rm,-rf,/tmp/x}", "git {-c,core.pager=x,log}", "echo {1..3}", "rm\u{a0}-rf ~", "ls\u{2003}-l"] {
             assert_eq!(split(command, Posix), Err(Unparsable), "{command:?}");
         }
         for command in ["Get-Process | Where-Object { $_.CPU -gt 1 }", "(Get-Date).Year", "Write-Output \"$(Remove-Item x)\"", "@(1,2)",
             "@{a=1}", "@\"\nx\n\"@", "Get-Content < a", "cmd --% /c dir & del x", "'abc\u{2019}; Remove-Item x; \u{2019}'", "Get-Date <# c #>",
-            "Write-Output x`", "a ||"] {
+            "Write-Output x`", "a ||", "Remove-Item\u{a0}-Recurse\u{a0}C:\\x", "Write-Output\u{3000}X"] {
             assert_eq!(split(command, PowerShell), Err(Unparsable), "{command:?}");
         }
     }
@@ -269,5 +313,28 @@ mod tests {
         assert_eq!(flagged("chmod -R 700 a; chmod 700 a; git reset --hard; git log; docker system prune; kubectl get po; mkfs.ext4 /dev/x", Posix),
             [true, false, true, false, true, false, true]);
         assert_eq!(flagged("Get-ChildItem | remove-item; Get-Date; Format-Volume D; iex $s", PowerShell), [false, true, false, true, true]);
+        // 리뷰 재현: 앞 리다이렉션, 확장·대입으로 바뀌는 이름, 래퍼, find의 실행 옵션.
+        for command in [">/dev/null rm -rf ~", "> out rm -rf ~", "2>&1 rm x", "rm${IFS}-rf${IFS}~", "c=rm; $c -rf ~", "${x@P} -rf ~",
+            "GIT_PAGER=x git log", "LD_PRELOAD=/tmp/x.so ls", "r?m x", "/bin/r[m] x", "eval 'rm -rf ~'", "env rm -rf ~", "command rm -rf ~",
+            "exec rm x", "xargs rm", "nohup rm x", "time rm x", "timeout 5 rm x", "nice rm x", "doas rm x", "sh -c 'rm x'", "bash -lc 'rm x'",
+            "zsh -c x", "noglob rm x", "repeat 2 rm x", "nocorrect rm x", "find . -delete", "find . -exec rm {} +", "find . -execdir rm {} +"] {
+            assert!(flagged(command, Posix).iter().any(|risky| *risky), "{command:?}");
+        }
+        for command in ["&rm C:\\x", "&'Remove-Item' -Recurse C:\\x", "Microsoft.PowerShell.Management\\Remove-Item C:\\x",
+            "$c='Remove-Item'; & $c C:\\x", "Get-ChildItem C:\\x | % Delete", "Get-ChildItem | ForEach-Object -MemberName Delete",
+            ". $p", "Set-Content a b", "sc a b", "Clear-Content a", "Stop-Service w", "Start-Process x", "C:\\x\\rm.exe y"] {
+            assert!(flagged(command, PowerShell).iter().any(|risky| *risky), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_commands_still_split_and_are_not_risky() {
+        for (command, shell, steps) in [("ls -la", Posix, 1), ("git status", Posix, 1), ("df -h | sort", Posix, 2), ("[ -f a ] && cat a", Posix, 2),
+            ("find . -name '*.log'", Posix, 1), ("make 2>&1 > out.log", Posix, 1), ("chmod 644 a", Posix, 1), ("bash script.sh", Posix, 1),
+            ("Get-ChildItem C:\\x", PowerShell, 1), ("Get-Process | Select-Object -First 5", PowerShell, 2), ("& 'C:\\x.exe' -v", PowerShell, 1)] {
+            let segments = split(command, shell).unwrap();
+            assert_eq!(segments.len(), steps, "{command:?}");
+            assert!(segments.iter().all(|s| !risky(s, shell)), "{command:?}");
+        }
     }
 }

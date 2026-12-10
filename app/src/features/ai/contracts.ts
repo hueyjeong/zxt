@@ -17,6 +17,8 @@ export type CommandCard = Readonly<{
   code: number | null; detail: string | null; output: string | null;
   /** `steps`가 `null`이면 분해 불가다. */
   title: string; explanation: string | null; steps: readonly CommandStep[] | null; risk: CommandRisk;
+  /** 거짓이면 원격 셸 종류를 몰라 POSIX로 추정해 나눈 것이다. */
+  shellKnown: boolean;
 }>;
 export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string }
   | { kind: "screenRequest"; requestId: number } | ({ kind: "command" } & CommandCard);
