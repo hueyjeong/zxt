@@ -269,15 +269,18 @@ fn risky_powershell(words: &[String]) -> bool {
 pub(super) enum Mode { #[default] Ask, ReadAuto, FullAuto }
 
 /// `run:<토큰 접두>` 규칙이다. 끝의 ` *`는 인자 유무와 무관하게 일치한다.
-/// `mcp:<서버>__<도구>` 규칙은 `mcp`에 담고 명령에는 맞추지 않는다. 끝의 `*`는 그 앞까지의 접두와 일치한다.
+/// `mcp:<서버>__<도구>` 규칙은 `mcp`에 담고 명령에는 맞추지 않는다. `__` 뒤 끝의 `*`는 그 앞까지의 접두와 일치한다.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Rule { tokens: Vec<String>, rest: bool, target: String, mcp: Option<String> }
 
 impl Rule {
     fn parse(value: &Value) -> Option<Self> {
         let pattern = value.get("pattern")?.as_str()?;
+        // `mcp:<서버>__<도구>`이고 `*`는 끝에서 `__` 뒤에만 쓴다. 서버 이름은 `__`를 포함하지 않으므로 접두 일치가 서버를 넘지 않는다.
         if let Some(tool) = pattern.strip_prefix("mcp:") {
-            return (!tool.is_empty()).then(|| Self { tokens: Vec::new(), rest: false, target: "*".into(), mcp: Some(tool.to_owned()) });
+            let body = tool.strip_suffix('*').unwrap_or(tool);
+            let valid = !body.contains('*') && body.split_once("__").is_some_and(|(server, _)| !server.is_empty());
+            return valid.then(|| Self { tokens: Vec::new(), rest: false, target: "*".into(), mcp: Some(tool.to_owned()) });
         }
         let pattern = pattern.strip_prefix("run:")?;
         let target = value.get("target").and_then(Value::as_str).unwrap_or("*").to_owned();
@@ -1307,4 +1310,16 @@ mod tests {
         assert_eq!(remote("ps aux"), Verdict::Allow);
     }
 
+
+    #[test]
+    fn mcp_rules_take_a_star_only_after_the_server_boundary() {
+        let rules = |pattern: &str| settings(serde_json::json!({"permissions": {"allow": [{"pattern": pattern}]}}));
+        for pattern in ["mcp:fx__*", "mcp:fx__echo", "mcp:fx__ec*"] {
+            assert_eq!(classify_mcp("mcp__fx__echo", &rules(pattern)), Verdict::Allow, "{pattern:?}");
+        }
+        for (pattern, tool) in [("mcp:fx*", "mcp__fx__echo"), ("mcp:fx*", "mcp__fxprod__echo"), ("mcp:*", "mcp__fx__echo"), ("mcp:fx", "mcp__fx__echo"),
+            ("mcp:__echo", "mcp__fx__echo"), ("mcp:f*__echo", "mcp__fx__echo"), ("mcp:fx__*", "mcp__fxprod__echo")] {
+            assert_eq!(classify_mcp(tool, &rules(pattern)), Verdict::Ask, "{pattern:?} {tool:?}");
+        }
+    }
 }

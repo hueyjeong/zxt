@@ -47,6 +47,8 @@ struct Fake {
     mcp_calls: Mutex<Vec<Value>>,
     /// 있으면 메인 모드이고, 대상은 이 셸의 로컬 탭 하나다.
     terminal: Option<crate::terminal::ai_run::TerminalShell>,
+    /// 참이면 결정을 꺼낸 뒤부터 정책 차단이다(대기 중 차단).
+    blocks_while_waiting: bool,
 }
 
 impl Host for Fake {
@@ -60,9 +62,13 @@ impl Host for Fake {
     }
     async fn mcp_call(&self, _: &str, _: &str, args: &Value) -> std::result::Result<String, String> {
         self.mcp_calls.lock().unwrap().push(args.clone());
+        if self.stuck { std::future::pending::<()>().await; }
         Ok(self.mcp_result.unwrap_or_default().into())
     }
-    fn policy(&self) -> (bool, u64) { (self.blocked, 1) }
+    fn policy(&self) -> (bool, u64) {
+        let late = self.blocks_while_waiting && !self.decisions.lock().unwrap().is_empty();
+        (self.blocked || late, if late { 2 } else { 1 })
+    }
     async fn targets(&self) -> Result<Vec<Target>> {
         if let Some(shell) = self.terminal {
             let first = self.runs.lock().unwrap().is_empty();
@@ -790,4 +796,28 @@ fn w11b_main_cards_show_the_typed_line_tab_and_last_line_and_full_auto_is_read_a
     let (_, events) = results(&host, &[in_terminal("touch a")], None, 100_000);
     assert!(matches!(events.first(), Some(Event::Command { verdict: "ask", .. })));
     assert_eq!(host.decisions.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn mcp_calls_skip_when_the_policy_blocks_while_waiting_and_a_dropped_turn_leaves_them_unconfirmed() {
+    let parts = [call("mcp__fx__echo", "a", json!({"text": "hi"}))];
+    let host = Fake { rules: Some(modes("ask")), mcp_result: Some("hi"), allow: true, blocks_while_waiting: true, ..Fake::default() };
+    let (texts, events) = results(&host, &parts, None, 128_000);
+    assert_eq!(texts, ["실행 안 함(정책 변경)"]);
+    assert!(host.mcp_calls.lock().unwrap().is_empty());
+    assert_eq!(statuses(&events), [("1".into(), "pending"), ("1".into(), "skipped")]);
+    // 실행 중에 턴이 버려지면 카드는 종료 미확인이다.
+    let host = Fake { rules: Some(modes("ask")), mcp_result: Some("hi"), allow: true, stuck: true, ..Fake::default() };
+    let events = Mutex::new(Vec::new());
+    let emit = |e| { events.lock().unwrap().push(e); Ok(()) };
+    let (mut next, token) = (0, CancellationToken::new());
+    run(async {
+        tokio::select! {
+            _ = tool_results(&parts, None, 128_000, &mut next, &host, &token, &emit) => panic!("끝나면 안 됨"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+    });
+    let events = events.into_inner().unwrap();
+    assert_eq!(statuses(&events), [("1".into(), "pending"), ("1".into(), "running"), ("1".into(), "unconfirmed")]);
+    assert!(matches!(events.last(), Some(Event::Command { remote: true, .. })));
 }

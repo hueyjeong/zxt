@@ -1095,8 +1095,8 @@ describe("에이전트 명령", () => {
     const event = props.onSendChat.mock.calls[0][1];
     await act(async () => { event({ ...pending, count: 3, status: "running" }); event({ ...pending, callId: "3", index: 2, count: 3, status: "queued" }); });
     await act(async () => { end.resolve({ kind: "error", message: "대화 요청이 취소되었습니다" }); });
-    // 실행 중 카드는 턴이 끝나도 백엔드 상태를 그대로 보이고, 실행 전 카드만 중단됨이 된다.
-    expect(states()).toEqual(["실행 중", "중단됨", "중단됨"]);
+    // 취소 뒤에는 백엔드의 마지막 카드가 오지 않으므로 실행 중 카드는 종료 미확인, 실행 전 카드는 중단됨이 된다.
+    expect(states()).toEqual(["종료 미확인", "중단됨", "중단됨"]);
     await act(async () => { event({ ...pending, count: 3, status: "unconfirmed" }); });
     expect(states()).toEqual(["종료 미확인", "중단됨", "중단됨"]);
     expect(items.every((item) => !item.querySelector("button"))).toBe(true);
@@ -1180,5 +1180,32 @@ describe("메인 터미널 모드", () => {
     expect(host.querySelector('select[aria-label="대상 탭"]')).toBeNull();
     await type("확인"); await click("전송");
     expect(props.onSendChat.mock.calls[1][0]).not.toHaveProperty("terminal");
+  });
+});
+
+describe("MCP 카드", () => {
+  const mcp = { kind: "command", callId: "1", target: "MCP fx", command: "{\"text\":\"hi\"}", cwd: null, status: "pending", code: null, detail: null, output: null,
+    title: "echo", explanation: null, steps: null, risk: "normal", shellKnown: true,
+    batchId: "1", index: 0, count: 1, verdict: "ask", suggestion: "mcp:fx__echo" } as const;
+
+  it("셸 판정 배지와 모델 작성 태그 없이 항상 허용 버튼 하나를 보이고, 턴이 끝날 때 실행 중이면 종료 미확인이다", async () => {
+    const props = setup();
+    const end = Promise.withResolvers<ChatReply>();
+    const onAllowAlways = vi.fn<NonNullable<AiPanelProps["onAllowAlways"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => { event(mcp); return end.promise; });
+    await render({ ...props, onAllowAlways, onDecideCommand: vi.fn().mockResolvedValue(undefined) });
+    await type("echo"); await click("전송");
+    const article = host.querySelector('article[aria-label="명령"]');
+    const head = article?.querySelector(".a01-card-head")?.textContent ?? "";
+    expect(head).not.toContain("모델 작성");
+    expect(head).not.toContain("분해 불가");
+    expect(head).not.toContain("셸 미확인");
+    expect(button("이 대상에서 항상 허용")).toBeUndefined();
+    expect(button("모든 대상에서 항상 허용")).toBeUndefined();
+    await click("항상 허용");
+    expect(onAllowAlways).toHaveBeenCalledWith(expect.any(Number), "1", "all");
+    const event = props.onSendChat.mock.calls[0][1];
+    await act(async () => { event({ ...mcp, status: "running" }); end.reject(new Error("취소됨")); });
+    expect(article?.querySelector('[role="status"]')?.textContent).toBe("종료 미확인");
   });
 });

@@ -425,10 +425,13 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
               if (active.current === request) setChat({ kind: "failed", message: String(error) });
             } finally {
               if (active.current === request) active.current = null;
-              // 턴이 끝나면 실행 전 카드는 실행되지 않는다. 실행 중 카드는 백엔드가 마지막 상태를 보낸다.
-              setCommands((previous) => previous.map((entry) => entry.conversationId === request.conversationId && entry.seq > user
-                && (entry.card.status === "pending" || entry.card.status === "queued")
-                ? { ...entry, card: { ...entry.card, status: "cancelled" } } : entry));
+              // 턴이 끝나면 실행 전 카드는 실행되지 않는다. 취소 뒤에는 백엔드의 마지막 카드가 오지 않으므로 실행 중 카드는 종료 미확인이다.
+              setCommands((previous) => previous.map((entry) => {
+                if (entry.conversationId !== request.conversationId || entry.seq <= user) return entry;
+                const { status } = entry.card;
+                if (status === "pending" || status === "queued") return { ...entry, card: { ...entry.card, status: "cancelled" } };
+                return status === "running" ? { ...entry, card: { ...entry.card, status: "unconfirmed" } } : entry;
+              }));
             }
             return false;
           }}>
@@ -870,14 +873,16 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
   function commandCard(command: CommandEntry) {
     const { card } = command;
     const choice = card.status === "pending" ? choices.get(command.seq) : undefined;
+    // MCP 카드의 제목은 서버의 도구 이름이고 원문은 인자라 셸 판정 배지를 붙이지 않는다.
+    const mcp = !!card.suggestion?.startsWith("mcp:");
     return <article key={`c${command.seq}`} className="a01-card" data-kind="command" aria-label="명령" tabIndex={-1}>
       <header className="a01-card-head">
         <SquareTerminal className="a01-card-icon" aria-hidden="true" />
         <span className="a01-card-command" data-field="title" title="제목">{visibleText(card.title)}</span>
-        <span className="a01-tag">모델 작성</span>
-        {!card.shellKnown && <span className="a01-badge" data-state="failed" data-field="shell">셸 미확인</span>}
+        {!mcp && <span className="a01-tag">모델 작성</span>}
+        {!mcp && !card.shellKnown && <span className="a01-badge" data-state="failed" data-field="shell">셸 미확인</span>}
         {card.lastLine !== undefined && <span className="a01-badge" data-state="failed" data-field="terminalShell">셸 상태 미확인</span>}
-        {(!card.steps || card.steps.some((step) => step.risk === "danger"))
+        {!mcp && (!card.steps || card.steps.some((step) => step.risk === "danger"))
           && <span className="a01-badge" data-state="failed" data-field="risk">{card.steps ? "위험" : "분해 불가"}</span>}
         <span className="a01-badge" data-state={commandTone(card)} role="status">
           {choice === undefined ? commandLabel(card) : choice ? "실행 예정" : "거부 예정"}</span>
@@ -913,8 +918,10 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
           <X aria-hidden="true" />거부</button>
         {card.suggestion && onAllowAlways && choice === undefined && <>
           <code className="a01-tag" data-field="suggestion">{visibleText(card.suggestion)}</code>
-          <button type="button" className="ui-button" onClick={() => void allowAlways(command, "target")}>이 대상에서 항상 허용</button>
-          <button type="button" className="ui-button" onClick={() => void allowAlways(command, "all")}>모든 대상에서 항상 허용</button>
+          {mcp ? <button type="button" className="ui-button" onClick={() => void allowAlways(command, "all")}>항상 허용</button> : <>
+            <button type="button" className="ui-button" onClick={() => void allowAlways(command, "target")}>이 대상에서 항상 허용</button>
+            <button type="button" className="ui-button" onClick={() => void allowAlways(command, "all")}>모든 대상에서 항상 허용</button>
+          </>}
         </>}
       </div>}
       {!!card.output && <details className="a01-fold">

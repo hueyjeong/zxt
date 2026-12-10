@@ -449,6 +449,7 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
 pub(super) async fn run_mcp(host: &impl Host, calls: Vec<(usize, &str, &Value)>, limit: usize, next: &mut u64,
     emit: &impl Fn(Event) -> Result<()>, token: &CancellationToken) -> Result<Vec<(usize, String)>> {
     let mut results = Vec::with_capacity(calls.len());
+    let (_, policy) = host.policy();
     for (index, name, args) in calls {
         *next += 1;
         if token.is_cancelled() { results.push((index, "취소됨".into())); continue; }
@@ -464,7 +465,7 @@ pub(super) async fn run_mcp(host: &impl Host, calls: Vec<(usize, &str, &Value)>,
             verdict: std::sync::Mutex::new(if verdict == Verdict::Allow { "auto" } else { "ask" }),
             call_id: next.to_string(), target_id: format!("mcp:{server}"), target: format!("MCP {server}"), revision: 0,
             command: shown, cwd: None, skip, title: tool.chars().take(40).collect(), explanation: None, steps: None, risk: Risk::Normal,
-            shell_known: true, shell: Shell::Posix, segments: None, suggestion: Some(pattern.clone()), remote: false, terminal: None,
+            shell_known: true, shell: Shell::Posix, segments: None, suggestion: Some(pattern.clone()), remote: true, terminal: None,
         };
         if let Some(reason) = skip {
             emit(item.card("skipped", None, Some(reason.into()), None))?;
@@ -492,8 +493,17 @@ pub(super) async fn run_mcp(host: &impl Host, calls: Vec<(usize, &str, &Value)>,
             }
             Decision::Run => {}
         }
+        // 결정 뒤에 정책이 바뀌었으면 부르지 않는다.
+        if host.policy() != (false, policy) {
+            emit(item.card("skipped", None, Some("정책 변경".into()), None))?;
+            results.push((index, "실행 안 함(정책 변경)".into()));
+            continue;
+        }
         emit(item.card("running", None, None, None))?;
+        // 서버가 도구를 멈췄는지 알 수 없어 취소되면 종료 미확인이다.
+        let mut running = Running { item: &item, emit, remote: true, done: false };
         let outcome = host.mcp_call(&server, &tool, args).await;
+        running.done = true;
         let text = match &outcome { Ok(text) | Err(text) => text.clone() };
         emit(match &outcome {
             Ok(_) => item.card("exited", Some(0), None, Some(bounded(&text, CARD_OUTPUT))),
