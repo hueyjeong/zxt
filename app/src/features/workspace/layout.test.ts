@@ -76,6 +76,37 @@ describe("중앙 탭 그룹", () => {
     expect(layout.groups[1].size).toBeCloseTo(0.15);
   });
 
+  it("분할 뒤 그룹을 닫으면 남은 그룹의 크기 합이 1이다", () => {
+    let layout = splitTab(addTab(initialLayout(1), 2), 2, 1);
+    layout = removeTab(layout, 2);
+    expect(layout.groups.map(group => group.size)).toEqual([1]);
+  });
+
+  it("3분할에서 가운데 그룹을 닫으면 남은 그룹의 비율을 보존한 채 합이 1이다", () => {
+    let layout = addTabInSplit(addTabInSplit(initialLayout(1), 2, 1), 3, 1);
+    layout = resizeGroups(layout, 0, 0.6);
+    const [left, , right] = layout.groups.map(group => group.size);
+    layout = removeTab(layout, 3);
+    const sizes = layout.groups.map(group => group.size);
+    expect(sizes.reduce((sum, size) => sum + size, 0)).toBeCloseTo(1);
+    expect(sizes[0] / sizes[1]).toBeCloseTo(left / right);
+  });
+
+  it("분할과 닫기를 5회 반복해도 단일 그룹의 크기는 1이다", () => {
+    let layout = initialLayout(1);
+    for (let tab = 2; tab <= 6; tab++) {
+      layout = splitTab(addTab(layout, tab), tab, layout.focused);
+      layout = removeTab(layout, tab);
+    }
+    expect(layout.groups.map(group => group.size)).toEqual([1]);
+  });
+
+  it("moveTab으로 그룹이 비어도 남은 그룹의 크기 합이 1이다", () => {
+    let layout = splitTab(addTab(initialLayout(1), 2), 2, 1);
+    layout = moveTab(layout, 2, layout.groups[0].id);
+    expect(layout.groups.map(group => group.size)).toEqual([1]);
+  });
+
   it("그룹 합치기는 그룹 순서대로 탭을 모으고 포커스 탭을 유지한다", () => {
     let layout = splitTab(addTab(addTab(initialLayout(1), 2), 3), 2, 1, "left");
     layout = selectTab(layout, 3);
