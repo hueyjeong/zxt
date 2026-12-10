@@ -14,14 +14,14 @@ const objectOf = (rule: unknown) => typeof rule === "object" && rule !== null &&
 
 /**
  * `ai/agent/permission.rs`의 `Rule::parse`와 같은 판정이다. `run:` 뒤에 단어가 하나 이상 있어야 한다.
- * `mcp:` 뒤는 비어 있지 않아야 하고, `*`는 끝에 하나만 오며 그 앞에 `__`가 있어야 한다.
+ * `mcp:`는 끝의 `*` 하나를 뗀 나머지에 `*`가 없고, 첫 `__` 앞의 서버 이름이 비어 있지 않아야 한다.
  */
 export function validRule(rule: unknown) {
   const pattern = objectOf(rule)?.pattern;
   if (typeof pattern === "string" && pattern.startsWith("mcp:")) {
     const tool = pattern.slice(4);
-    const star = tool.indexOf("*");
-    return tool !== "" && (star < 0 || (star === tool.length - 1 && tool.slice(0, star).includes("__")));
+    const body = tool.endsWith("*") ? tool.slice(0, -1) : tool;
+    return !body.includes("*") && body.indexOf("__") > 0;
   }
   if (typeof pattern !== "string" || !pattern.startsWith("run:")) return false;
   const body = pattern.slice(4);
