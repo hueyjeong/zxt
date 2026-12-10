@@ -10,6 +10,7 @@ mod ollama;
 pub(crate) mod providers;
 pub(crate) mod session_selection;
 pub(crate) mod settings;
+pub(crate) mod skills;
 mod shared;
 mod shared_protocol;
 mod control_wire;

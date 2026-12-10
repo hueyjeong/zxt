@@ -1,6 +1,7 @@
 //! 사용자에게 보낸 요청과 답만 메모리에 확정한다. 도구는 화면 읽기, 연결 목록, 승인된 명령 실행이다.
 pub(crate) mod command;
 mod compaction;
+pub(crate) mod instructions;
 mod permission;
 mod tools;
 
@@ -405,7 +406,7 @@ impl History {
             self.maybe_compact(m, &tools, emit, undo).await?;
             let mut recovered = false;
             let reply = loop {
-                let request = providers::Request { model: &m.name, system: m.system(), tools: &tools, messages: &self.messages, window: m.binding.window, max_output: None };
+                let request = providers::Request { model: &m.name, system: &system, tools: &tools, messages: &self.messages, window: m.binding.window, max_output: None };
                 match providers::complete(&m.endpoint, &request).await {
                     Err(e) if !tools.is_empty() && e == super::OllamaError::ToolsUnsupported.to_string() && m.binding.kind == Kind::Ollama => { tools.clear(); },
                     Err(e) if !recovered && !self.disabled && context_error(&e) => {
@@ -440,6 +441,10 @@ fn context_error(error: &str) -> bool {
     if error == super::OllamaError::RequestTooLarge.to_string() { return true; }
     let e = error.to_ascii_lowercase();
     (e.starts_with("http 400:") || e.starts_with("http 413:") || e.starts_with("http 422:")) &&
+        // 지침과 스킬은 메시지를 보낼 때마다 다시 읽는다.
+        let home = instructions::home();
+        tools.extend(crate::ai::skills::tools(home.as_deref()));
+        let system = instructions::system(m.system(), home.as_deref(), m.binding.window);
         ["context_length_exceeded", "maximum context length", "context window", "prompt is too long", "input token count exceeds", "input token count ("].iter().any(|s| e.contains(s))
 }
 
@@ -521,6 +526,7 @@ impl Host for AppHost<'_> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let request = self.with_slot(|slot| {
             slot.screens = slot.screens.wrapping_add(1).max(1);
+            "load_skill" | "read_skill_file" => crate::ai::skills::call(instructions::home().as_deref(), name, args).unwrap_or_default(),
             slot.screen = Some((slot.screens, sender));
             slot.screens
         })?;

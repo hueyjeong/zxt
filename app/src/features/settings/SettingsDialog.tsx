@@ -5,12 +5,14 @@ import {
   CURSOR_STYLES, FONT_SIZE, LINE_HEIGHT, installedFonts, terminalOverrides, updateSettings, useDamagedSettings, useSettings, useTerminalSettings,
   validFontSize, validLineHeight, type RawSettings, type TerminalSettings,
 } from "./settings";
+import { AgentPanel } from "./AgentPanel";
 import { appTheme, useThemes } from "./theme";
 
-type PanelProps = { save(patch: RawSettings): void };
+type PanelProps = { save(patch: RawSettings): void; close(): void };
 // 뒤 작업은 이 목록에 탭을 한 줄씩 더한다.
 const TABS: readonly { id: string; label: string; Panel(props: PanelProps): ReactNode }[] = [
   { id: "appearance", label: "모양", Panel: AppearancePanel },
+  { id: "agent", label: "지침·스킬", Panel: AgentPanel },
 ];
 
 export function SettingsDialog({ onClose }: { onClose(): void }) {
@@ -44,7 +46,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
         </ul>
       </nav>
       <section className="ai-settings-detail" aria-label={TABS.find(t => t.id === tab)?.label}>
-        <Panel save={save} />
+        <Panel save={save} close={onClose} />
       </section>
     </div>
   </dialog>;
