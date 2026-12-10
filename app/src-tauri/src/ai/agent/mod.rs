@@ -765,7 +765,20 @@ impl Host for AppHost<'_> {
 
     async fn mcp_tools(&self) -> Vec<providers::Tool> {
         let (Some(home), Ok(config)) = (crate::home::zxt_home(), self.caller.path().app_config_dir()) else { return Vec::new() };
+        // rfd 0.17의 Windows 확인 창은 확인이 기본 버튼이라 Enter가 승인이 된다. Windows는 취소가 기본인 앱 확인 창을 쓴다.
+        #[cfg(windows)]
+        let window = self.caller.app_handle().get_webview_window(self.caller.label());
+        #[cfg(windows)]
+        let approve = |text: String| {
+            let window = window.clone();
+            async move {
+                let Some(window) = window else { return false };
+                tokio::task::spawn_blocking(move || crate::desktop_dialog::confirm_box(&window, "MCP 서버 승인", &text, true)).await.unwrap_or(false)
+            }
+        };
+        #[cfg(not(windows))]
         let window = self.caller.window();
+        #[cfg(not(windows))]
         let approve = |text: String| {
             let dialog = rfd::AsyncMessageDialog::new().set_parent(&window).set_title("MCP 서버 승인")
                 .set_description(text).set_buttons(rfd::MessageButtons::OkCancel);
