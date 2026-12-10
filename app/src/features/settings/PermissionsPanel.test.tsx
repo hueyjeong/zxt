@@ -96,3 +96,9 @@ it("탭이 열린 뒤 더해진 규칙이 보이고 접속 이름을 읽지 못�
   expect(rows(host, "확인")).toEqual([["run:df -h", "모든 대상"]]);
   expect(host.querySelector('[role="alert"]')?.textContent).toBe("접속 이름 읽기 실패: 접속 파일 잠김");
 });
+
+it("내장 로컬 대상의 규칙은 AI 패널과 같은 이름 내 PC로 보인다", async () => {
+  file = { permissions: { allow: [{ pattern: "run:Get-Date", target: "local" }] } };
+  const host = await open();
+  expect(rows(host, "허용")).toEqual([["run:Get-Date", "내 PC"]]);
+});

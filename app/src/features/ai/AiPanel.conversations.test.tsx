@@ -115,3 +115,11 @@ it("대화 저장 실패를 알림 줄에 보이고 대화는 계속된다", asy
   expect(host.textContent).toContain("대화 저장 실패: 디스크 가득 참");
   expect(host.textContent).toContain("응답");
 });
+
+it("명령 카드 출력의 CRLF는 줄바꿈으로, 홀로 있는 CR은 코드로 보인다", async () => {
+  const { store, props } = setup();
+  const card = { ...(saved.items[1] as { card: object }).card, callId: "c9", status: "exited", code: 0, output: "a\r\nb\rc\n" };
+  store.open.mockResolvedValue({ ...saved, items: [saved.items[0], { kind: "card", card } as SavedConversation["items"][number]] });
+  await act(async () => { root.render(<AiPanel {...props} />); });
+  expect(host.querySelector(".a01-execution-output")?.textContent).toBe("a\nb\\u{d}c\n");
+});

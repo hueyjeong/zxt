@@ -894,7 +894,8 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
       </div>}
       {!!card.output && <details className="a01-fold">
         <summary>출력</summary>
-        <pre className="a01-execution-output">{blockText(card.output)}</pre>
+        {/* Windows 출력의 CRLF는 줄바꿈 하나다. 홀로 있는 CR은 다른 제어 문자처럼 코드로 보인다. */}
+        <pre className="a01-execution-output">{blockText(card.output.replace(/\r\n/g, "\n"))}</pre>
       </details>}
     </article>;
   }

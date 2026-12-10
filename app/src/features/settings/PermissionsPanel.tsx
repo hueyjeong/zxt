@@ -7,6 +7,8 @@ import { section, updateSettings, useSettings, type RawSettings } from "./settin
 
 const KINDS = [["allow", "허용"], ["ask", "확인"], ["deny", "거부"]] as const;
 type Kind = (typeof KINDS)[number][0];
+/** 내장 로컬 대상이다. `ai/agent/tools.rs`의 `LOCAL`과 그 이름이다. */
+const BUILTIN: readonly [string, string][] = [["local", "내 PC"]];
 
 const objectOf = (rule: unknown) => typeof rule === "object" && rule !== null && !Array.isArray(rule) ? rule as Record<string, unknown> : undefined;
 
@@ -21,12 +23,12 @@ export function validRule(rule: unknown) {
 export function PermissionsPanel({ save }: { save(patch: RawSettings): void }) {
   const permissions = section(useSettings(), "permissions");
   const mode: PermissionMode = permissions.mode === "readAuto" || permissions.mode === "fullAuto" ? permissions.mode : "ask";
-  const [names, setNames] = useState<ReadonlyMap<string, string>>(new Map());
+  const [names, setNames] = useState<ReadonlyMap<string, string>>(new Map(BUILTIN));
   const [namesError, setNamesError] = useState("");
   const [deleting, setDeleting] = useState<{ kind: Kind; index: number; name: string }>();
   useEffect(() => {
     invoke<SavedConnections>("connections_load", {})
-      .then(saved => setNames(new Map(saved.targets.map(({ profile }) => [profile.id, profile.displayName]))), error => setNamesError(String(error)));
+      .then(saved => setNames(new Map([...BUILTIN, ...saved.targets.map(({ profile }): [string, string] => [profile.id, profile.displayName])])), error => setNamesError(String(error)));
   }, []);
   // `target`이 문자열이 아니면 Rust 로더처럼 모든 대상이다.
   const target = (rule: unknown) => {
