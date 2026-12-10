@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } fro
 import "../ai/ai.css";
 import "./settings.css";
 import {
-  CURSOR_STYLES, FONT_SIZE, LINE_HEIGHT, installedFonts, terminalOverrides, updateSettings, useSettings, useTerminalSettings,
+  CURSOR_STYLES, FONT_SIZE, LINE_HEIGHT, installedFonts, terminalOverrides, updateSettings, useDamagedSettings, useSettings, useTerminalSettings,
   validFontSize, validLineHeight, type RawSettings, type TerminalSettings,
 } from "./settings";
 
@@ -16,6 +16,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState(TABS[0].id);
   const [error, setError] = useState("");
+  const damaged = useDamagedSettings();
   const { Panel } = TABS.find(t => t.id === tab) ?? TABS[0];
 
   useLayoutEffect(() => {
@@ -31,6 +32,7 @@ export function SettingsDialog({ onClose }: { onClose(): void }) {
 
   return <dialog className="ai-settings" aria-label="설정" ref={dialog} onCancel={event => { event.preventDefault(); onClose(); }}>
     <header><h2>설정</h2><button type="button" onClick={onClose}>닫기</button></header>
+    {damaged && <p role="alert">settings.json 손상: {damaged}(으)로 옮김</p>}
     {error && <p role="alert">{error}</p>}
     <div className="ai-settings-body">
       <nav className="ai-settings-providers" aria-label="설정 분류">
@@ -60,17 +62,22 @@ function AppearancePanel({ save }: PanelProps) {
     set(key, null);
   };
   const draft = (key: keyof TerminalSettings) => drafts[key] ?? String(terminal[key]);
-  // 숫자는 범위 안의 값일 때 바로 적용한다.
-  const number = (key: "fontSize" | "lineHeight", text: string, valid: (value: unknown) => boolean) => {
-    setDrafts(current => ({ ...current, [key]: text }));
-    const value = Number(text);
-    if (text.trim() && valid(value) && value !== terminal[key]) set(key, value);
+  type Typed = "fontFamily" | "fontSize" | "lineHeight";
+  // 입력칸은 blur나 Enter에서 확정한다. 범위 밖 값은 버리고 저장된 값으로 돌아간다.
+  const commit = (key: Typed) => {
+    const text = drafts[key]?.trim();
+    setDrafts(({ [key]: _, ...rest }) => rest);
+    if (!text) return;
+    const value = key === "fontFamily" ? text : Number(text);
+    const valid = key === "fontSize" ? validFontSize(value) : key === "lineHeight" ? validLineHeight(value) : true;
+    if (valid && value !== terminal[key]) set(key, value);
   };
-  const commitFont = () => {
-    const value = drafts.fontFamily?.trim();
-    if (value && value !== terminal.fontFamily) set("fontFamily", value);
-    setDrafts(({ fontFamily: _, ...rest }) => rest);
-  };
+  const typed = (key: Typed) => ({
+    value: draft(key),
+    onChange: (e: { target: { value: string } }) => setDrafts(current => ({ ...current, [key]: e.target.value })),
+    onBlur: () => commit(key),
+    onKeyDown: (e: { key: string; preventDefault(): void }) => { if (e.key === "Enter") { e.preventDefault(); commit(key); } },
+  });
   const row = (key: keyof TerminalSettings, label: string, control: ReactNode, invalid?: string) =>
     <div className="settings-row" key={key}>
       <label>{label}{control}</label>
@@ -86,17 +93,13 @@ function AppearancePanel({ save }: PanelProps) {
   return <>
     <h3>터미널</h3>
     {row("fontFamily", "폰트", <>
-      <input className="ui-field" list={fontListId} value={draft("fontFamily")}
-        onChange={e => setDrafts(current => ({ ...current, fontFamily: e.target.value }))}
-        onBlur={commitFont} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); commitFont(); } }} />
+      <input className="ui-field" list={fontListId} {...typed("fontFamily")} />
       <datalist id={fontListId}>{fonts.map(font => <option key={font} value={font} />)}</datalist>
     </>)}
     {row("fontSize", "크기", <input className="ui-field" type="number" min={FONT_SIZE.min} max={FONT_SIZE.max} step={1}
-      value={sizeText} aria-invalid={badSize} onChange={e => number("fontSize", e.target.value, validFontSize)}
-      onBlur={() => setDrafts(({ fontSize: _, ...rest }) => rest)} />, badSize ? `${FONT_SIZE.min}~${FONT_SIZE.max}` : undefined)}
+      {...typed("fontSize")} aria-invalid={badSize} />, badSize ? `${FONT_SIZE.min}~${FONT_SIZE.max}` : undefined)}
     {row("lineHeight", "줄 간격", <input className="ui-field" type="number" min={LINE_HEIGHT.min} max={LINE_HEIGHT.max} step={0.05}
-      value={lineText} aria-invalid={badLine} onChange={e => number("lineHeight", e.target.value, validLineHeight)}
-      onBlur={() => setDrafts(({ lineHeight: _, ...rest }) => rest)} />, badLine ? `${LINE_HEIGHT.min}~${LINE_HEIGHT.max}` : undefined)}
+      {...typed("lineHeight")} aria-invalid={badLine} />, badLine ? `${LINE_HEIGHT.min}~${LINE_HEIGHT.max}` : undefined)}
     {row("cursorStyle", "커서 모양", <select className="ui-field" value={terminal.cursorStyle} onChange={e => set("cursorStyle", e.target.value)}>
       {Object.entries(CURSOR_STYLES).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
     </select>)}

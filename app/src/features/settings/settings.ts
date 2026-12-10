@@ -48,12 +48,21 @@ export function terminalSettings(raw: RawSettings): TerminalSettings {
 /** 파일에 직접 지정된 터미널 항목이다. 기본값 단추를 켤지 정한다. */
 export const terminalOverrides = (raw: RawSettings) => section(raw, "terminal");
 
+/** `settings_get`·`settings_update` 응답과 `settings-changed` 내용이다. 손상 파일을 옮겼으면 그 이름이 있다. */
+type Loaded = { settings: RawSettings; damaged?: string };
+
 let current: RawSettings = {};
+let damaged = "";
 let started = false;
+let ready: Promise<void> = Promise.resolve();
 const listeners = new Set<() => void>();
 
-function publish(next: RawSettings) {
-  if (typeof next !== "object" || next === null || JSON.stringify(next) === JSON.stringify(current)) return;
+function publish(loaded: Loaded) {
+  const next = loaded?.settings;
+  if (typeof next !== "object" || next === null) return;
+  const moved = !!loaded.damaged && loaded.damaged !== damaged;
+  if (moved) damaged = loaded.damaged!;
+  if (!moved && JSON.stringify(next) === JSON.stringify(current)) return;
   current = next;
   for (const listener of listeners) listener();
 }
@@ -62,10 +71,16 @@ function publish(next: RawSettings) {
 function start() {
   if (started || !isTauri()) return;
   started = true;
-  const reload = () => void invoke<RawSettings>("settings_get").then(publish, () => {});
-  reload();
-  void listen<RawSettings>("settings-changed", event => publish(event.payload));
-  window.addEventListener("focus", reload);
+  const reload = () => invoke<Loaded>("settings_get").then(publish, () => {});
+  ready = reload();
+  void listen<Loaded>("settings-changed", event => publish(event.payload));
+  window.addEventListener("focus", () => void reload());
+}
+
+/** 첫 설정 읽기가 끝나면 이행한다. 읽기에 실패해도 기본값으로 이행한다. */
+export function loadSettings() {
+  start();
+  return ready;
 }
 
 function subscribe(listener: () => void) {
@@ -78,6 +93,11 @@ export function useSettings(): RawSettings {
   return useSyncExternalStore(subscribe, () => current);
 }
 
+/** 이번 실행에서 마지막으로 옮긴 손상 설정 파일 이름이다. 없으면 빈 문자열이다. */
+export function useDamagedSettings(): string {
+  return useSyncExternalStore(subscribe, () => damaged);
+}
+
 export function useTerminalSettings(): TerminalSettings {
   const raw = useSettings();
   return useMemo(() => terminalSettings(raw), [raw]);
@@ -85,7 +105,7 @@ export function useTerminalSettings(): TerminalSettings {
 
 /** JSON Merge Patch로 바꾼다. 값을 `null`로 보내면 키를 지워 기본값으로 되돌린다. */
 export async function updateSettings(patch: RawSettings) {
-  publish(await invoke<RawSettings>("settings_update", { patch }));
+  publish(await invoke<Loaded>("settings_update", { patch }));
 }
 
 const FONT_CANDIDATES = [

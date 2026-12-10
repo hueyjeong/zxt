@@ -33,18 +33,19 @@ vi.mock("@xterm/xterm", async original => {
 });
 
 let file: RawSettings = {};
-const changed = (settings: RawSettings) => act(async () => { mocks.events.get("settings-changed")?.({ payload: settings }); });
+const changed = (settings: RawSettings, damaged?: string) =>
+  act(async () => { mocks.events.get("settings-changed")?.({ payload: { settings, damaged } }); });
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   file = {};
   mocks.invoke.mockImplementation(async (command: string, args?: { patch: { terminal: RawSettings } }) => {
-    if (command === "settings_get") return file;
+    if (command === "settings_get") return { settings: file };
     if (command === "settings_update") {
       const terminal = { ...file.terminal as RawSettings, ...args!.patch.terminal };
       for (const key of Object.keys(terminal)) if (terminal[key] === null) delete terminal[key];
       file = Object.keys(terminal).length ? { ...file, terminal } : {};
-      return file;
+      return { settings: file };
     }
     throw new Error(command);
   });
@@ -96,7 +97,7 @@ it("설정이 바뀌면 열린 터미널의 옵션이 새 값이 되고 세션�
   }
 });
 
-it("설정 화면에서 크기를 바꾸면 저장하고, 기본값은 키를 지운다", async () => {
+it("설정 화면은 크기를 Enter나 blur에서 저장하고, 범위 밖 값은 버리고, 기본값은 키를 지운다", async () => {
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
@@ -108,21 +109,26 @@ it("설정 화면에서 크기를 바꾸면 저장하고, 기본값은 키를 �
     expect(size.value).toBe("14");
     expect(reset.disabled).toBe(true);
 
-    await act(async () => {
-      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-      setValue.call(size, "40");
+    const type = (text: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(size, text);
       size.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(size.getAttribute("aria-invalid")).toBe("true");
-    expect(mocks.invoke).not.toHaveBeenCalledWith("settings_update", expect.anything());
+    const blur = () => act(async () => { size.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); });
+    const updates = () => mocks.invoke.mock.calls.filter(([command]) => command === "settings_update");
 
-    await act(async () => {
-      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-      setValue.call(size, "18");
-      size.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    expect(mocks.invoke).toHaveBeenCalledWith("settings_update", { patch: { terminal: { fontSize: 18 } } });
-    await act(async () => { size.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); });
+    await type("40");
+    expect(size.getAttribute("aria-invalid")).toBe("true");
+    await blur();
+    expect(size.value).toBe("14");
+    expect(updates()).toEqual([]);
+
+    await type("1");
+    await type("18");
+    expect(updates()).toEqual([]);
+    await act(async () => { size.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    expect(updates()).toEqual([["settings_update", { patch: { terminal: { fontSize: 18 } } }]]);
+    await blur();
+    expect(updates()).toHaveLength(1);
     expect(size.value).toBe("18");
     expect(reset.disabled).toBe(false);
 
@@ -130,6 +136,10 @@ it("설정 화면에서 크기를 바꾸면 저장하고, 기본값은 키를 �
     expect(mocks.invoke).toHaveBeenLastCalledWith("settings_update", { patch: { terminal: { fontSize: null } } });
     expect(size.value).toBe("14");
     expect(reset.disabled).toBe(true);
+
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    await changed({}, "settings.bad-1.json");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("settings.bad-1.json");
   } finally {
     await act(async () => { root.unmount(); });
   }
