@@ -196,8 +196,8 @@ export function Workspace() {
   function readScreen(maxBytes: number, sessionId?: string) {
     const tab = liveTabs.current.find(item => sessionId ? item.kind === "terminal" && item.sessionId === sessionId : item.id === activeId.current);
     if (!tab || (tab.kind === "editor" && tab.attaching)) return null;
-    const panel = center.current?.querySelector<HTMLElement>(`:scope > .workspace-session[data-tab="${tab.id}"]:not([hidden])`);
-    return captureScreen(panel ?? null, tab.label, tab.kind, maxBytes);
+    const panel = center.current?.querySelector<HTMLElement>(`:scope > .workspace-session[data-tab="${tab.id}"]${sessionId ? "" : ":not([hidden])"}`);
+    return captureScreen(panel ?? null, tab.label, tab.kind, maxBytes, !!sessionId);
   }
   useLayoutEffect(() => {
     liveTabs.current = tabs;

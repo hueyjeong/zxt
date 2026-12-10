@@ -49,6 +49,10 @@ struct Fake {
     terminal: Option<crate::terminal::ai_run::TerminalShell>,
     /// 참이면 결정을 꺼낸 뒤부터 정책 차단이다(대기 중 차단).
     blocks_while_waiting: bool,
+    /// 있으면 결정을 꺼낸 뒤 메인 탭의 셸이 이 값으로 바뀐다.
+    shell_after_decision: Option<crate::terminal::ai_run::TerminalShell>,
+    /// 참이면 대상 탭 화면을 읽지 못한다.
+    no_screen: bool,
 }
 
 impl Host for Fake {
@@ -72,6 +76,7 @@ impl Host for Fake {
     async fn targets(&self) -> Result<Vec<Target>> {
         if let Some(shell) = self.terminal {
             let first = self.runs.lock().unwrap().is_empty();
+            let shell = self.shell_after_decision.filter(|_| !self.decisions.lock().unwrap().is_empty()).unwrap_or(shell);
             return Ok(vec![Target { id: tools::LOCAL.into(), name: "터미널 1".into(), kind: "local", revision: 0,
                 route: Route::Terminal { session: "s1".into(), shell, local: true, first } }]);
         }
@@ -122,11 +127,15 @@ impl Host for Fake {
         self.closed.fetch_add(1, Ordering::SeqCst);
     }
     fn main(&self) -> Option<tools::Main> { self.terminal.map(|_| tools::Main { name: "터미널 1".into(), kind: "local".into() }) }
-    async fn last_line(&self, _: &str, _: &CancellationToken) -> Result<String> { Ok("user@host:~$".into()) }
+    async fn last_line(&self, _: &str, _: &CancellationToken) -> Result<String> {
+        if self.no_screen { Err("터미널 화면 응답 없음".into()) } else { Ok("user@host:~$".into()) }
+    }
     async fn run_terminal(&self, _: &Target, command: &str, _: &CancellationToken, started: tokio::sync::mpsc::UnboundedSender<String>) -> Outcome {
         self.runs.lock().unwrap().push(command.into());
-        let _ = started.send(crate::terminal::ai_run::typed(command, self.terminal.unwrap(), "n1"));
-        Outcome { end: End::Exited(0), output: format!("{command} 출력") }
+        let shell = self.terminal.unwrap();
+        let _ = started.send(crate::terminal::ai_run::typed(command, shell, "n1"));
+        let end = if shell == crate::terminal::ai_run::TerminalShell::None { End::NoCode } else { End::Exited(0) };
+        Outcome { end, output: format!("{command} 출력") }
     }
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome {
         self.runs.lock().unwrap().push(command.into());
@@ -753,16 +762,22 @@ fn w11b_main_mode_refuses_lines_the_shell_would_continue_and_offers_only_run_in_
     use crate::terminal::ai_run::TerminalShell;
     let host = Fake { terminal: Some(TerminalShell::Posix), allow: true, ..Default::default() };
     for command in ["ls\npwd", "ls\r", "sleep 1 &", "ls \\", "ls # x", "#x", "ls; #x", "echo 'a", "echo \"a", "cat <<EOF", "cat <<-EOF",
-        "echo $(id)", "echo \"$(id)\"", "echo `id`", "ls )"] {
+        "echo $(id)", "echo \"$(id)\"", "echo `id`", "ls )", "ls !!", "ls !?rm?", "ls !-3", "echo \"!-2\"", "^a^b", " ^a^b", "ls;",
+        "ls\tx", "ls\u{85}x", "ls\u{2028}x"] {
         let (texts, events) = results(&host, &[in_terminal(command)], None, 100_000);
         assert_eq!(texts, [tools::NOT_ONE_LINE], "{command:?}");
-        assert!(events.is_empty(), "{command:?}");
+        // 승인 칸 없이 건너뜀 카드에 사유를 싣는다.
+        assert!(matches!(&events[..], [Event::Command { status: "skipped", detail: Some(detail), .. }] if detail == tools::NOT_ONE_LINE), "{command:?}");
     }
-    for command in ["Get-Content a.log # x", "Write-Output @'", "Get-Date <# x", "Write-Output $(1)", "Get-Date `"] {
+    for command in ["Get-Content a.log # x", "Write-Output @'", "Get-Date <# x", "Write-Output $(1)", "Get-Date `", "echo a &", "ls\tx"] {
         assert!(!permission::one_line(command, permission::Shell::PowerShell), "{command:?}");
     }
-    for command in ["echo 'a # b'", "echo \"#\"", "grep -c x a.log", "echo a#b", "ls && pwd", "echo '$(x)'"] {
+    for command in ["echo 'a # b'", "echo \"#\"", "grep -c x a.log", "echo a#b", "ls && pwd", "echo '$(x)'", "echo '!x'", "echo \\!x", "echo a \\\\",
+        "find . -exec grep x {} \\;", "grep '#' f", "echo a\\ b", "echo a^b"] {
         assert!(permission::one_line(command, permission::Shell::Posix), "{command:?}");
+    }
+    for command in ["Get-ChildItem C:\\", "echo a`tb", "Write-Output \"a`nb\"", "Get-Process; ", "Write-Output 'it''s'", "echo !x"] {
+        assert!(permission::one_line(command, permission::Shell::PowerShell), "{command:?}");
     }
     assert!(host.runs.lock().unwrap().is_empty());
     let (texts, _) = results(&host, &[call("run_command", "1", command("local", "ls"))], None, 100_000);
@@ -787,8 +802,11 @@ fn w11b_main_cards_show_the_typed_line_tab_and_last_line_and_full_auto_is_read_a
     assert_eq!(cards[0].3, "pending");
     assert_eq!(cards[0].4, "ask");
     assert!(cards[0].0.starts_with("ls -la; command printf"));
+    // 승인 전 원문의 nonce 자리를 실제 값으로 바꾸면 실행 원문과 같다.
+    assert_eq!(cards[0].0.replace("<nonce>", "n1"), typed("ls -la", TerminalShell::Posix, "n1"));
+    assert!(events.iter().all(|event| matches!(event, Event::Command { remote: true, .. })));
     let (command, last_line, target, status, _) = cards.last().unwrap();
-    assert_eq!((command.as_str(), last_line.as_deref(), target.as_str(), *status), (typed("ls -la", TerminalShell::Posix, "n1").as_str(), Some("user@host:~$"), "터미널 1", "exited"));
+    assert_eq!((command.as_str(), last_line.clone().flatten().as_deref(), target.as_str(), *status), (typed("ls -la", TerminalShell::Posix, "n1").as_str(), Some("user@host:~$"), "터미널 1", "exited"));
     // 두 번째 읽기 명령은 자동이고, 전체 자동이어도 읽기 표 밖 명령은 묻는다.
     let (_, events) = results(&host, &[in_terminal("ls")], None, 100_000);
     assert!(events.iter().all(|event| matches!(event, Event::Command { verdict: "auto", .. })));
@@ -820,4 +838,25 @@ fn mcp_calls_skip_when_the_policy_blocks_while_waiting_and_a_dropped_turn_leaves
     let events = events.into_inner().unwrap();
     assert_eq!(statuses(&events), [("1".into(), "pending"), ("1".into(), "running"), ("1".into(), "unconfirmed")]);
     assert!(matches!(events.last(), Some(Event::Command { remote: true, .. })));
+}
+
+#[test]
+fn w11b_main_runs_skip_after_a_shell_change_continue_without_exit_codes_and_ask_without_a_screen() {
+    use crate::terminal::ai_run::TerminalShell;
+    // 결정을 기다리는 동안 대상의 셸이 바뀌면 승인한 원문과 다른 접미사가 되므로 건너뛴다.
+    let host = Fake { terminal: Some(TerminalShell::Posix), shell_after_decision: Some(TerminalShell::PowerShell), allow: true, ..Default::default() };
+    let (texts, events) = results(&host, &[in_terminal("ls")], None, 100_000);
+    assert_eq!(texts, ["실행 안 함(대상 설정 변경)"]);
+    assert!(host.runs.lock().unwrap().is_empty());
+    assert!(matches!(events.last(), Some(Event::Command { status: "skipped", .. })));
+    // 셸 `기타`는 종료 코드 없이 끝나도 묶음의 다음 명령을 잇는다.
+    let host = Fake { terminal: Some(TerminalShell::None), allow: true, ..Default::default() };
+    let (texts, events) = results(&host, &[in_terminal("ls"), call("run_in_terminal", "2", json!({"command": "pwd"}))], None, 100_000);
+    assert_eq!(texts, ["종료 코드 없음\nls 출력", "종료 코드 없음\npwd 출력"]);
+    assert!(events.iter().filter(|event| matches!(event, Event::Command { status: "exited", code: None, .. })).count() == 2);
+    // 대상 탭 화면을 읽지 못하면 카드의 마지막 줄은 null이고, 첫 명령이 아니어도 묻는다.
+    let host = Fake { terminal: Some(TerminalShell::Posix), no_screen: true, allow: true, ..Default::default() };
+    host.runs.lock().unwrap().push("앞 명령".into());
+    let (_, events) = results(&host, &[in_terminal("ls")], None, 100_000);
+    assert!(matches!(events.first(), Some(Event::Command { verdict: "ask", last_line: Some(None), .. })));
 }

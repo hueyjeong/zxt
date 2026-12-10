@@ -84,12 +84,13 @@ function* panelLines(panel: HTMLElement) {
   }
 }
 
-export function captureScreen(panel: HTMLElement | null, tab: string, kind: string, maxBytes: number): ScreenAttachment | null {
-  if (!panel || panel.closest('[hidden],[inert]') || !Number.isFinite(maxBytes) || maxBytes < 1) return null;
+/** `hidden`이면 보이지 않는 탭의 터미널 버퍼도 읽는다(메인 모드 대상 탭). */
+export function captureScreen(panel: HTMLElement | null, tab: string, kind: string, maxBytes: number, hidden = false): ScreenAttachment | null {
+  if (!panel || (!hidden && panel.closest('[hidden],[inert]')) || !Number.isFinite(maxBytes) || maxBytes < 1) return null;
   let lines: Iterable<string>;
   if (kind === 'terminal' || kind === 'editor') {
-    const host = panel.querySelector<HTMLElement>('[data-screen-source]:not([hidden])');
-    const read = host && !host.closest('[hidden]') && sources.get(host);
+    const host = panel.querySelector<HTMLElement>(hidden ? '[data-screen-source]' : '[data-screen-source]:not([hidden])');
+    const read = host && (hidden || !host.closest('[hidden]')) && sources.get(host);
     if (!read) return null;
     lines = read();
   } else if (kind === 'rdp' || kind === 'vnc') lines = ['그래픽 화면은 텍스트로 읽을 수 없습니다'];

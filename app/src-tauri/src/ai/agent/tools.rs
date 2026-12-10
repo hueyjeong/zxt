@@ -199,7 +199,8 @@ struct Item {
     terminal: Option<Terminal>,
 }
 
-struct Terminal { first: bool, last_line: String, typed: std::sync::Mutex<String> }
+/// `last_line`이 없으면 대상 탭 화면을 읽지 못한 것이다. `shell`·`session`은 묶음 시작 때의 값이다.
+struct Terminal { first: bool, last_line: Option<String>, shell: TerminalShell, session: String, typed: std::sync::Mutex<String> }
 
 impl Item {
     fn card(&self, status: &'static str, code: Option<i32>, detail: Option<String>, output: Option<String>) -> Event {
@@ -210,7 +211,8 @@ impl Item {
             status, code, detail, output, title: self.title.clone(), explanation: self.explanation.clone(),
             steps: self.steps.clone(), risk: self.risk, shell_known: self.shell_known,
             batch_id: self.batch_id.clone(), index: self.position, count: self.count, verdict: *self.verdict.lock().unwrap(),
-            suggestion: self.suggestion.clone(), remote: self.remote,
+            // 메인 카드는 로컬 탭이어도 Ctrl-C 뒤 셸 상태를 모르므로 다시 열면 종료 미확인이다.
+            suggestion: self.suggestion.clone(), remote: self.remote || self.terminal.is_some(),
         }
     }
 
@@ -223,7 +225,8 @@ impl Item {
         let mut permissions = permissions.clone();
         if permissions.mode == permission::Mode::FullAuto { permissions.mode = permission::Mode::ReadAuto; }
         match permission::classify(&self.command, self.segments.as_deref(), &permissions, &self.target_id, self.shell, shell_known, self.remote) {
-            Verdict::Allow if terminal.first => Verdict::Ask,
+            // 화면을 읽지 못하면 프롬프트 상태를 카드에 보일 수 없어 묻는다.
+            Verdict::Allow if terminal.first || terminal.last_line.is_none() => Verdict::Ask,
             verdict => verdict,
         }
     }
@@ -288,7 +291,7 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
         let command = text(args, "command").unwrap_or_default();
         let cwd = text(args, "cwd").filter(|cwd| !cwd.is_empty());
         let found = targets.as_ref().ok().and_then(|targets| targets.iter().find(|target| target.id == target_id));
-        let skip = if blocked { Some("정책 차단") }
+        let mut skip = if blocked { Some("정책 차단") }
             else if targets.is_err() { Some("연결 목록을 읽을 수 없음") }
             else if command.trim().is_empty() || command.len() > MAX_COMMAND || command.contains('\0')
                 || cwd.as_ref().is_some_and(|cwd| cwd.len() > MAX_CWD || cwd.contains('\0')) { Some("명령 형식 오류") }
@@ -297,10 +300,14 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
             else { None };
         let Described { title, segments, steps, risk, shell, shell_known, remote } = describe(&command, text(args, "title"), found, &permissions);
         let terminal = match found.map(|target| &target.route) {
+            Some(Route::Terminal { .. }) if skip.is_none() && !permission::one_line(&command, shell) => {
+                skip = Some(NOT_ONE_LINE);
+                refused.push(index);
+                None
+            }
             Some(Route::Terminal { session, shell: own, first, .. }) if skip.is_none() => {
-                if !permission::one_line(&command, shell) { refused.push((index, NOT_ONE_LINE.to_owned())); continue; }
-                let last_line = host.last_line(session, token).await.unwrap_or_default();
-                Some(Terminal { first: *first, last_line, typed: std::sync::Mutex::new(ai_run::typed(&command, *own, NONCE_SHOWN)) })
+                let last_line = host.last_line(session, token).await.ok();
+                Some(Terminal { first: *first, last_line, shell: *own, session: session.clone(), typed: std::sync::Mutex::new(ai_run::typed(&command, *own, NONCE_SHOWN)) })
             }
             _ => None,
         };
@@ -329,7 +336,7 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
     // 취소되면 이 future가 버려지므로 결정 칸은 drop에서 닫는다.
     let _close = asking.then_some(Close(host));
     let mut results = run_items(host, &items, policy, emit, token).await?;
-    results.extend(refused);
+    for (index, text) in &mut results { if refused.contains(index) { *text = NOT_ONE_LINE.into(); } }
     Ok(results)
 }
 
@@ -396,7 +403,10 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
         // 결정 뒤에 정책이나 대상 설정이 바뀌었으면 실행하지 않는다.
         let fresh = host.targets().await.ok();
         let target = fresh.as_ref().and_then(|targets| targets.iter().find(|target| target.id == item.target_id))
-            .filter(|target| target.revision == item.revision && target.runnable());
+            .filter(|target| target.revision == item.revision && target.runnable())
+            // 메인 탭은 승인한 원문의 접미사를 만든 셸과 세션이 그대로여야 한다.
+            .filter(|target| item.terminal.as_ref().is_none_or(|terminal| matches!(&target.route,
+                Route::Terminal { shell, session, .. } if *shell == terminal.shell && *session == terminal.session)));
         let reason = if host.policy() != (false, policy) { Some("정책 변경") } else if target.is_none() { Some("대상 설정 변경") } else { None };
         if let Some(reason) = reason {
             emit(item.card("skipped", None, Some(reason.into()), None))?;
@@ -435,6 +445,10 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
             End::Exited(code) => {
                 emit(item.card("exited", Some(code), None, output))?;
                 format!("종료 코드 {code}\n{}", outcome.output)
+            }
+            End::NoCode => {
+                emit(item.card("exited", None, None, output))?;
+                format!("종료 코드 없음\n{}", outcome.output)
             }
             End::Failed(detail) => {
                 emit(item.card("failed", None, Some(detail.clone()), output))?;

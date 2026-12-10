@@ -408,7 +408,9 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
               const screen = attach ? props.readScreen?.(screenBytes) : null;
               if (attach && !screen) throw new Error("첨부할 활성 화면이 없습니다");
               const tabs = props.terminalTabs ?? [];
-              const terminal = place === "main" ? tabs.find((tab) => tab.sessionId === (mainTab || props.focusedSession)) : undefined;
+              // 고른 탭이 닫히거나 재연결돼 목록에 없으면 포커스 탭으로 보낸다.
+              const chosen = tabs.some((tab) => tab.sessionId === mainTab) ? mainTab : props.focusedSession;
+              const terminal = place === "main" ? tabs.find((tab) => tab.sessionId === chosen) : undefined;
               if (place === "main" && !terminal) throw new Error("대상 터미널 탭 없음");
               const reply = await props.onSendChat({ ...request, text: content, ...(screen && { screen }), ...(terminal && { terminal }),
                 ...(store && { resume: saved.current }) }, events(request));
@@ -890,7 +892,8 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
       <div className="a01-card-target">
         <span className="a01-tag" title="대상"><SquareTerminal aria-hidden="true" /><span data-field="target">{visibleText(card.target)}</span></span>
         {card.cwd && <span className="a01-tag" title="작업 위치"><Folder aria-hidden="true" /><span data-field="cwd">{visibleText(card.cwd)}</span></span>}
-        {card.lastLine !== undefined && <code className="a01-tag" title="마지막 줄" data-field="lastLine">{visibleText(card.lastLine)}</code>}
+        {card.lastLine === null && <span className="a01-badge" data-state="failed" data-field="lastLine">마지막 줄 없음</span>}
+        {typeof card.lastLine === "string" && <code className="a01-tag" title="마지막 줄" data-field="lastLine">{visibleText(card.lastLine)}</code>}
       </div>
       {card.explanation && <p className="a01-command-explanation">
         <span className="a01-tag">모델 작성</span> <span data-field="explanation">{visibleText(card.explanation)}</span></p>}

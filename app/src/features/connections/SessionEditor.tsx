@@ -199,7 +199,7 @@ export function SessionEditor(props: SessionEditorProps) {
             {desktop && (draft.defaultMethod === "rdp" || draft.defaultMethod === "vnc") && <DesktopFields kind={draft.defaultMethod}
               desktop={desktop} edit={editor.editDesktop} sshTargets={sshTargets} ssm={ssmView} error={error} touch={touch} />}
           </div>
-          {initial && <ProfileShell targetId={initial.id} />}
+          {initial && (draft.defaultMethod === "local" || draft.defaultMethod === "ssh" || draft.defaultMethod === "ssm") && <ProfileShell targetId={initial.id} />}
           {initial && <ProfileAppearance targetId={initial.id} />}
         </fieldset></div>
         {sshRun && sshAttempt && sshIpc && <div className="ssh-test-terminal">

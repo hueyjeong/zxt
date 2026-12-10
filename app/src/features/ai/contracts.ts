@@ -27,8 +27,8 @@ export type CommandCard = Readonly<{
   batchId: string; index: number; count: number; verdict: "auto" | "ask";
   /** **항상 허용** 제안 패턴(`run:명령 하위명령 *`)이다. 없으면 버튼을 그리지 않는다. */
   suggestion: string | null;
-  /** 메인 모드 카드의 대상 탭 화면 마지막 줄이다. 있으면 메인 모드 카드다. */
-  lastLine?: string;
+  /** 메인 모드 카드의 대상 탭 화면 마지막 줄이다. 있으면 메인 모드 카드이고, `null`은 화면을 읽지 못한 것이다. */
+  lastLine?: string | null;
 }>;
 export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string }
   | { kind: "saveFailed"; message: string }

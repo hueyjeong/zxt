@@ -74,3 +74,14 @@ describe('화면 첨부', () => {
     expect(captureScreen(panel, '스토리지', 'storage', 1024)?.text).toBe('');
   });
 });
+
+describe('메인 모드 대상 탭', () => {
+  it('숨은 탭도 세션 화면 소스에서 읽는다', () => {
+    const { panel, unregister } = source(() => ['user@host:~$ ']);
+    panel.hidden = true;
+    expect(captureScreen(panel, '웹', 'terminal', 100)).toBeNull();
+    expect(captureScreen(panel, '웹', 'terminal', 100, true)?.text).toBe('user@host:~$ ');
+    unregister();
+    expect(captureScreen(panel, '웹', 'terminal', 100, true)).toBeNull();
+  });
+});

@@ -9,7 +9,6 @@ use std::{
 };
 
 /// 프런트가 종료 표지를 감시하도록 알리는 이벤트 이름이다.
-#[allow(dead_code, reason = "PR13b의 에이전트 호스트가 알림에 쓴다")]
 pub(crate) const AI_RUN_EVENT: &str = "terminal-ai-run";
 pub(crate) const TIMED_OUT: &str = "시간 초과(터미널에서 계속 실행 중일 수 있음)";
 const NOT_FOUND: &str = "대상 터미널 세션을 찾을 수 없음";
@@ -130,7 +129,6 @@ impl Sessions {
     /// 에이전트 호스트가 부르는 AI 입력 진입점이다. `owner`·`document`는 대화를 연 창이다.
     /// `notify`는 프런트에 [`AI_RUN_EVENT`]로 [`AiStart`]를 보낸다. 시작과 끝에 한 번씩 부른다.
     /// 호출자는 이 함수를 블로킹 작업자에서 부른다.
-    #[allow(dead_code, reason = "PR13b의 에이전트 도구가 부른다")]
     pub(crate) fn run_in_terminal(
         &self, owner: &str, document: u64, id: &str, command: &str, shell: TerminalShell, cancel: &CancellationToken,
         notify: impl Fn(&AiStart) -> Result<(), String>,

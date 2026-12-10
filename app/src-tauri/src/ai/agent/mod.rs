@@ -405,7 +405,8 @@ enum Event {
     Command {
         call_id: String, target: String, command: String, cwd: Option<String>, status: &'static str,
         /// 메인 모드 카드의 대상 탭 화면 마지막 줄이다. 있으면 메인 모드 카드다.
-        #[serde(skip_serializing_if = "Option::is_none")] last_line: Option<String>,
+        /// 화면을 읽지 못했으면 `null`이다.
+        #[serde(skip_serializing_if = "Option::is_none")] last_line: Option<Option<String>>,
         code: Option<i32>, detail: Option<String>, output: Option<String>,
         /// 모델이 쓴 제목이다. 없으면 첫 단계 원문이고 40자에서 자른다.
         title: String, explanation: Option<String>,
@@ -679,7 +680,10 @@ impl Host for AppHost<'_> {
             route: tools::Route::Terminal { session: tab.session_id.clone(), shell, local, first } }])
     }
 
-    async fn screen(&self, token: &CancellationToken) -> Result<Screen> { self.request_screen(None, token).await }
+    /// 메인 모드는 대상 탭 화면을 읽는다.
+    async fn screen(&self, token: &CancellationToken) -> Result<Screen> {
+        self.request_screen(self.terminal.map(|tab| tab.session_id.clone()), token).await
+    }
 
     fn main(&self) -> Option<tools::Main> {
         self.terminal.map(|tab| tools::Main { name: tab.name.clone(), kind: tab.kind.clone() })
@@ -694,7 +698,6 @@ impl Host for AppHost<'_> {
         use crate::terminal::{Sessions, ai_run};
         let failed = |detail: String| command::Outcome { end: command::End::Failed(detail), output: String::new() };
         let tools::Route::Terminal { session, shell, .. } = &target.route else { return failed("실행할 수 없는 대상입니다".into()) };
-        let _ = self.with_slot(|slot| slot.terminals.insert(session.clone()));
         let (app, owner, id, command, shell) = (self.caller.app_handle().clone(), self.caller.label().to_owned(), session.clone(), command.to_owned(), *shell);
         // 턴이 끝나 이 future가 버려져도 작업자가 Ctrl-C를 보내고 끝나도록 취소를 잇는다.
         let cancel = token.child_token();
@@ -707,9 +710,13 @@ impl Host for AppHost<'_> {
                 tauri::Emitter::emit_to(&app, owner.as_str(), ai_run::AI_RUN_EVENT, start).map_err(|error| error.to_string())
             })
         }).await;
+        // 입력이 쓰인 것이 확실한 결과(종료 보고, 시간 초과)만 탭의 첫 명령으로 센다. 입력 전 거부 뒤의 다음 명령도 묻는다.
+        if matches!(&result, Ok(Ok(_))) || matches!(&result, Ok(Err(error)) if error == ai_run::TIMED_OUT) {
+            let _ = self.with_slot(|slot| slot.terminals.insert(session.clone()));
+        }
         match result {
             Ok(Ok(ai_run::AiExit { code: Some(code), output })) => command::Outcome { end: command::End::Exited(code), output },
-            Ok(Ok(ai_run::AiExit { code: None, output })) => command::Outcome { end: command::End::Failed("종료 코드 없음".into()), output },
+            Ok(Ok(ai_run::AiExit { code: None, output })) => command::Outcome { end: command::End::NoCode, output },
             Ok(Err(error)) => failed(error),
             Err(_) => failed("터미널 실행 작업이 끝나지 않았습니다".into()),
         }

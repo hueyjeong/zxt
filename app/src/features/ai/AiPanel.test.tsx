@@ -1162,6 +1162,9 @@ describe("메인 터미널 모드", () => {
     expect(props.onSendChat.mock.calls[0][0].terminal).toEqual(tab);
     const article = host.querySelector('article[aria-label="명령"]');
     expect(fields(article)).toEqual(["목록", "셸 상태 미확인", "로컬 1", "user@host:~$", "ls", typed]);
+    // 화면을 읽지 못한 카드는 마지막 줄 대신 상태를 보인다.
+    await act(async () => { props.onSendChat.mock.calls[0][1]({ ...main, callId: "2", batchId: "2", lastLine: null }); });
+    expect(fields(host.querySelectorAll('article[aria-label="명령"]')[1])).toContain("마지막 줄 없음");
     await click("중지");
     expect(onCancel).toHaveBeenCalledWith(props.onSendChat.mock.calls[0][0].conversationId, props.onSendChat.mock.calls[0][0].requestId);
     await act(async () => { end.resolve({ kind: "reply", content: "끝" }); });
@@ -1176,10 +1179,14 @@ describe("메인 터미널 모드", () => {
     await change("대상 탭", "s2");
     await type("확인"); await click("전송");
     expect(props.onSendChat.mock.calls[0][0].terminal).toEqual(web);
+    // 고른 탭이 목록에서 사라지면 포커스 탭으로 보낸다.
+    await render({ ...props, place: "main", onPlace: vi.fn(), terminalTabs: [tab], focusedSession: "s1" });
+    await type("확인"); await click("전송");
+    expect(props.onSendChat.mock.calls[1][0].terminal).toEqual(tab);
     await render({ ...props, place: "side", onPlace: vi.fn(), terminalTabs: [tab], focusedSession: "s1" });
     expect(host.querySelector('select[aria-label="대상 탭"]')).toBeNull();
     await type("확인"); await click("전송");
-    expect(props.onSendChat.mock.calls[1][0]).not.toHaveProperty("terminal");
+    expect(props.onSendChat.mock.calls[2][0]).not.toHaveProperty("terminal");
   });
 });
 

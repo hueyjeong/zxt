@@ -717,12 +717,19 @@ pub(super) fn suggestion(segments: Option<&[Segment]>, shell: Shell, shell_known
     }
 }
 
-/// 메인 터미널에 넣을 수 있는 한 줄 명령이다. 분해 불가, 개행, 끝의 `&`·`\`, 따옴표 밖 `#` 주석, 닫히지 않은 따옴표,
+/// 메인 터미널에 넣을 수 있는 한 줄 명령이다. 분해 불가, 제어 문자(개행·탭 포함), 끝의 `&`, 따옴표 밖 `#` 주석, 닫히지 않은 따옴표,
 /// heredoc·here-string, 명령 치환이 있으면 거짓이다. 셸이 다음 줄을 기다리면 다음 입력이 그 안으로 들어가기 때문이다.
+/// POSIX는 짝 없는 끝의 `\`와 `;`, 작은따옴표 밖 `!`, 줄 맨 앞 `^`도 거짓이다. bash·zsh가 히스토리 확장으로 이전 명령을 다시 실행한다.
 pub(super) fn one_line(command: &str, shell: Shell) -> bool {
+    let posix = shell == Shell::Posix;
     let trimmed = command.trim_end();
-    if trimmed.trim().is_empty() || split(command, shell).is_err() || command.contains(['\n', '\r']) || trimmed.ends_with(['&', '\\']) { return false; }
-    let escape = if shell == Shell::PowerShell { '`' } else { '\\' };
+    // 끝 문자 바로 앞의 `\` 개수가 홀수면 그 문자는 이스케이프된 것이다(`find … \;`, `echo a \\`).
+    let escaped = |end: usize| trimmed[..end].chars().rev().take_while(|&c| c == '\\').count() % 2 == 1;
+    let unescaped_end = |c: char| trimmed.ends_with(c) && !escaped(trimmed.len() - c.len_utf8());
+    if trimmed.trim().is_empty() || split(command, shell).is_err() || trimmed.ends_with('&')
+        || command.chars().any(|c| matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}'))
+        || (posix && (unescaped_end('\\') || unescaped_end(';') || command.trim_start().starts_with('^'))) { return false; }
+    let escape = if posix { '\\' } else { '`' };
     let (mut quote, mut previous, mut chars) = (None, ' ', command.chars().peekable());
     while let Some(c) = chars.next() {
         match quote {
@@ -731,6 +738,7 @@ pub(super) fn one_line(command: &str, shell: Shell) -> bool {
             _ if c == escape => { chars.next(); previous = 'x'; continue; }
             _ if c == '$' && chars.peek() == Some(&'(') => return false,
             _ if c == '`' => return false,
+            _ if posix && c == '!' => return false,
             Some(_) if c == '"' => quote = None,
             Some(_) => {}
             None if c == '\'' || c == '"' => quote = Some(c),
