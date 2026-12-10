@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const VERSION: u32 = 2;
 /// 최상위 그룹을 1단계로 센 그룹 중첩 한도다.
-pub(super) const MAX_GROUP_DEPTH: usize = 8;
+pub(super) const MAX_GROUP_DEPTH: usize = 32;
 pub(super) type Revision = NonZeroU64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]

@@ -881,12 +881,12 @@ mod schema_v2 {
         assert_eq!(serde_json::from_value::<GroupDraft>(self_parent).unwrap().validate().err(), Some(ValidationError::GroupParent));
         assert!(matches!(store.save_group(group("a", Some("missing"), None), ok), Err(StoreError::MissingGroup)));
 
-        for depth in 1..=8 {
+        for depth in 1..=32 {
             let parent = (depth > 1).then(|| format!("g{}", depth - 1));
             assert_eq!(store.save_group(group(&format!("g{depth}"), parent.as_deref(), None), ok).unwrap(), SaveStatus::Saved);
         }
-        assert!(matches!(store.save_group(group("g9", Some("g8"), None), ok), Err(StoreError::GroupDepth)));
-        // 최상위 그룹을 다른 그룹 아래로 옮겨 9단계가 되는 이동도 거부한다.
+        assert!(matches!(store.save_group(group("g33", Some("g32"), None), ok), Err(StoreError::GroupDepth)));
+        // 최상위 그룹을 다른 그룹 아래로 옮겨 33단계가 되는 이동도 거부한다.
         assert_eq!(store.save_group(group("top", None, None), ok).unwrap(), SaveStatus::Saved);
         let original = fs::read(dir.file()).unwrap();
         assert!(matches!(store.save_group(group("g1", Some("top"), Some(1)), ok), Err(StoreError::GroupDepth)));

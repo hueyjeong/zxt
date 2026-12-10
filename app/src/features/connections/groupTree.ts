@@ -3,7 +3,7 @@ import type { ExpectedEntry, SavedConnections, SavedGroup } from "./connectionIp
 type Groups = SavedConnections["groups"];
 
 /** 최상위를 1단계로 센 그룹 중첩 최대 깊이다. Rust `MAX_GROUP_DEPTH`와 같다. */
-export const MAX_GROUP_DEPTH = 8;
+export const MAX_GROUP_DEPTH = 32;
 // select의 option은 일반 공백을 접으므로 NBSP로 들여 쓴다.
 const INDENT = " ".repeat(3);
 
