@@ -53,6 +53,7 @@ fn main() {
         "ai_model_save", "ai_model_select",
         "settings_get", "settings_update", "settings_themes",
         "ai_extensions", "ai_instructions_import", "ai_skill_import", "ai_instructions_open", "ai_skills_open",
+        "transfer_export", "transfer_preview", "transfer_apply", "transfer_cancel",
         "ai_mcp_status", "ai_mcp_restart", "ai_mcp_open", "ai_mcp_import",
         "ai_conversations_list", "ai_conversation_open", "ai_conversation_delete",
     ]);

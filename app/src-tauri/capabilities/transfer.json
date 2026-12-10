@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings-transfer",
+  "description": "Settings export, import preview, apply and cancel for the bundled main webview",
+  "local": true,
+  "webviews": ["main"],
+  "permissions": [
+    "allow-transfer-export",
+    "allow-transfer-preview",
+    "allow-transfer-apply",
+    "allow-transfer-cancel"
+  ]
+}

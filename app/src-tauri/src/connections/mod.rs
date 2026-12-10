@@ -97,6 +97,7 @@ pub(crate) fn with_saved_route<T>(directory: &Path, id: &str, read: impl FnOnce(
 }
 
 pub(crate) use store::ConfigFiles;
+pub(crate) use store::transfer as import;
 
 /// 연결 설정 잠금 아래에서 옆의 설정 파일을 읽고 쓴다. 잠금을 쥔 동안 연결 설정을 읽으면 교착되므로 `change`에서 읽지 않는다.
 pub(crate) fn with_config_files<T>(directory: &Path, change: impl FnOnce(&ConfigFiles<'_>) -> T) -> Result<T, String> {
