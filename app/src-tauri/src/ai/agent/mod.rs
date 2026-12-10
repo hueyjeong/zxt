@@ -338,7 +338,7 @@ enum Event {
     Usage { used: u64, window: u32 }, Compacted { before: u64, after: u64 }, CompactFailed { message: String },
     /// 웹뷰가 활성 탭 화면을 `ai_agent_screen`으로 돌려준다.
     ScreenRequest { request_id: u32 },
-    /// 명령 카드다. `status`는 pending·queued·running·exited·failed·rejected·skipped 중 하나다.
+    /// 명령 카드다. `status`는 pending·queued·running·exited·failed·rejected·skipped·cancelled·unconfirmed 중 하나다. cancelled는 실행 중 턴 취소로 로컬 자식을 끝낸 경우, unconfirmed는 SSH 원격 종료를 확인할 수 없는 경우다.
     Command {
         call_id: String, target: String, command: String, cwd: Option<String>, status: &'static str,
         code: Option<i32>, detail: Option<String>, output: Option<String>,

@@ -7,8 +7,11 @@ export type ModelOption = {
   /** 모델 선택에서 묶는 프로바이더 이름과 카탈로그 정보다. */
   provider?: string; info?: ModelInfo | null;
 };
-/** `cancelled`는 프런트가 턴 종료 때 끝나지 않은 카드에 붙인다. */
-export type CommandStatus = "pending" | "queued" | "running" | "exited" | "failed" | "rejected" | "skipped" | "cancelled";
+/**
+ * `cancelled`는 실행 전 카드가 턴 종료로 실행되지 않았거나(프런트), 실행 중 로컬 명령을 턴 취소로 끝낸 경우(백엔드)다.
+ * `unconfirmed`는 실행 중 SSH 명령의 원격 종료를 확인할 수 없는 경우다.
+ */
+export type CommandStatus = "pending" | "queued" | "running" | "exited" | "failed" | "rejected" | "skipped" | "cancelled" | "unconfirmed";
 export type CommandRisk = "normal" | "danger";
 /** 앞 단계와 잇는 연산자다. `&&`, `||`, `;`·개행, `|`, `&` 순이다. */
 export type CommandOp = "and" | "or" | "then" | "pipe" | "background";

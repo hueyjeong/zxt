@@ -208,6 +208,16 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
     run_items(host, &items, policy, emit, token).await
 }
 
+/// 실행 중에 턴이 취소돼 future가 버려지면 카드의 마지막 상태를 보낸다.
+/// 로컬은 자식 트리를 끝내므로 `cancelled`, SSH는 원격 명령이 멈췄는지 알 수 없어 `unconfirmed`다.
+struct Running<'a, F: Fn(Event) -> Result<()>> { item: &'a Item, emit: &'a F, remote: bool, done: bool }
+
+impl<F: Fn(Event) -> Result<()>> Drop for Running<'_, F> {
+    fn drop(&mut self) {
+        if !self.done { let _ = (self.emit)(self.item.card(if self.remote { "unconfirmed" } else { "cancelled" }, None, None, None)); }
+    }
+}
+
 struct Close<'a, H: Host>(&'a H);
 
 impl<H: Host> Drop for Close<'_, H> {
@@ -257,7 +267,10 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
             continue;
         }
         emit(item.card("running", None, None, None))?;
-        let outcome = host.run(target.unwrap(), &item.command, item.cwd.as_deref(), token).await;
+        let target = target.unwrap();
+        let mut running = Running { item, emit, remote: matches!(target.route, Route::Ssh(_)), done: false };
+        let outcome = host.run(target, &item.command, item.cwd.as_deref(), token).await;
+        running.done = true;
         let output = Some(bounded(&outcome.output, CARD_OUTPUT));
         if !outcome.ok() { stop = Some(format!("{n}번째 명령 실패")); }
         results.push((item.index, match outcome.end {

@@ -57,13 +57,14 @@ function commandLabel({ status, code, detail }: CommandCard) {
     case "rejected": return "거부됨";
     case "skipped": return `실행 안 함(${detail ?? ""})`;
     case "cancelled": return "중단됨";
+    case "unconfirmed": return "종료 미확인";
   }
 }
 
 const STEP_OP: Record<CommandOp, string> = { and: "성공하면", or: "실패하면", then: "이어서", pipe: "출력 전달", background: "동시에" };
 
 function commandTone({ status, code }: CommandCard) {
-  if (status === "pending") return "reviewing";
+  if (status === "pending" || status === "unconfirmed") return "reviewing";
   if (status === "exited" && code === 0) return "approved";
   if (status === "exited" || status === "failed") return "failed";
   return status === "rejected" ? "rejected" : undefined;
@@ -332,9 +333,9 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
               if (active.current === request) setChat({ kind: "failed", message: String(error) });
             } finally {
               if (active.current === request) active.current = null;
-              // 턴이 끝났는데 끝나지 않은 카드는 백엔드가 더 이상 다루지 않는다.
+              // 턴이 끝나면 실행 전 카드는 실행되지 않는다. 실행 중 카드는 백엔드가 마지막 상태를 보낸다.
               setCommands((previous) => previous.map((entry) => entry.conversationId === request.conversationId && entry.seq > user
-                && (["pending", "queued", "running"] as const).some((status) => status === entry.card.status)
+                && (entry.card.status === "pending" || entry.card.status === "queued")
                 ? { ...entry, card: { ...entry.card, status: "cancelled" } } : entry));
             }
             return false;

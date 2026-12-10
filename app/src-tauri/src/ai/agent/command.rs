@@ -132,6 +132,12 @@ async fn pump(mut reader: impl AsyncRead + Unpin, capture: Arc<Mutex<Capture>>) 
     }
 }
 
+struct KillOnDrop<'a>(Option<&'a tree::Tree>);
+
+impl Drop for KillOnDrop<'_> {
+    fn drop(&mut self) { if let Some(tree) = self.0 { tree.kill(); } }
+}
+
 /// `started`는 자식이 뜬 직후 부른다. 돌려준 값은 자식이 끝날 때까지 보관한다.
 async fn execute<T>(mut command: Command, token: &CancellationToken, started: impl FnOnce(&Child) -> Result<T, String>) -> Outcome {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -160,6 +166,8 @@ async fn execute<T>(mut command: Command, token: &CancellationToken, started: im
     let mut pumps = Vec::new();
     if let Some(out) = child.stdout.take() { pumps.push(tokio::spawn(pump(out, capture.clone()))); }
     if let Some(err) = child.stderr.take() { pumps.push(tokio::spawn(pump(err, capture.clone()))); }
+    // 턴 취소로 이 future가 버려지면 자손까지 끝낸다. 자식을 거두기 전이라 프로세스 그룹 ID가 재사용되지 않는다.
+    let mut armed = KillOnDrop(Some(&tree));
     let end = tokio::select! {
         status = child.wait() => match status {
             Ok(status) => status.code().map_or_else(|| End::Failed("신호로 종료".into()), End::Exited),
@@ -168,6 +176,7 @@ async fn execute<T>(mut command: Command, token: &CancellationToken, started: im
         () = tokio::time::sleep(TIMEOUT) => End::Failed("시간 초과(120초)".into()),
         () = token.cancelled() => End::Failed("취소됨".into()),
     };
+    armed.0 = None;
     if !matches!(end, End::Exited(_)) {
         tree.kill();
         let _ = child.wait().await;

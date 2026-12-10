@@ -1022,8 +1022,13 @@ describe("에이전트 명령", () => {
     await click("모두 거부");
     expect(onDecideAll).toHaveBeenCalledWith(expect.any(Number), "1", ["2", "3"], false);
     expect(states()).toEqual(["실행 예정", "거부 예정", "거부 예정"]);
+    const event = props.onSendChat.mock.calls[0][1];
+    await act(async () => { event({ ...pending, count: 3, status: "running" }); event({ ...pending, callId: "3", index: 2, count: 3, status: "queued" }); });
     await act(async () => { end.resolve({ kind: "error", message: "대화 요청이 취소되었습니다" }); });
-    expect(states()).toEqual(["중단됨", "중단됨", "중단됨"]);
+    // 실행 중 카드는 턴이 끝나도 백엔드 상태를 그대로 보이고, 실행 전 카드만 중단됨이 된다.
+    expect(states()).toEqual(["실행 중", "중단됨", "중단됨"]);
+    await act(async () => { event({ ...pending, count: 3, status: "unconfirmed" }); });
+    expect(states()).toEqual(["종료 미확인", "중단됨", "중단됨"]);
     expect(items.every((item) => !item.querySelector("button"))).toBe(true);
   });
 

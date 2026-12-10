@@ -32,6 +32,8 @@ struct Fake {
     all: Option<bool>,
     /// 참이면 정해지지 않은 항목의 결정을 끝까지 기다린다.
     hold: bool,
+    /// 참이면 명령 실행이 끝나지 않는다.
+    stuck: bool,
     /// 앱과 같은 결정 칸이다. `answers`는 묶음을 열 때 미리 누른 결정이다.
     pending: Mutex<Option<Pending>>,
     runs: Mutex<Vec<String>>,
@@ -77,6 +79,7 @@ impl Host for Fake {
     }
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome {
         self.runs.lock().unwrap().push(command.into());
+        if self.stuck { std::future::pending::<()>().await; }
         if self.real { return tools::run_target(std::env::temp_dir(), target, command, cwd, token).await; }
         Outcome { end: End::Exited(if command.starts_with("fail") { 1 } else { 0 }), output: format!("{command} 출력") }
     }
@@ -249,6 +252,15 @@ fn a_cancelled_or_finished_turn_clears_the_decision_slot_and_late_decisions_fail
     assert!(dropped.is_err());
     assert!(host.pending.lock().unwrap().is_none() && host.runs.lock().unwrap().is_empty());
     assert_eq!(host.closed.load(Ordering::SeqCst), 1);
+
+    // 실행 중에 턴이 버려지면 로컬 카드는 중단됨으로 끝나고, 뒤 항목은 대기 그대로다(프런트가 중단됨으로 바꾼다).
+    let host = Fake { auto: true, stuck: true, ..Fake::default() };
+    let events = Mutex::new(Vec::new());
+    let emit = |e| { events.lock().unwrap().push(e); Ok(()) };
+    let dropped = run(async { tokio::time::timeout(std::time::Duration::from_millis(50),
+        tool_results(&parts, None, 128_000, &mut 0, &host, &CancellationToken::new(), &emit)).await });
+    assert!(dropped.is_err());
+    assert_eq!(statuses(&events.into_inner().unwrap()), [("1".into(), "queued"), ("2".into(), "queued"), ("1".into(), "running"), ("1".into(), "cancelled")]);
 
     // 기다리던 쪽이 사라진 결정은 받지 않는다.
     let mut pending = Pending::new("1".into(), vec!["1".into(), "2".into()]);
