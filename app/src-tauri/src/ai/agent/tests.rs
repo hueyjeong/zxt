@@ -56,6 +56,8 @@ struct Fake {
     /// 확인된 프롬프트 줄과, 있으면 대상 탭 화면의 마지막 줄이다(없으면 `user@host:~$`).
     prompt: Mutex<Option<String>>,
     line: Mutex<Option<&'static str>>,
+    /// 있으면 마지막 줄을 읽을 때마다 앞에서 하나씩 꺼낸다.
+    lines: Mutex<std::collections::VecDeque<&'static str>>,
 }
 
 impl Host for Fake {
@@ -130,6 +132,7 @@ impl Host for Fake {
     }
     fn main(&self) -> Option<tools::Main> { self.terminal.map(|_| tools::Main { name: "터미널 1".into(), kind: "local".into() }) }
     async fn last_line(&self, _: &str, _: &CancellationToken) -> Result<String> {
+        if let Some(line) = self.lines.lock().unwrap().pop_front() { return Ok(line.into()); }
         if self.no_screen { Err("터미널 화면 응답 없음".into()) } else { Ok(self.line.lock().unwrap().unwrap_or("user@host:~$").into()) }
     }
     fn confirm_prompt(&self, _: &str, line: String) { *self.prompt.lock().unwrap() = Some(line); }
@@ -137,7 +140,9 @@ impl Host for Fake {
         self.runs.lock().unwrap().push(command.into());
         let shell = self.terminal.unwrap();
         let _ = started.send(crate::terminal::ai_run::typed(command, shell, "n1"));
-        let end = if shell == crate::terminal::ai_run::TerminalShell::None { End::NoCode } else { End::Exited(0) };
+        // 셸 `기타`는 실제처럼 끝을 확인하지 못한 채로 남아, 그 탭의 다음 AI 입력은 실패한다.
+        let end = if shell != crate::terminal::ai_run::TerminalShell::None { End::Exited(0) }
+            else if self.runs.lock().unwrap().len() > 1 { End::Failed("이전 AI 명령의 종료를 확인하지 못함".into()) } else { End::NoCode };
         Outcome { end, output: format!("{command} 출력") }
     }
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome {
@@ -852,11 +857,12 @@ fn w11b_main_runs_skip_after_a_shell_change_continue_without_exit_codes_and_ask_
     assert_eq!(texts, ["실행 안 함(대상 설정 변경)"]);
     assert!(host.runs.lock().unwrap().is_empty());
     assert!(matches!(events.last(), Some(Event::Command { status: "skipped", .. })));
-    // 셸 `기타`는 종료 코드 없이 끝나도 묶음의 다음 명령을 잇는다.
+    // 셸 `기타`는 종료 코드 없이 끝나고, 끝을 알 수 없어 한 응답에서 첫 명령만 입력한다.
     let host = Fake { terminal: Some(TerminalShell::None), allow: true, ..Default::default() };
     let (texts, events) = results(&host, &[in_terminal("ls"), call("run_in_terminal", "2", json!({"command": "pwd"}))], None, 100_000);
-    assert_eq!(texts, ["종료 코드 없음\nls 출력", "종료 코드 없음\npwd 출력"]);
-    assert!(events.iter().filter(|event| matches!(event, Event::Command { status: "exited", code: None, .. })).count() == 2);
+    assert_eq!(texts, ["종료 코드 없음\nls 출력", "실행 안 함(셸 기타 탭은 한 번에 한 명령)"]);
+    assert!(events.iter().any(|event| matches!(event, Event::Command { status: "exited", code: None, .. })));
+    assert_eq!(*host.runs.lock().unwrap(), ["ls"]);
     // 대상 탭 화면을 읽지 못하면 카드의 마지막 줄은 null이고, 첫 명령이 아니어도 묻는다.
     let host = Fake { terminal: Some(TerminalShell::Posix), no_screen: true, allow: true, ..Default::default() };
     *host.prompt.lock().unwrap() = Some("user@host:~$".into());
@@ -884,9 +890,35 @@ fn w11b_main_auto_runs_only_at_the_confirmed_prompt_and_never_with_cmd_specials(
     }
     // 승인해 종료 표지로 끝난 뒤의 마지막 줄이 새 확인된 줄이다.
     assert_eq!(host.prompt.lock().unwrap().as_deref(), Some("root@host:~#"));
-    // 판정한 셸과 실제 셸이 다를 수 있어 `&`·`^`·`%`가 있으면 확인된 줄에서도 묻는다.
+    // 판정한 셸과 실제 셸이 다를 수 있어 `&`·`^`·`%`·`<`·`>`가 있으면 확인된 줄에서도 묻는다. cmd.exe의 `|`는 오른쪽이 실행되지 않아 자동이다.
     let host = Fake { terminal: Some(TerminalShell::PowerShell), rules: Some(modes("readAuto")), allow: true, ..Default::default() };
     *host.prompt.lock().unwrap() = Some("user@host:~$".into());
     assert_eq!(verdicts(results(&host, &[in_terminal("Get-Process")], None, 100_000).1), Some("auto"));
     assert_eq!(verdicts(results(&host, &[in_terminal("Select-String 'x&calc&' a.txt")], None, 100_000).1), Some("ask"));
+    assert_eq!(verdicts(results(&host, &[in_terminal("Select-String 'x>out.txt y' a.txt")], None, 100_000).1), Some("ask"));
+    assert_eq!(verdicts(results(&host, &[in_terminal("Select-String 'a|b' a.txt")], None, 100_000).1), Some("auto"));
+    // 입력 중인 줄 표시는 확인된 프롬프트로 기록하지 않는다.
+    let host = Fake { terminal: Some(TerminalShell::Posix), rules: Some(modes("readAuto")), allow: true, ..Default::default() };
+    *host.line.lock().unwrap() = Some(super::TYPED_LINE);
+    results(&host, &[in_terminal("ls")], None, 100_000);
+    assert_eq!(*host.prompt.lock().unwrap(), None);
+}
+
+#[test]
+fn w11b_prompt_is_recorded_only_once_stable_and_each_item_rereads_the_last_line() {
+    use crate::terminal::ai_run::TerminalShell;
+    const P: &str = "user@host:~$";
+    let verdict = |events: &[Event], id: &str| events.iter().filter_map(|event| match event {
+        Event::Command { call_id, verdict, .. } if call_id == id => Some(*verdict), _ => None }).last();
+    // 종료 직후 프롬프트가 그려지기 전의 줄은 기록하지 않고, 연속 두 번 같은 줄을 기록한다.
+    let host = Fake { terminal: Some(TerminalShell::Posix), rules: Some(modes("readAuto")), allow: true, ..Default::default() };
+    host.lines.lock().unwrap().extend([P, P, "출력 끝", P, P]);
+    results(&host, &[in_terminal("ls")], None, 100_000);
+    assert_eq!(host.prompt.lock().unwrap().as_deref(), Some(P));
+    // 묶음 시작 때 읽은 줄이 같아도, 앞 항목 뒤 입력 직전에 다시 읽은 줄이 바뀌면 뒤 항목은 묻는다.
+    let host = Fake { terminal: Some(TerminalShell::Posix), rules: Some(modes("readAuto")), allow: true, ..Default::default() };
+    *host.prompt.lock().unwrap() = Some(P.into());
+    host.lines.lock().unwrap().extend([P, P, P, P, P, "prod$"]);
+    let (_, events) = results(&host, &[in_terminal("ls"), call("run_in_terminal", "2", json!({"command": "pwd"}))], None, 100_000);
+    assert_eq!((verdict(&events, "1"), verdict(&events, "2")), (Some("auto"), Some("ask")));
 }

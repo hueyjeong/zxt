@@ -202,14 +202,14 @@ struct Item {
 }
 
 /// `last_line`이 없으면 대상 탭 화면을 읽지 못한 것이다. `shell`·`session`은 묶음 시작 때의 값이다.
-struct Terminal { prompt: Option<String>, last_line: Option<String>, shell: TerminalShell, session: String, typed: std::sync::Mutex<String> }
+struct Terminal { prompt: Option<String>, last_line: std::sync::Mutex<Option<String>>, shell: TerminalShell, session: String, typed: std::sync::Mutex<String> }
 
 impl Item {
     fn card(&self, status: &'static str, code: Option<i32>, detail: Option<String>, output: Option<String>) -> Event {
         Event::Command {
             call_id: self.call_id.clone(), target: self.target.clone(), cwd: self.cwd.clone(),
             command: self.terminal.as_ref().map_or_else(|| self.command.clone(), |terminal| terminal.typed.lock().unwrap().clone()),
-            last_line: self.terminal.as_ref().map(|terminal| terminal.last_line.clone()),
+            last_line: self.terminal.as_ref().map(|terminal| terminal.last_line.lock().unwrap().clone()),
             status, code, detail, output, title: self.title.clone(), explanation: self.explanation.clone(),
             steps: self.steps.clone(), risk: self.risk, shell_known: self.shell_known,
             batch_id: self.batch_id.clone(), index: self.position, count: self.count, verdict: *self.verdict.lock().unwrap(),
@@ -230,7 +230,8 @@ impl Item {
         match permission::classify(&self.command, self.segments.as_deref(), &permissions, &self.target_id, self.shell, shell_known, true) {
             // 자동 판정은 입력 직전의 마지막 줄이 확인된 프롬프트 줄과 같을 때만 유지한다(첫 명령, 읽지 못한 화면, 바뀐 문맥은 묻는다).
             // 판정한 셸과 실제 셸이 다를 수 있어 cmd.exe·셸 특수 문자 `&`·`^`·`%`가 어디든 있으면 묻는다.
-            Verdict::Allow if terminal.last_line.is_none() || terminal.last_line != terminal.prompt || self.command.contains(['&', '^', '%']) => Verdict::Ask,
+            Verdict::Allow if { let line = terminal.last_line.lock().unwrap(); line.is_none() || *line != terminal.prompt }
+                || self.command.contains(['&', '^', '%', '<', '>']) => Verdict::Ask,
             verdict => verdict,
         }
     }
@@ -287,6 +288,8 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
     let main = host.main();
     let mut items: Vec<Item> = Vec::with_capacity(calls.len());
     let mut refused = Vec::new();
+    // 셸 `기타` 탭은 끝을 알 수 없어 한 응답에서 첫 명령만 입력한다.
+    let mut none_taken = false;
     for (index, args) in calls {
         let position = items.len();
         // 메인 모드의 대상은 지정한 탭 하나다.
@@ -304,14 +307,19 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
             else { None };
         let Described { title, segments, steps, risk, shell, shell_known, remote } = describe(&command, text(args, "title"), found, &permissions);
         let terminal = match found.map(|target| &target.route) {
+            Some(Route::Terminal { shell: TerminalShell::None, .. }) if skip.is_none() && none_taken => {
+                skip = Some("셸 기타 탭은 한 번에 한 명령");
+                None
+            }
             Some(Route::Terminal { .. }) if skip.is_none() && !permission::one_line(&command, shell) => {
                 skip = Some(NOT_ONE_LINE);
                 refused.push(index);
                 None
             }
             Some(Route::Terminal { session, shell: own, prompt, .. }) if skip.is_none() => {
+                none_taken |= *own == TerminalShell::None;
                 let last_line = host.last_line(session, token).await.ok();
-                Some(Terminal { prompt: prompt.clone(), last_line, shell: *own, session: session.clone(), typed: std::sync::Mutex::new(ai_run::typed(&command, *own, NONCE_SHOWN)) })
+                Some(Terminal { prompt: prompt.clone(), last_line: std::sync::Mutex::new(last_line), shell: *own, session: session.clone(), typed: std::sync::Mutex::new(ai_run::typed(&command, *own, NONCE_SHOWN)) })
             }
             _ => None,
         };
@@ -360,6 +368,19 @@ impl<H: Host> Drop for Close<'_, H> {
     fn drop(&mut self) { self.0.close(); }
 }
 
+/// 종료 표지 뒤 프롬프트가 다 그려진 마지막 줄이다. 100ms 간격으로 읽어 연속 두 번 같은 값이면 돌려주고, 1초 안에 안정되지 않으면 없다.
+async fn stable_line(host: &impl Host, session: &str, token: &CancellationToken) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let mut previous = None;
+    loop {
+        let line = host.last_line(session, token).await.ok().filter(|line| !line.is_empty());
+        if line.is_some() && line == previous { return line; }
+        if std::time::Instant::now() >= deadline { return None; }
+        previous = line;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// 항목을 순서대로 결정받아 실행한다. 거부·실패·취소 뒤 항목은 기다리지 않고 끝낸다.
 async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn(Event) -> Result<()>,
     token: &CancellationToken) -> Result<Vec<(usize, String)>> {
@@ -385,6 +406,11 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
             continue;
         }
         // 판정은 결정 시점의 설정으로 다시 한다.
+        // 메인 탭은 항목마다 입력 직전의 마지막 줄을 다시 읽어 판정한다(앞 항목 뒤에 사용자가 다른 문맥으로 들어간 경우).
+        if let Some(terminal) = &item.terminal {
+            let line = host.last_line(&terminal.session, token).await.ok();
+            if std::mem::replace(&mut *terminal.last_line.lock().unwrap(), line.clone()) != line { emit(item.card(if *item.verdict.lock().unwrap() == "auto" { "queued" } else { "pending" }, None, None, None))?; }
+        }
         let verdict = item.judge(&host.permissions().await);
         item.set_verdict(verdict, emit)?;
         let decision = match verdict {
@@ -446,8 +472,10 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
         // 확인된 프롬프트 줄: 종료 표지로 끝난 AI 명령은 끝난 뒤의 마지막 줄, 사용자가 승인해 입력된 명령은 카드에 보인 줄이다.
         if let Some(terminal) = &item.terminal {
             let written = matches!(outcome.end, End::Exited(_) | End::NoCode) || matches!(&outcome.end, End::Failed(detail) if detail == ai_run::TIMED_OUT);
-            let after = if matches!(outcome.end, End::Exited(_)) { host.last_line(&terminal.session, token).await.ok() } else { None };
-            if let Some(line) = after.or_else(|| terminal.last_line.clone().filter(|_| written && verdict == Verdict::Ask)) {
+            let line = if matches!(outcome.end, End::Exited(_)) { stable_line(host, &terminal.session, token).await }
+                else { terminal.last_line.lock().unwrap().clone().filter(|_| written && verdict == Verdict::Ask) };
+            // 입력 중인 줄 표시는 프롬프트가 아니다.
+            if let Some(line) = line.filter(|line| line != super::TYPED_LINE) {
                 host.confirm_prompt(&terminal.session, line);
             }
         }
