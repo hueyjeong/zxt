@@ -2,3 +2,6 @@
 .settings-row > label { flex: 1 1 16rem; }
 .settings-row input[type="checkbox"] { justify-self: start; }
 .settings-invalid { flex-basis: 100%; color: var(--danger); }
+.profile-appearance { display: grid; gap: 8px; margin: 8px 0 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); }
+.profile-appearance legend { padding: 0 4px; color: var(--text-muted); }
+.profile-appearance button { min-height: var(--control-height); }

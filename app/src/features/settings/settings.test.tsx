@@ -91,6 +91,9 @@ it("설정이 바뀌면 열린 터미널의 옵션이 새 값이 되고 세션�
 
     await changed({});
     expect(term.options.fontSize).toBe(14);
+    await changed({ theme: "zxt-light", profiles: { other: { appearance: { fontSize: 20 } } } });
+    expect(term.options.theme?.background).toBe("#f7f9f8");
+    expect(term.options.fontSize).toBe(14);
   } finally {
     await act(async () => { root.unmount(); });
     vi.restoreAllMocks();

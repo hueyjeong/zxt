@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import "./features/ui/tokens.css";
 import App from "./App";
 import { loadSettings } from "./features/settings/settings";
+import { syncAppTheme } from "./features/settings/theme";
 import { TAB_DRAG_TYPE } from "./features/workspace/TabStrip";
 import { suppressDefaultContextMenu } from "./features/ui/contextMenu";
 
@@ -21,7 +22,7 @@ for (const type of ["dragover", "drop"] as const) {
 window.addEventListener("contextmenu", suppressDefaultContextMenu);
 
 // 터미널이 기본 글꼴로 먼저 열렸다가 바뀌지 않도록 설정을 읽은 뒤 그린다.
-void loadSettings().then(() => ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+void loadSettings().then(syncAppTheme).then(() => ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <App />
   </React.StrictMode>,

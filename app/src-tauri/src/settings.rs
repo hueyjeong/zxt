@@ -102,6 +102,49 @@ pub(crate) async fn settings_get(webview: Webview) -> Result<Loaded, String> {
     Ok(loaded)
 }
 
+const THEME_LIMIT: u64 = 1 << 20;
+const THEME_COUNT: usize = 100;
+
+/// `~/.zxt/themes`의 `.json` 파일이다. 읽지 못한 파일은 `text` 대신 `error`가 있다.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct ThemeFile {
+    file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// 이름순으로 최대 100개, 파일마다 1 MiB까지 읽는다. 폴더가 없으면 빈 목록이다.
+pub(crate) fn themes(home: &Path) -> Result<Vec<ThemeFile>, String> {
+    let entries = match fs::read_dir(home.join("themes")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("테마 폴더: {error}")),
+    };
+    let mut files: Vec<_> = entries.filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok().map(|name| (name, entry.path())))
+        .filter(|(name, _)| name.to_ascii_lowercase().ends_with(".json"))
+        .collect();
+    files.sort();
+    files.truncate(THEME_COUNT);
+    Ok(files.into_iter().map(|(file, path)| {
+        let text = fs::metadata(&path).map_err(|error| error.to_string())
+            .and_then(|metadata| if metadata.len() > THEME_LIMIT { Err("1 MiB 초과".into()) } else { Ok(()) })
+            .and_then(|()| fs::read_to_string(&path).map_err(|error| error.to_string()));
+        match text {
+            Ok(text) => ThemeFile { file, text: Some(text), error: None },
+            Err(error) => ThemeFile { file, text: None, error: Some(error) },
+        }
+    }).collect())
+}
+
+#[tauri::command]
+pub(crate) async fn settings_themes() -> Result<Vec<ThemeFile>, String> {
+    themes(&home()?)
+}
+
 #[tauri::command]
 pub(crate) async fn settings_update(webview: Webview, patch: Settings) -> Result<Loaded, String> {
     let loaded = update(&home()?, patch)?;
@@ -177,10 +220,26 @@ mod tests {
     fn settings_commands_are_registered_in_build_and_capabilities() {
         let build = include_str!("../build.rs");
         let capabilities = include_str!("../capabilities/settings.json");
-        for command in ["settings_get", "settings_update"] {
+        for command in ["settings_get", "settings_update", "settings_themes"] {
             assert!(build.contains(&format!("\"{command}\"")), "{command}");
             assert!(capabilities.contains(&format!("\"allow-{}\"", command.replace('_', "-"))), "{command}");
         }
+    }
+
+    #[test]
+    fn themes_list_only_readable_json_files_by_name() {
+        let dir = TestDir::new();
+        assert_eq!(themes(dir.path()).unwrap(), Vec::new());
+        let folder = dir.path().join("themes");
+        fs::create_dir_all(folder.join("nested.json")).unwrap();
+        fs::write(folder.join("b.JSON"), "{}").unwrap();
+        fs::write(folder.join("a.json"), "{\"name\":\"A\"}").unwrap();
+        fs::write(folder.join("note.txt"), "x").unwrap();
+        fs::write(folder.join("big.json"), vec![b' '; (THEME_LIMIT + 1) as usize]).unwrap();
+        let listed = themes(dir.path()).unwrap();
+        assert_eq!(listed.iter().map(|theme| theme.file.as_str()).collect::<Vec<_>>(), ["a.json", "b.JSON", "big.json"]);
+        assert_eq!(listed[0].text.as_deref(), Some("{\"name\":\"A\"}"));
+        assert!(listed[2].text.is_none() && listed[2].error.is_some());
     }
 
     #[test]

@@ -8,7 +8,7 @@ import type { SavedConnections } from "./connectionIpc";
 import type { ConnectionTestDraft, SavedTarget } from "./profiles";
 import { SessionEditor, type SessionEditorProps } from "./SessionEditor";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: () => false }));
 vi.mock("../terminal/TerminalView", () => ({ TerminalView: () => null }));
 vi.mock("../ssm/ssmDiscovery", () => ({
   createSsmDiscovery: () => ({

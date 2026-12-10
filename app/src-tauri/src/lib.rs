@@ -58,7 +58,7 @@ pub fn run() {
         terminal_start, terminal_input, terminal_resize, terminal_ack, terminal_close, terminal_ai_report,
         workspace_window,
         ssm::target_login::ssm_target_relogin, ssm::target_login::ssm_target_relogin_cancel,
-        settings::settings_get, settings::settings_update,
+        settings::settings_get, settings::settings_update, settings::settings_themes,
     ];
     // tokio 리스너라 런타임 안에서 bind한다.
     let mut listener = match tauri::async_runtime::block_on(ai::cli::claim(local_ipc::SERVICE)) {

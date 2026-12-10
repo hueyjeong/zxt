@@ -7,10 +7,10 @@ import { rightClick, type TerminalClipboard } from "./rightClick";
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type { ElevationRequest } from "../elevation/elevation";
 import { SsoLoginAction, ssoExpired, useSsoLogin, type SsoLoginIpc } from "../ssm/ssoLogin";
-import { useTerminalSettings, type TerminalSettings } from "../settings/settings";
 import { IconButton } from "../ui/controls";
 import { connectLocalTerminal, tauriIpc, type LocalTerminal, type LocalTerminalIpc, type TerminalStatus } from "./session";
 import { watchAiRun } from "./aiRun";
+import { useTerminalAppearance, type TerminalAppearance } from "./appearance";
 import "./terminal.css";
 
 export interface TerminalViewProps {
@@ -58,10 +58,10 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     },
   }), []);
   const refresh = useRef<((visible: boolean, ready: boolean, requested: boolean) => void) | null>(null);
-  const appearance = useTerminalSettings();
+  const appearance = useTerminalAppearance(targetId);
   const appearanceRef = useRef(appearance);
   appearanceRef.current = appearance;
-  const applyAppearance = useRef<((next: TerminalSettings) => void) | null>(null);
+  const applyAppearance = useRef<((next: TerminalAppearance) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus>({ kind: "opening" });
   const [aiRunning, setAiRunning] = useState(false);
   const statusListener = useRef(onStatus);
@@ -87,15 +87,6 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     const term = new Terminal({
       allowProposedApi: false,
       ...appearanceRef.current,
-      // ui/tokens.css의 --bg-app·--text·--accent와 같은 색이다.
-      theme: {
-        background: "#0f1417", foreground: "#dbe4e0", cursor: "#5fd1a8", cursorAccent: "#0f1417",
-        selectionBackground: "#2f4a44",
-        black: "#1b2226", red: "#f07a6e", green: "#7fcf8f", yellow: "#e8b85c",
-        blue: "#6cb6ff", magenta: "#c792ea", cyan: "#5fd1c8", white: "#c9d3cf",
-        brightBlack: "#5d6b67", brightRed: "#ff9b90", brightGreen: "#a3e6b0", brightYellow: "#f5d08a",
-        brightBlue: "#94caff", brightMagenta: "#dcb1f5", brightCyan: "#8ce6df", brightWhite: "#f2f6f4",
-      },
     });
     const fit = new FitAddon();
     term.loadAddon(fit);

@@ -27,6 +27,7 @@ import type { SsmTarget } from "../ssm/ssm";
 import { SsoLoginAction, ssoExpired, useSsoLogin } from "../ssm/ssoLogin";
 import { CompatibleStorageTab } from "../storage/CompatibleStorageTab";
 import { StorageTab } from "../storage/StorageTab";
+import { pruneProfileAppearance } from "../terminal/appearance";
 import { TerminalView } from "../terminal/TerminalView";
 import type { TerminalStatus } from "../terminal/session";
 import { TunnelTab } from "../tunnels/TunnelTab";
@@ -514,6 +515,11 @@ export function Workspace() {
     }
     setTreeFocus(value => value + 1);
   }
+
+  // 지워진 대상의 프로필별 모양 설정을 정리한다. 목록을 읽은 경우에만 한다.
+  useEffect(() => {
+    if (profileLoad.kind === "ready" && profileLoad.profiles) pruneProfileAppearance(profileLoad.profiles.targets.map(({ profile }) => profile.id));
+  }, [profileLoad]);
 
   /** 저장 충돌 뒤 목록을 바로 다시 읽어 화면에 반영하고 돌려준다. */
   async function refreshProfiles() {

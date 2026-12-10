@@ -5,6 +5,7 @@ import {
   CURSOR_STYLES, FONT_SIZE, LINE_HEIGHT, installedFonts, terminalOverrides, updateSettings, useDamagedSettings, useSettings, useTerminalSettings,
   validFontSize, validLineHeight, type RawSettings, type TerminalSettings,
 } from "./settings";
+import { appTheme, useThemes } from "./theme";
 
 type PanelProps = { save(patch: RawSettings): void };
 // 뒤 작업은 이 목록에 탭을 한 줄씩 더한다.
@@ -53,6 +54,7 @@ function AppearancePanel({ save }: PanelProps) {
   const raw = useSettings();
   const terminal = useTerminalSettings();
   const overrides = terminalOverrides(raw);
+  const { themes, errors } = useThemes();
   const fonts = useMemo(installedFonts, []);
   const fontListId = useId();
   const [drafts, setDrafts] = useState<Partial<Record<keyof TerminalSettings, string>>>({});
@@ -91,6 +93,14 @@ function AppearancePanel({ save }: PanelProps) {
   const badLine = !validLineHeight(Number(lineText));
 
   return <>
+    <h3>테마</h3>
+    <div className="settings-row">
+      <label>테마<select className="ui-field" value={appTheme(raw, themes).id} onChange={e => save({ theme: e.target.value })}>
+        {themes.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+      </select></label>
+      <button type="button" aria-label="테마 기본값" disabled={!("theme" in raw)} onClick={() => save({ theme: null })}>기본값</button>
+    </div>
+    {errors.map(error => <p role="alert" key={error}>테마 파일 오류: {error}</p>)}
     <h3>터미널</h3>
     {row("fontFamily", "폰트", <>
       <input className="ui-field" list={fontListId} {...typed("fontFamily")} />
