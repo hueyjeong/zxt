@@ -68,7 +68,7 @@ mod loopback {
                 Route::SshDynamic { .. } => SshServerPolicy::DestinationRestrictedSocks,
                 _ => unreachable!(),
             };
-            tunnels.begin_ssh(owner.clone(), self.directory.path(), route.clone(), &route, &self.ssh, policy).unwrap()
+            tunnels.begin_ssh(owner.clone(), self.directory.path(), route.clone(), &route, &self.ssh, policy, None).unwrap()
         }
     }
 
@@ -212,13 +212,13 @@ mod loopback {
             let policy = SshServerPolicy::FixedLocal;
             let proposed = local(listener, 9);
             let different = local(listener, 10);
-            assert!(tunnels.begin_ssh(owner.clone(), fixture.directory.path(), proposed.clone(), &different, &fixture.ssh, policy).is_err());
+            assert!(tunnels.begin_ssh(owner.clone(), fixture.directory.path(), proposed.clone(), &different, &fixture.ssh, policy, None).is_err());
             let mut changed = serde_json::to_value(&fixture.ssh.1).unwrap();
             changed["port"] = json!(1);
             let changed = (fixture.ssh.0, serde_json::from_value(changed).unwrap());
-            assert!(tunnels.begin_ssh(owner.clone(), fixture.directory.path(), proposed.clone(), &proposed, &changed, policy).is_err());
+            assert!(tunnels.begin_ssh(owner.clone(), fixture.directory.path(), proposed.clone(), &proposed, &changed, policy, None).is_err());
             let stale = (std::num::NonZeroU64::new(2).unwrap(), serde_json::from_value(serde_json::to_value(&fixture.ssh.1).unwrap()).unwrap());
-            assert!(tunnels.begin_ssh(owner.clone(), fixture.directory.path(), proposed.clone(), &proposed, &stale, policy).is_err());
+            assert!(tunnels.begin_ssh(owner.clone(), fixture.directory.path(), proposed.clone(), &proposed, &stale, policy, None).is_err());
             let route = if remote_side { remote(listener, 9) } else { local(listener, 9) };
             let start = fixture.start(&mut tunnels, &owner, route);
             let (id, result) = start.spawn();

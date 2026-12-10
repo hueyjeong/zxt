@@ -155,7 +155,7 @@ export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDe
       {tunnels.map(tunnel => {
         const desktop = !closing && !statusError && tunnel.state === "ready" ? tunnel.desktop : undefined;
         return <li key={tunnel.id}>
-          <strong>{tunnel.route}</strong> <span role="status">{states[tunnel.state]}</span>
+          <strong>{tunnel.route}</strong> <span role="status">{tunnel.state === "starting" && tunnel.ssm ? "SSM 전달 준비 중" : states[tunnel.state]}</span>
           <div>{tunnel.endpoint} · 소유 탭: {tunnel.owners.join(", ")}</div>
           {tunnel.error && <div role="alert">{tunnel.error}</div>}
           {tunnel.state === "failed" && ssoExpired(tunnel.error) && requests.current.has(tunnel.id) &&

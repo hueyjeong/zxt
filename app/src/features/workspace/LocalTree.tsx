@@ -75,7 +75,7 @@ export function LocalTree({
     edit: onEdit ? () => onEdit(target.id) : undefined,
     duplicate: onDuplicate ? () => onDuplicate(target.id) : undefined,
     remove: onDelete ? () => onDelete(target.id) : undefined,
-    openTunnel: target.defaultMethod === "ssm" || (target.defaultMethod === "ssh" && target.ssh.transport.kind === "direct")
+    openTunnel: target.defaultMethod === "ssm" || target.defaultMethod === "ssh"
       ? () => onOpenTunnel(target.id, target.displayName, target.defaultMethod) : undefined,
     openStorage: target.defaultMethod === "ssm" && onOpenStorage ? () => onOpenStorage(target.id, target.displayName) : undefined,
     elevate: onElevate && target.defaultMethod === "ssh" ? () => onElevate(target) : undefined,

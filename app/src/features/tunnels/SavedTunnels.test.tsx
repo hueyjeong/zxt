@@ -27,6 +27,9 @@ const ssh = (id: string, displayName: string, auth: Extract<SavedTarget, { defau
 const targets: SavedTarget[] = [
   ssh("pw", "비밀번호 서버", { kind: "savedPassword" }),
   ssh("manual", "직접 입력 서버", { kind: "manualPassword" }),
+  { ...ssh("over-ssm", "SSM 경유 서버", { kind: "agent", publicKeyPath: "/keys/client.pub" }), ssh: {
+    host: "dev.example.test", port: 22, account: "deploy", auth: { kind: "agent", publicKeyPath: "/keys/client.pub" },
+    transport: { kind: "ssm", profile: "sso", region: "ap-northeast-2", instanceId: "i-0123456789abcdef0" } } } as SavedTarget,
   { id: "node", displayName: "SSM 노드", defaultMethod: "ssm", ssm: { profile: "sso", region: "ap-northeast-2", instanceId: "i-0123456789abcdef0" } },
   { id: "local", displayName: "내 셸", defaultMethod: "local", local: { shell: "bash", startDirectory: "/" } },
 ];
@@ -83,8 +86,8 @@ it("필수 입력을 채워야 저장하고 승인 창에서 취소하면 폼을
   expect(button("터널 추가").disabled).toBe(true);
   expect([...host.querySelectorAll("form label")].map(label => label.querySelector("select") ? label.firstChild?.textContent : label.textContent))
     .toEqual(["접속 정보", "IP", "원격 포트", "로컬 포트", "자동 시작"]);
-  // 직접 입력 비밀번호 SSH와 로컬 대상은 고를 수 없다.
-  expect([...field("접속 정보").options].map(option => option.value)).toEqual(["pw", "node"]);
+  // 직접 입력 비밀번호 SSH와 로컬 대상은 고를 수 없다. SSM 경유 SSH는 고를 수 있다.
+  expect([...field("접속 정보").options].map(option => option.value)).toEqual(["pw", "over-ssm", "node"]);
   const save = [...host.querySelectorAll<HTMLButtonElement>("form button")].find(item => item.textContent === "저장")!;
   expect(save.disabled).toBe(true);
   await type(field("IP"), "10.0.0.5");

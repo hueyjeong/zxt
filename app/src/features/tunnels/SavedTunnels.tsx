@@ -12,9 +12,9 @@ const STATE: Record<Exclude<SavedTunnel["state"], "failed">, string> = {
   stopped: "꺼짐", starting: "시작 중", ready: "수신 준비됨", approval: "승인 필요", missing: "대상 없음",
 };
 
-/** 저장 터널을 만들 수 있는 대상이다. 직접 SSH(Agent·키 파일·저장 비밀번호)와 SSM 대상만 고른다. */
+/** 저장 터널을 만들 수 있는 대상이다. SSH(Agent·키 파일·저장 비밀번호, 직접 또는 SSM 경유)와 SSM 대상만 고른다. */
 function tunnelTarget(target: SavedTarget) {
-  return target.defaultMethod === "ssm" || (target.defaultMethod === "ssh" && target.ssh.transport.kind === "direct" &&
+  return target.defaultMethod === "ssm" || (target.defaultMethod === "ssh" &&
     (target.ssh.auth.kind === "agent" || target.ssh.auth.kind === "keyFile" || target.ssh.auth.kind === "savedPassword"));
 }
 

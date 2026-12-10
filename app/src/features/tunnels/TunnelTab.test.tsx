@@ -93,6 +93,8 @@ it.each([
   invoke.mockResolvedValueOnce([]).mockResolvedValueOnce("9");
   await act(async () => root.render(<TunnelTab {...props} method="ssm" />));
   expect(host.querySelector('select:not([name])')).toBeNull();
+  // 순수 SSM은 -L만 지원한다.
+  expect(host.textContent).not.toMatch(/-R|-D|SOCKS/);
   expect(host.textContent).not.toContain("Windows에서 -R");
   const field = (name: string) => host.querySelector<HTMLInputElement | HTMLSelectElement>(`[name="${name}"]`);
   const [listen, address, port, protocol] = ["listen", "host", "port", "protocol"].map(field);
@@ -275,4 +277,10 @@ it.each(["로그인 뒤", "로그인 중"] as const)("%s 탭이 닫히면 같은
   }
   await act(async () => { shared(); });
   expect(invoke.mock.calls.filter(([command]) => command === "tunnel_start")).toHaveLength(1);
+});
+
+it("shows SSM forward preparation while an SSM-backed tunnel starts", async () => {
+  invoke.mockResolvedValueOnce([{ ...tunnel, state: "starting", ssm: true }]);
+  await act(async () => root.render(<TunnelTab {...props} />));
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("SSM 전달 준비 중");
 });

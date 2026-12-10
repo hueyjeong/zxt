@@ -35,6 +35,8 @@ fn main() {
             println!("Unexpected banner from another program");
             thread::sleep(Duration::from_secs(60));
         }
+        // 출력 없이 멈춘다. 플러그인 출력 단계의 시간 초과를 만든다.
+        "silent" => thread::sleep(Duration::from_secs(60)),
         // 출력 없이 끝난다. StartSession 응답 여부를 알 수 없는 종료다.
         "exit" => exit(1),
         _ => exit(2),

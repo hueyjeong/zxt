@@ -182,8 +182,9 @@ fn ownership_uses_only_complete_exact_service_matches() {
             assert_eq!(result.err(), Some(Unconfirmed), "{label}");
         }
     }
+    // 권한 거부만 따로 알린다. 터널 준비 확인이 IAM 거부를 표시한다.
+    assert_eq!(request.find_session(Err(CliError::AccessDenied)).err(), Some(VerificationError::AccessDenied));
     for error in [
-        CliError::AccessDenied,
         CliError::Cancelled,
         CliError::TimedOut,
     ] {
@@ -192,7 +193,7 @@ fn ownership_uses_only_complete_exact_service_matches() {
     let mut denied = capture(serde_json::to_vec(&json!({"Sessions":[session()]})).unwrap());
     denied.exit_code = Some(254);
     denied.stderr = b"An error occurred (AccessDeniedException) when calling the DescribeSessions operation: denied".to_vec();
-    assert_eq!(request.find_session(Ok(denied)).err(), Some(Unconfirmed));
+    assert_eq!(request.find_session(Ok(denied)).err(), Some(VerificationError::AccessDenied));
     assert_eq!(
         request.find_session(Ok(capture(b"{...".to_vec()))).err(),
         Some(Unconfirmed)

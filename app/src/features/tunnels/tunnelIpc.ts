@@ -23,6 +23,7 @@ export type TunnelStatus = Readonly<{
   state: "starting" | "ready" | "failed" | "disconnected";
   error: string | null;
   desktop?: Readonly<Pick<DesktopTunnelSource, "targetId" | "destination"> & { protocol: "rdp" | "vnc" }>;
+  ssm?: boolean;
 }>;
 
 export type SavedTunnelDraft = Readonly<{

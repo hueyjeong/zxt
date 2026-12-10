@@ -45,6 +45,8 @@ it("직접 SSH의 Agent와 키 파일에만 네이티브 nano 연동 승인을 �
     }
     showMenu("키 서버");
     expect(menuItem("nano 연동으로 열기")).toBeDefined();
+    showMenu("SSM 경유 서버");
+    expect(menuItem("터널 열기")).toBeDefined();
 
     act(() => { row("Agent 서버").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
     act(() => { row("Agent 서버").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });

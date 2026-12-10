@@ -1072,3 +1072,197 @@ fn saved_tunnel_commands_are_registered_in_build_capabilities_and_dispatch() {
         "remotePort": 1, "localPort": 2, "autoStart": false, "direction": "remote"}})).is_err());
     assert!(serde_json::from_value::<NoArgs>(json!({})).is_ok());
 }
+/// SSH-over-SSM 시험의 가짜 전달 상태다. 시험마다 다른 번호를 쓴다.
+struct Gate { opened: AtomicUsize, waiting: AtomicUsize, closed: AtomicUsize, block: std::sync::atomic::AtomicBool }
+
+#[allow(clippy::declare_interior_mutable_const)]
+const GATE: Gate = Gate { opened: AtomicUsize::new(0), waiting: AtomicUsize::new(0), closed: AtomicUsize::new(0),
+    block: std::sync::atomic::AtomicBool::new(false) };
+static GATES: [Gate; 5] = [GATE; 5];
+
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+struct FakeForward(usize);
+
+impl Transport for FakeForward {
+    fn observe(&mut self) -> Observation { Observation::Listening }
+    fn close(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+impl Drop for FakeForward {
+    fn drop(&mut self) { GATES[self.0].closed.fetch_add(1, SeqCst); }
+}
+
+/// 막힌 가짜 전달은 취소될 때까지 기다린 뒤 전달을 돌려준다. 버려진 전달은 닫힌 것으로 센다.
+fn fake_open<const N: usize>(_: &crate::connections::profile::Ssm, port: u16, cancel: &CancellationToken)
+    -> Result<(u16, FakeForward), String>
+{
+    assert_eq!(port, 2222);
+    let gate = &GATES[N];
+    gate.opened.fetch_add(1, SeqCst);
+    if gate.block.load(SeqCst) {
+        gate.waiting.fetch_add(1, SeqCst);
+        while !cancel.is_cancelled() { thread::sleep(Duration::from_millis(5)); }
+        gate.waiting.fetch_sub(1, SeqCst);
+    }
+    Ok((40022, FakeForward(N)))
+}
+
+fn forwarded_scan(_: &Path, host: &str, port: u16, _: &CancellationToken) -> Result<String, String> {
+    assert_eq!((host, port), ("127.0.0.1", 40022));
+    Ok(format!("[{host}]:{port} {PINNED_KEY}"))
+}
+
+fn fake_prepare<const N: usize>(config: &Path, id: &str, ssh: &Ssh, cancel: &CancellationToken, trust: Option<&Confirm>)
+    -> Result<DirectLaunch, String>
+{
+    let endpoint = crate::ssh::Endpoint::new(&ssh.host, ssh.port).map_err(|error| format!("{error:?}"))?;
+    terminal::prepare_saved_with(config, id, ssh, &endpoint, cancel, trust, forwarded_scan, fake_open::<N>)
+}
+
+/// 키 파일 인증의 SSH-over-SSM 대상을 저장한다. `pinned`면 서버 키를 고정한다.
+fn ssm_ssh_target(directory: &Path, pinned: bool) -> serde_json::Value {
+    let mut profile = crate::connections::tests::ssh_draft(directory);
+    profile["target"]["ssh"]["auth"] = json!({"kind":"keyFile", "privateKeyPath": directory.join("client")});
+    profile["target"]["ssh"].as_object_mut().unwrap().remove("hostKeyFingerprint");
+    profile["target"]["ssh"]["transport"] = json!({"kind":"ssm", "profile":"dev-sso", "region":"ap-northeast-2", "instanceId":"i-0123456789abcdef0"});
+    save_draft(directory, profile.clone());
+    use crate::ssh::{ApprovedHost, Endpoint, TRUST_DIRECTORY, TrustStore};
+    let store = TrustStore::create(&directory.join(TRUST_DIRECTORY)).unwrap();
+    if pinned {
+        let endpoint = Endpoint::new("dev.example.test", 2222).unwrap();
+        store.register(&ApprovedHost::confirm(&endpoint, &endpoint, PINNED_SHA).unwrap(), PINNED_KEY).unwrap();
+    }
+    profile
+}
+
+fn ssm_ssh_tabs<const N: usize>(directory: &Path) -> (TunnelTabs, String) {
+    let tabs = TunnelTabs::default();
+    tabs.0.lock().unwrap().forward = SshForward(fake_prepare::<N>);
+    let handle = tabs.open(0, directory, "ssh-server".into(), "SSM SSH 탭".into()).unwrap();
+    (tabs, handle)
+}
+
+fn local(listen: u16) -> PortRequest {
+    PortRequest::Local { listen, host: "127.0.0.1".into(), port: 5432, protocol: None }
+}
+
+fn until(done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "기한 안에 상태가 바뀌지 않았습니다");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn ssh_over_ssm_plan_connects_to_the_forward_port() {
+    let dir = tempfile::tempdir().unwrap();
+    ssm_ssh_target(dir.path(), true);
+    let ssh = with_saved_ssh(dir.path(), "ssh-server", |saved| saved.unwrap().1).unwrap();
+    let (_, plan) = fake_prepare::<0>(dir.path(), "ssh-server", &ssh, &CancellationToken::new(), None).unwrap().into_parts();
+    let config = std::fs::read_to_string(plan.config_path_for_test()).unwrap();
+    assert!(config.contains("HostName 127.0.0.1\nPort 40022\n"), "{config}");
+    drop(plan);
+    assert_eq!(GATES[0].closed.load(SeqCst), 1);
+}
+
+#[test]
+fn ssh_over_ssm_first_connect_trusts_through_the_forward_and_reuses_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    ssm_ssh_target(directory, false);
+    let (tabs, handle) = ssm_ssh_tabs::<1>(directory);
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let trust: Confirm = { let prompts = prompts.clone(); Arc::new(move |_, _: &CancellationToken| { prompts.fetch_add(1, SeqCst); Ok(true) }) };
+    let id = tabs.start_trusting(0, directory, &handle, local(15433), Some(&trust), |description| {
+        assert!(description.contains("전송: SSM · dev-sso · ap-northeast-2 · i-0123456789abcdef0"), "{description}");
+        assert!(description.contains(PINNED_SHA), "{description}");
+        assert!(tabs.document(0).unwrap().approving);
+        Ok(true)
+    }).unwrap().unwrap();
+    // 승인 전에 연 전달을 시작에 그대로 쓴다.
+    assert_eq!((GATES[1].opened.load(SeqCst), prompts.load(SeqCst)), (1, 1));
+    assert!(tabs.document(0).unwrap().tabs[&handle].ids.contains(&TunnelId(id.parse().unwrap())));
+    tabs.close(0, &handle).unwrap();
+    assert_eq!(GATES[1].closed.load(SeqCst), 1);
+}
+
+#[test]
+fn ssh_over_ssm_declined_trust_approval_or_changed_target_closes_the_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    let profile = ssm_ssh_target(directory, false);
+    let (tabs, handle) = ssm_ssh_tabs::<2>(directory);
+    let gate = &GATES[2];
+    let refuse: Confirm = Arc::new(|_, _: &CancellationToken| Ok(false));
+    let result = tabs.start_trusting(0, directory, &handle, local(15434), Some(&refuse), |_| panic!("승인 창을 열었습니다"));
+    assert_eq!(result.unwrap_err(), crate::ssh::host_trust::DECLINED);
+    assert_eq!((gate.opened.load(SeqCst), gate.closed.load(SeqCst)), (1, 1));
+    // 확인 창을 띄울 수 없는 시작은 핀이 없으면 전달을 열지 않는다.
+    assert_eq!(tabs.start(0, directory, &handle, local(15434), |_| panic!("승인 창을 열었습니다")).unwrap_err(), "호스트 키 확인 필요");
+    assert_eq!(gate.opened.load(SeqCst), 1);
+    let accept: Confirm = Arc::new(|_, _: &CancellationToken| Ok(true));
+    assert_eq!(tabs.start_trusting(0, directory, &handle, local(15434), Some(&accept), |_| Ok(false)).unwrap(), None);
+    // 첫 연결 확인 뒤 터널 승인을 거부하면 연 전달을 닫는다.
+    assert_eq!((gate.opened.load(SeqCst), gate.closed.load(SeqCst)), (2, 2));
+    // 핀이 생긴 뒤에는 승인 전에 전달을 열지 않고, 승인 창이 떠 있는 동안 대상이 바뀌면 시작하지 않는다.
+    let mut changed = profile.clone();
+    changed["targetRevision"] = json!(1);
+    let result = tabs.start(0, directory, &handle, local(15434), |_| { save_draft(directory, changed); Ok(true) });
+    assert_eq!(result.unwrap_err(), "승인된 SSH 접속 설정이 변경되었습니다");
+    assert_eq!(gate.opened.load(SeqCst), 2);
+    let doc = tabs.document(0).unwrap();
+    assert!(!doc.approving && doc.entries.is_empty() && doc.tunnels.entries.is_empty());
+}
+
+#[test]
+fn pinned_ssh_over_ssm_returns_starting_and_prepares_outside_the_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    ssm_ssh_target(directory, true);
+    let (tabs, handle) = ssm_ssh_tabs::<3>(directory);
+    let gate = &GATES[3];
+    gate.block.store(true, SeqCst);
+    tabs.start(0, directory, &handle, local(15435), |_| Ok(true)).unwrap().unwrap();
+    until(|| gate.waiting.load(SeqCst) == 1);
+    // 전달을 기다리는 동안 문서 잠금과 연결 파일 잠금을 얻을 수 있고, 승인 대기 상태가 아니다.
+    assert!(!tabs.document(0).unwrap().approving);
+    assert!(with_saved_ssh(directory, "ssh-server", |saved| saved.is_some()).unwrap());
+    assert_eq!(tabs.snapshot(0, &handle).unwrap()[0].state, "starting");
+    // 준비 중에 닫으면 대기를 끊고 늦게 받은 전달을 닫는다.
+    tabs.close(0, &handle).unwrap();
+    until(|| gate.closed.load(SeqCst) == 1);
+    assert_eq!(gate.waiting.load(SeqCst), 0);
+    assert!(tabs.document(0).unwrap().tunnels.entries.is_empty());
+}
+
+#[test]
+fn saved_ssh_over_ssm_tunnels_prepare_concurrently_and_keep_a_running_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    ssm_ssh_target(directory, true);
+    let tabs = TunnelTabs::default();
+    tabs.0.lock().unwrap().forward = SshForward(fake_prepare::<4>);
+    let gate = &GATES[4];
+    gate.block.store(true, SeqCst);
+    let mut ids = Vec::new();
+    for local_port in [15436, 15437] {
+        let draft = SavedDraft { local_port, ..saved_draft("ssh-server", "127.0.0.1") };
+        ids.push(tabs.save_saved(0, directory, draft, None, |description| {
+            assert!(description.contains(PINNED_SHA), "{description}");
+            Ok(true)
+        }).unwrap().unwrap().id);
+    }
+    // 핀이 있으면 저장 승인 설명에 전달을 열지 않는다.
+    assert_eq!(gate.opened.load(SeqCst), 0);
+    tabs.autostart(0, directory).unwrap();
+    until(|| gate.waiting.load(SeqCst) == 2);
+    for id in &ids {
+        assert_eq!(saved_state(&tabs, 0, directory, id), ("starting", None));
+    }
+    tabs.start_saved_id(0, directory, &ids[0]).unwrap();
+    assert_eq!(gate.opened.load(SeqCst), 2);
+    tabs.navigate(false);
+    until(|| gate.closed.load(SeqCst) == 2);
+}

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     connections::profile::Ssm,
-    ssm::{AwsCli, CliError, ForwardGuard, ForwardPermit, Scope, SessionDocument, SessionLookup, StartRequest, valid_session_id},
+    ssm::{AwsCli, CliError, ForwardGuard, ForwardPermit, Scope, SessionDocument, SessionLookup, StartRequest, VerificationError, VerifiedSession, valid_session_id},
     terminal::remote::start_error,
 };
 
@@ -118,6 +118,19 @@ struct RemoteSession {
     request: Mutex<StartRequest>,
 }
 
+/// 세션 조회 한 번의 판정이다. `None`이면 다시 조회한다. 권한 거부는 기다려도 바뀌지 않아 바로 끝낸다.
+fn verified(found: Result<VerifiedSession, VerificationError>, expected: &str) -> Option<Result<String, String>> {
+    match found {
+        Ok(session) if session.session_id() != expected => Some(Err(OWNERSHIP.into())),
+        Ok(session) if session.is_connected() => Some(Ok(session.session_id().into())),
+        Ok(session) if session.is_terminated() => Some(Err("SSM 세션이 종료되었습니다".into())),
+        Err(VerificationError::AccessDenied) => Some(Err(DESCRIBE_DENIED.into())),
+        _ => None,
+    }
+}
+
+const DESCRIBE_DENIED: &str = "IAM 권한 거부: ssm:DescribeSessions";
+
 impl RemoteSession {
     // 요청별 Reason·Owner·Target이 일치하는 단일 세션의 ID만 소유권 근거로 받는다.
     fn verify(&self, expected: &str, cancel: &CancellationToken) -> Result<String, String> {
@@ -127,11 +140,9 @@ impl RemoteSession {
             let found = tauri::async_runtime::block_on(
                 self.cli.verify_session(&request, &self.scope, SessionLookup::Active, cancel));
             drop(request);
-            match found {
-                Ok(session) if session.session_id() != expected => return Err(OWNERSHIP.into()),
-                Ok(session) if session.is_connected() => return Ok(session.session_id().into()),
-                Ok(session) if session.is_terminated() => return Err("SSM 세션이 종료되었습니다".into()),
-                _ => thread::sleep(VERIFY_INTERVAL),
+            match verified(found, expected) {
+                Some(result) => return result,
+                None => thread::sleep(VERIFY_INTERVAL),
             }
         }
         Err("SSM 세션 연결 확인 불가".into())
@@ -295,7 +306,7 @@ impl SsmChild {
                 }
                 let deadline = *self.listen_deadline.get_or_insert_with(|| (Instant::now() + LISTEN_TIMEOUT).min(self.deadline));
                 if Instant::now() >= deadline {
-                    return Err(format!("{LISTENER_OWNERSHIP}: {}", self.listen));
+                    return Err(format!("{LISTENER_OWNERSHIP}: {} · {}", self.listen, self.stalled("수신 소켓")));
                 }
                 return Ok(false);
             }
@@ -303,9 +314,16 @@ impl SsmChild {
             return Ok(true);
         }
         if Instant::now() >= self.deadline {
-            return Err("SSM 포트 전달 확인 시간 초과".into());
+            let stage = if progress.bound.is_none() { "플러그인 출력" } else { "세션 소유 확인" };
+            return Err(format!("SSM 포트 전달 확인 시간 초과 · {}", self.stalled(stage)));
         }
         Ok(false)
+    }
+
+    /// 준비가 멈춘 단계와 시작 뒤 경과 시간이다.
+    fn stalled(&self, stage: &str) -> String {
+        let elapsed = (Instant::now() + READY_TIMEOUT).saturating_duration_since(self.deadline).as_secs();
+        format!("{stage} 단계 · {elapsed}초 경과")
     }
 
     // 종료 직후 남은 출력을 읽을 시간을 준다. 플러그인이 파이프를 쥐고 남아 있으면 한도에서 멈춘다.
