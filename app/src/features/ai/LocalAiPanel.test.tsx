@@ -8,6 +8,11 @@ import { settingsIpc } from "./settingsIpc";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke, Channel: class {} }));
+const { settings, updateSettings } = vi.hoisted(() => ({ settings: { current: {} as Record<string, unknown> }, updateSettings: vi.fn(async () => {}) }));
+vi.mock("../settings/settings", () => ({
+  useSettings: () => settings.current, updateSettings,
+  section: (raw: Record<string, unknown>, key: string) => (raw[key] ?? {}) as Record<string, unknown>,
+}));
 vi.mock("./settingsIpc", () => ({ settingsIpc: {
   load: vi.fn(async () => ({ providers: [], selected: null })), selectModel: vi.fn(async () => ({})),
 } }));
@@ -32,7 +37,7 @@ it("등록한 외부 모델에 이번 질문만 보내고 전송 중 요청 ID�
   });
   await act(async () => button("전송")!.click());
   const [, request] = invoke.mock.calls.find(([cmd]) => cmd === "ai_agent_send")!;
-  expect(request).toEqual({ conversationId: expect.any(Number), requestId: expect.any(Number), providerId: "ext", model: "test", text: "명령 추천", onEvent: expect.anything() });
+  expect(request).toEqual({ conversationId: expect.any(Number), requestId: expect.any(Number), providerId: "ext", model: "test", text: "명령 추천", resume: expect.any(String), onEvent: expect.anything() });
   await act(async () => button("대화 요청 취소")!.click());
   expect(invoke).toHaveBeenCalledWith("ai_agent_cancel", { conversationId: request.conversationId, requestId: request.requestId });
   await act(async () => pending.reject("취소됨"));
@@ -159,7 +164,7 @@ it("passes the exact saved generation through selection and keeps decisions sepa
     draft.dispatchEvent(new InputEvent("input", { bubbles: true }));
   });
   await act(async () => button("전송")?.click());
-  expect(invoke).toHaveBeenCalledWith("ai_agent_send", { model: "fixture:latest", providerId: null, conversationId: expect.any(Number), requestId: expect.any(Number), text: "채팅 질문", onEvent: expect.anything() });
+  expect(invoke).toHaveBeenCalledWith("ai_agent_send", { model: "fixture:latest", providerId: null, conversationId: expect.any(Number), requestId: expect.any(Number), text: "채팅 질문", resume: expect.any(String), onEvent: expect.anything() });
   expect(draft.value).toBe("채팅 질문");
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("설치되어 있지 않습니다");
 });
@@ -212,6 +217,17 @@ it("저장된 조회 대상의 세대가 바뀌면 이전 선택을 사용하지
     ? [{ ...target, generation: "9007199254740994", label: "작업 셸" }] : true);
   await render(1);
   expect(chip("조회 대상")?.getAttribute("aria-label")).toBe("조회 대상: 선택 안 함");
+});
+
+it("실행 모드는 설정의 permissions.mode를 보이고 고른 모드를 설정에 쓴다", async () => {
+  invoke.mockImplementation(async (command) => command === "ai_policy" ? false : []);
+  settings.current = { permissions: { mode: "readAuto" } };
+  await render(0, []);
+  expect(chip("실행 모드")?.textContent).toBe("읽기 자동");
+  const items = await openMenu(chip("실행 모드"));
+  await act(async () => { items.find((item) => item.textContent === "전체 자동")!.click(); });
+  expect(updateSettings).toHaveBeenCalledWith({ permissions: { mode: "fullAuto" } });
+  settings.current = {};
 });
 
 it("기본 채팅 화면에는 빈 선택기와 대기 문구 없이 정책 토글을 더보기 메뉴에 둔다", async () => {
@@ -351,7 +367,7 @@ it.each([["승인", "approve", "승인됨"], ["거절", "reject", "거절됨"]])
     expect(invoke).toHaveBeenCalledWith("ai_decide", { proposalId: "9", decision });
     expect(host.querySelector("article [role=status]")?.textContent).toBe(state);
     expect(invoke.mock.calls.map(([command]) => command)).toEqual([
-      "ai_policy", "ai_models", "ai_targets", "ai_decisions", "ai_decisions", "ai_select", "ai_cli_review", "ai_decide", "ai_decisions",
+      "ai_conversations_list", "ai_policy", "ai_models", "ai_targets", "ai_decisions", "ai_decisions", "ai_select", "ai_cli_review", "ai_decide", "ai_decisions",
     ]);
   });
 

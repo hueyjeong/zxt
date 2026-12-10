@@ -13,6 +13,7 @@ const FILE: &str = "SKILL.md";
 const COUNT: usize = 100;
 const READ_LIMIT: usize = 32 * 1024;
 const BLOCK_LIMIT: usize = 8 * 1024;
+const SHORT_BLOCK_LIMIT: usize = 2 * 1024;
 
 /// 설정 화면에 보이는 스킬이다. 본문은 넣지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -56,14 +57,15 @@ pub(crate) fn list(home: &Path) -> Vec<Skill> {
     }).collect()
 }
 
-/// 시스템 프롬프트의 스킬 목록이다. 오류 없는 스킬만 8 KiB까지 넣는다. 없으면 `None`이다.
-pub(crate) fn block(home: &Path) -> Option<String> {
+/// 시스템 프롬프트의 스킬 목록이다. 오류 없는 스킬만 8 KiB(윈도우 16K 미만 모델은 2 KiB)까지 넣는다. 없으면 `None`이다.
+pub(crate) fn block(home: &Path, window: u32) -> Option<String> {
+    let limit = if window < 16_000 { SHORT_BLOCK_LIMIT } else { BLOCK_LIMIT };
     const HEAD: &str = "<skills>\n작업이 아래 스킬의 설명에 맞으면 먼저 load_skill로 본문을 읽고 따른다.\n";
     const TAIL: &str = "</skills>";
     let mut block = String::from(HEAD);
     for skill in list(home).into_iter().filter(|skill| skill.error.is_none()) {
         let line = format!("- {}: {}\n", skill.name, skill.description.replace('\n', " "));
-        if block.len() + line.len() + TAIL.len() > BLOCK_LIMIT { break; }
+        if block.len() + line.len() + TAIL.len() > limit { break; }
         block.push_str(&line);
     }
     (block.len() > HEAD.len()).then(|| block + TAIL)
@@ -83,8 +85,12 @@ pub(crate) fn tools(home: Option<&Path>) -> Vec<Tool> {
     ]
 }
 
-/// `load_skill`, `read_skill_file` 호출의 결과 문구다. 다른 도구 이름이면 `None`이다.
-pub(crate) fn call(home: Option<&Path>, tool: &str, args: &Value) -> Option<String> {
+/// 읽은 스킬 이름과 스킬 폴더 기준 파일 경로다. 대화에 표시하며 본문은 담지 않는다.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Read { pub(crate) name: String, pub(crate) path: Option<String> }
+
+/// `load_skill`, `read_skill_file` 호출의 결과 문구와, 읽기에 성공했으면 읽은 대상이다. 다른 도구 이름이면 `None`이다.
+pub(crate) fn call(home: Option<&Path>, tool: &str, args: &Value) -> Option<(String, Option<Read>)> {
     let text = |key: &str| args.get(key).and_then(Value::as_str);
     let result = match (tool, home) {
         ("load_skill" | "read_skill_file", None) => Err("스킬 폴더를 찾을 수 없음".into()),
@@ -95,7 +101,10 @@ pub(crate) fn call(home: Option<&Path>, tool: &str, args: &Value) -> Option<Stri
         },
         _ => return None,
     };
-    Some(result.unwrap_or_else(|error| format!("오류: {error}")))
+    Some(match result {
+        Ok(body) => (body, Some(Read { name: text("name").unwrap_or_default().into(), path: text("path").map(Into::into) })),
+        Err(error) => (format!("오류: {error}"), None),
+    })
 }
 
 /// 스킬 본문(frontmatter 뒤)을 32 KiB까지 읽는다.
@@ -112,13 +121,21 @@ pub(crate) fn read_file(home: &Path, name: &str, path: &str) -> Result<String, S
     if !valid_name(name) { return Err("스킬 이름 오류".into()); }
     let parts: Vec<&str> = path.split(['/', '\\']).collect();
     let bad = |part: &&str| part.is_empty() || matches!(*part, "." | "..") || part.ends_with(['.', ' '])
-        || part.contains([':', '\0']);
+        || part.contains([':', '\0']) || reserved(part);
     if path.len() > 1024 || parts.iter().any(bad) {
         return Err("스킬 폴더 안의 상대 경로가 아님".into());
     }
     let mut relative = vec![DIR, name];
     relative.extend(parts);
     read_inside(home, &relative, READ_LIMIT).ok_or_else(|| "파일 없음 또는 읽을 수 없음".into())
+}
+
+/// Windows 예약 장치 이름이다. 확장자가 붙어도 장치로 해석될 수 있다.
+fn reserved(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit())
+        || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(prefix).is_some_and(|rest| matches!(rest, "¹" | "²" | "³")))
 }
 
 /// SKILL.md 앞의 `---` 사이에서 `name`, `description`을 읽고 본문을 돌려준다.
@@ -202,17 +219,15 @@ fn regular_file(path: &Path) -> Option<u64> {
 }
 
 pub(crate) fn extensions(zxt: &Path, user: &Path) -> Extensions {
-    use super::agent::instructions::FILES;
-    let instructions = FILES.iter().find_map(|file| {
-        read_inside(zxt, &[file], 4096).filter(|text| !text.trim().is_empty())?;
-        Some(((*file).to_owned(), regular_file(&zxt.join(file))?))
-    });
+    let instructions = super::agent::instructions::current(zxt, usize::MAX)
+        .and_then(|(file, _)| Some((file.to_owned(), regular_file(&zxt.join(file))?)));
     let candidates = SOURCES.iter().filter(|(_, path)| regular_file(&user.join(path[0]).join(path[1])).is_some())
         .map(|(id, _)| *id).collect();
     Extensions { instructions, candidates, skills: list(zxt) }
 }
 
-/// 다른 에이전트의 지침 파일을 `~/.zxt/AGENTS.md`로 복사한다. 지침 파일이 이미 있으면 덮어쓰지 않는다.
+/// 다른 에이전트의 지침 파일을 `~/.zxt/AGENTS.md`로 복사한다. 프롬프트에 들어가는(공백뿐이 아닌) 지침 파일이 있으면 덮어쓰지 않는다.
+/// 빈 `AGENTS.md`는 없는 것으로 보고 그 자리에 쓴다.
 pub(crate) fn import_instructions(zxt: &Path, user: &Path, source: &str) -> Result<(), String> {
     let (_, path) = SOURCES.iter().find(|(id, _)| *id == source).ok_or("가져올 출처 오류")?;
     let from = user.join(path[0]).join(path[1]);
@@ -220,10 +235,16 @@ pub(crate) fn import_instructions(zxt: &Path, user: &Path, source: &str) -> Resu
     if size > IMPORT_BYTES { return Err("가져올 파일이 너무 큼".into()); }
     let text = fs::read(&from).map_err(|error| format!("가져올 파일: {error}"))?;
     prepare(zxt)?;
-    if super::agent::instructions::FILES.iter().any(|file| fs::symlink_metadata(zxt.join(file)).is_ok()) {
+    if super::agent::instructions::current(zxt, usize::MAX).is_some() {
         return Err("지침 파일 있음".into());
     }
-    fs::OpenOptions::new().write(true).create_new(true).open(zxt.join("AGENTS.md"))
+    let target = zxt.join("AGENTS.md");
+    let empty = match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => return Err("지침 파일이 일반 파일이 아님".into()),
+        Err(_) => false,
+    };
+    fs::OpenOptions::new().write(true).truncate(empty).create_new(!empty).open(&target)
         .and_then(|mut file| std::io::Write::write_all(&mut file, &text))
         .map_err(|error| format!("지침 파일: {error}"))
 }
@@ -407,18 +428,24 @@ mod tests {
     #[test]
     fn listing_block_and_tools_use_only_valid_skills() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(list(dir.path()).is_empty() && block(dir.path()).is_none() && tools(Some(dir.path())).is_empty());
+        assert!(list(dir.path()).is_empty() && block(dir.path(), 128_000).is_none() && tools(Some(dir.path())).is_empty());
         skill(dir.path(), "deploy", "---\nname: deploy\ndescription: 배포 절차\n---\n순서대로 실행한다\n");
         skill(dir.path(), "other", "---\nname: wrong\ndescription: x\n---\n");
         skill(dir.path(), "Bad_Name", "---\nname: bad\ndescription: x\n---\n");
         let listed = list(dir.path());
         assert_eq!(listed.iter().map(|s| (s.name.as_str(), s.error.is_some())).collect::<Vec<_>>(),
             [("Bad_Name", true), ("deploy", false), ("other", true)]);
-        let block = block(dir.path()).unwrap();
+        let block = block(dir.path(), 128_000).unwrap();
         assert!(block.starts_with("<skills>\n") && block.contains("- deploy: 배포 절차\n") && block.ends_with("</skills>"), "{block}");
         assert!(!block.contains("other") && !block.contains("순서대로"));
         assert_eq!(tools(Some(dir.path())).iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["load_skill", "read_skill_file"]);
-        assert_eq!(call(Some(dir.path()), "load_skill", &json!({"name": "deploy"})).unwrap(), "순서대로 실행한다");
+        // 대화에 보이는 읽기 정보에는 이름과 경로만 있다.
+        assert_eq!(call(Some(dir.path()), "load_skill", &json!({"name": "deploy"})).unwrap(),
+            ("순서대로 실행한다".into(), Some(Read { name: "deploy".into(), path: None })));
+        fs::write(dir.path().join(DIR).join("deploy").join("run.sh"), "echo ok").unwrap();
+        assert_eq!(call(Some(dir.path()), "read_skill_file", &json!({"name": "deploy", "path": "run.sh"})).unwrap(),
+            ("echo ok".into(), Some(Read { name: "deploy".into(), path: Some("run.sh".into()) })));
+        assert_eq!(call(Some(dir.path()), "load_skill", &json!({"name": "other"})).unwrap().1, None);
         assert_eq!(call(Some(dir.path()), "read_screen", &json!({})), None);
         // WebView로 가는 목록에는 본문이 없다.
         assert!(!serde_json::to_string(&listed).unwrap().contains("순서대로"));
@@ -430,9 +457,11 @@ mod tests {
         for i in 0..20 {
             skill(dir.path(), &format!("s{i:02}"), &format!("---\nname: s{i:02}\ndescription: {}\n---\n", "가".repeat(300)));
         }
-        let block = block(dir.path()).unwrap();
-        assert!(block.len() <= BLOCK_LIMIT && block.ends_with("</skills>"), "{}", block.len());
-        assert!(block.contains("- s00:") && !block.contains("- s19:"));
+        let large = block(dir.path(), 128_000).unwrap();
+        assert!(large.len() <= BLOCK_LIMIT && large.ends_with("</skills>"), "{}", large.len());
+        assert!(large.contains("- s00:") && !large.contains("- s19:"));
+        let small = block(dir.path(), 8_000).unwrap();
+        assert!(small.len() <= SHORT_BLOCK_LIMIT && small.len() < large.len() && small.contains("- s00:"), "{}", small.len());
     }
 
     #[test]
@@ -445,13 +474,17 @@ mod tests {
         assert_eq!(read_file(dir.path(), "deploy", "scripts/run.sh").unwrap(), "echo ok");
         assert_eq!(read_file(dir.path(), "deploy", "scripts\\run.sh").unwrap(), "echo ok");
         for path in ["../../AGENTS.md", "../deploy/SKILL.md", "/etc/passwd", "C:\\Windows\\win.ini", "scripts/./run.sh",
-            "scripts//run.sh", "SKILL.md:stream", "", "scripts/run.sh."] {
+            "scripts//run.sh", "SKILL.md:stream", "", "scripts/run.sh.", "NUL", "con.txt", "scripts/COM1", "lpt9.log",
+            "aux .md", "CONIN$", "COM²"] {
             assert!(read_file(dir.path(), "deploy", path).is_err(), "{path:?}");
         }
         for name in ["..", "deploy/../x", "DEPLOY", "a\\b"] {
             assert_eq!(load(dir.path(), name), Err("스킬 이름 오류".into()), "{name:?}");
         }
         assert!(read_file(dir.path(), "deploy", "scripts").is_err());
+        for part in ["console.txt", "COM", "COM10", "nullable", "auxiliary.md"] {
+            assert!(!reserved(part), "{part}");
+        }
     }
 
     #[test]
@@ -460,18 +493,52 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         fs::write(outside.path().join(FILE), "---\nname: linked\ndescription: 밖\n---\n비밀").unwrap();
         fs::create_dir_all(dir.path().join(DIR).join("plain")).unwrap();
+        let folder = dir.path().join(DIR).join("linked");
+        let file = dir.path().join(DIR).join("plain").join(FILE);
         #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(outside.path(), dir.path().join(DIR).join("linked")).is_ok()
-            && std::os::unix::fs::symlink(outside.path().join(FILE), dir.path().join(DIR).join("plain").join(FILE)).is_ok();
+        let (folder_linked, file_linked) = (std::os::unix::fs::symlink(outside.path(), &folder).is_ok(),
+            std::os::unix::fs::symlink(outside.path().join(FILE), &file).is_ok());
         #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(outside.path(), dir.path().join(DIR).join("linked")).is_ok()
-            && std::os::windows::fs::symlink_file(outside.path().join(FILE), dir.path().join(DIR).join("plain").join(FILE)).is_ok();
-        // Windows에서 심볼릭 링크 권한이 없으면 링크 시험만 건너뛴다.
-        if linked {
-            assert!(load(dir.path(), "linked").is_err() && load(dir.path(), "plain").is_err());
-            assert!(list(dir.path()).iter().all(|skill| skill.error.is_some()));
-            assert!(block(dir.path()).is_none());
+        let (folder_linked, file_linked) = (
+            // 심볼릭 링크 권한이 없으면 권한 없이 만들 수 있는 정션으로 시험한다.
+            std::os::windows::fs::symlink_dir(outside.path(), &folder).is_ok()
+                || std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(&folder).arg(outside.path())
+                    .output().is_ok_and(|output| output.status.success()),
+            std::os::windows::fs::symlink_file(outside.path().join(FILE), &file).is_ok());
+        if folder_linked {
+            assert!(fs::symlink_metadata(&folder).unwrap().file_type().is_symlink());
+            assert!(load(dir.path(), "linked").is_err());
+            assert!(read_file(dir.path(), "linked", FILE).is_err());
+            assert!(list(dir.path()).iter().all(|skill| skill.name != "linked"));
+        } else {
+            eprintln!("건너뜀: 스킬 폴더 링크를 만들 수 없음");
         }
+        if file_linked {
+            assert!(load(dir.path(), "plain").is_err());
+        } else {
+            eprintln!("건너뜀: SKILL.md 파일 링크를 만들 수 없음");
+        }
+        assert!(block(dir.path(), 128_000).is_none());
+    }
+
+    #[test]
+    fn opening_creates_a_blank_instructions_file_that_import_can_fill() {
+        let user = tempfile::tempdir().unwrap();
+        let zxt = user.path().join(".zxt");
+        fs::create_dir_all(user.path().join(".claude")).unwrap();
+        fs::write(user.path().join(".claude").join("CLAUDE.md"), "클로드 지침").unwrap();
+        assert_eq!(instructions_file(&zxt, user.path()).unwrap(), zxt.join("AGENTS.md"));
+        fs::write(zxt.join("AGENTS.md"), " \n").unwrap();
+        let shown = extensions(&zxt, user.path());
+        assert_eq!((shown.instructions, shown.candidates), (None, vec!["claude"]));
+        import_instructions(&zxt, user.path(), "claude").unwrap();
+        assert_eq!(fs::read_to_string(zxt.join("AGENTS.md")).unwrap(), "클로드 지침");
+        assert_eq!(import_instructions(&zxt, user.path(), "claude"), Err("지침 파일 있음".into()));
+        // 내용이 있는 CLAUDE.md만 있어도 덮어쓰지 않는다.
+        fs::write(zxt.join("AGENTS.md"), "").unwrap();
+        fs::write(zxt.join("CLAUDE.md"), "기존").unwrap();
+        assert_eq!(import_instructions(&zxt, user.path(), "claude"), Err("지침 파일 있음".into()));
+        assert_eq!(fs::read_to_string(zxt.join("AGENTS.md")).unwrap(), "");
     }
 
     #[test]

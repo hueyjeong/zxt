@@ -73,6 +73,7 @@ pub fn run() {
         ssm::target_login::ssm_target_relogin, ssm::target_login::ssm_target_relogin_cancel,
         settings::settings_get, settings::settings_update, settings::settings_themes,
         ai::skills::ai_extensions, ai::skills::ai_instructions_import, ai::skills::ai_skill_import, ai::skills::ai_instructions_open, ai::skills::ai_skills_open,
+        ai::agent::store::ai_conversations_list, ai::agent::store::ai_conversation_open, ai::agent::store::ai_conversation_delete,
     ];
     // tokio 리스너라 런타임 안에서 bind한다.
     let mut listener = match tauri::async_runtime::block_on(ai::cli::claim(local_ipc::SERVICE)) {

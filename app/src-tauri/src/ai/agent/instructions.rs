@@ -35,10 +35,21 @@ pub(crate) fn read_inside(home: &Path, relative: &[&str], limit: usize) -> Optio
     String::from_utf8(bytes).ok()
 }
 
+/// 프롬프트에 들어가는 지침 파일 이름과 `limit` 바이트까지의 내용이다. 공백뿐인 파일은 없는 것으로 본다.
+/// 공백 판정은 프롬프트 한도(32 KiB)까지 읽은 내용으로 한다.
+pub(crate) fn current(home: &Path, limit: usize) -> Option<(&'static str, String)> {
+    let (file, mut text) = FILES.iter()
+        .find_map(|file| read_inside(home, &[file], LIMIT).filter(|text| !text.trim().is_empty()).map(|text| (*file, text)))?;
+    if text.len() > limit {
+        let end = (0..=limit).rev().find(|&end| text.is_char_boundary(end)).unwrap_or(0);
+        text.truncate(end);
+    }
+    Some((file, text))
+}
+
 /// 지침 블록이다. 윈도우 16K 미만 모델은 2 KiB, 그 밖은 32 KiB까지 넣는다. 지침이 없으면 `None`이다.
 pub(crate) fn block(home: &Path, window: u32) -> Option<String> {
-    let limit = if window < 16_000 { SHORT_LIMIT } else { LIMIT };
-    let text = FILES.iter().find_map(|file| read_inside(home, &[file], limit).filter(|text| !text.trim().is_empty()))?;
+    let (_, text) = current(home, if window < 16_000 { SHORT_LIMIT } else { LIMIT })?;
     Some(format!("<user_instructions>\n{}\n</user_instructions>", text.trim_end()))
 }
 
@@ -51,7 +62,7 @@ pub(crate) fn home() -> Option<std::path::PathBuf> {
 pub(crate) fn system(base: &str, home: Option<&Path>, window: u32) -> String {
     let Some(home) = home else { return base.into() };
     let mut system = base.to_owned();
-    for extra in [block(home, window), crate::ai::skills::block(home)].into_iter().flatten() {
+    for extra in [block(home, window), crate::ai::skills::block(home, window)].into_iter().flatten() {
         system.push_str("\n\n");
         system.push_str(&extra);
     }
@@ -105,6 +116,14 @@ mod tests {
     }
 
     #[test]
+    fn skill_reads_reach_the_conversation_as_name_and_path_only() {
+        let event = super::super::Event::SkillRead { name: "deploy".into(), path: Some("scripts/run.sh".into()) };
+        assert_eq!(serde_json::to_value(&event).unwrap(), serde_json::json!({"kind": "skillRead", "name": "deploy", "path": "scripts/run.sh"}));
+        let event = super::super::Event::SkillRead { name: "deploy".into(), path: None };
+        assert_eq!(serde_json::to_value(&event).unwrap(), serde_json::json!({"kind": "skillRead", "name": "deploy", "path": null}));
+    }
+
+    #[test]
     fn symlinked_or_non_file_instructions_are_ignored() {
         let dir = home();
         fs::create_dir(dir.path().join("AGENTS.md")).unwrap();
@@ -115,9 +134,11 @@ mod tests {
         let linked = std::os::unix::fs::symlink(outside.path().join("secret.md"), dir.path().join("CLAUDE.md")).is_ok();
         #[cfg(windows)]
         let linked = std::os::windows::fs::symlink_file(outside.path().join("secret.md"), dir.path().join("CLAUDE.md")).is_ok();
-        // Windows에서 심볼릭 링크 권한이 없으면 링크 시험만 건너뛴다.
+        // 파일에는 정션을 쓸 수 없어, Windows에서 심볼릭 링크 권한이 없으면 건너뛴 사실만 남긴다.
         if linked {
             assert_eq!(block(dir.path(), 128_000), None);
+        } else {
+            eprintln!("건너뜀: CLAUDE.md 파일 링크를 만들 수 없음");
         }
     }
 }

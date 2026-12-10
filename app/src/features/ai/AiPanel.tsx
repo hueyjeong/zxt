@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import {
   Activity, ArrowUp, Ban, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, ClipboardPaste, Cloud, Copy, Crosshair, Ellipsis,
-  Folder, Globe, Inbox, LoaderCircle, Play, RefreshCw, Scissors, Server, ShieldAlert, ShieldCheck, ShieldOff, Sparkles, Square, SquarePen,
+  Folder, Globe, History, Inbox, LoaderCircle, Play, RefreshCw, Scissors, Server, ShieldAlert, ShieldCheck, ShieldOff, Sparkles, Square, SquarePen,
   SquareTerminal, TextCursorInput, TextSelect, X,
 } from "lucide-react";
 import { copyText, readText } from "../ui/clipboard";
@@ -12,9 +12,9 @@ import { AiSettingsDialog } from "./AiSettingsDialog";
 import { ModelPicker, type PickerModel } from "./ModelPicker";
 import { ContextRing } from "./ContextRing";
 import { refersToScreen } from "./screen";
-import type { AgentEvent, AgentRequest, CommandCard, CommandOp } from "./contracts";
+import type { AgentEvent, AgentRequest, CommandCard, CommandOp, ConversationSummary, PermissionMode } from "./contracts";
 import {
-  executionActive, type AiPanelProps, type ChatMessage, type ExecutionPhase, type ExecutionStatus, type Proposal,
+  executionActive, PERMISSION_MODES, type AiPanelProps, type ChatMessage, type ExecutionPhase, type ExecutionStatus, type Proposal,
   type ProposalTarget, type RecordedDecision,
 } from "./contracts";
 import { SessionSelection, type SessionSelectionProps } from "./SessionSelection";
@@ -26,6 +26,8 @@ type ProposalState = { kind: "idle" } | { kind: "requesting" } | { kind: "failed
 type DecisionState = RecordedDecision | "reviewing" | "failed";
 type Entry = Readonly<{ seq: number; message: ChatMessage }>;
 type CommandEntry = Readonly<{ seq: number; conversationId: number; card: CommandCard }>;
+/** 대화에 보이는 스킬 읽기 한 줄이다. */
+type SkillEntry = Readonly<{ seq: number; text: string }>;
 type ConversationMenu = Readonly<{ kind: "card"; id: string } | { kind: "message"; seq: number; selection: string }>;
 
 const EXECUTION_LABEL: Record<ExecutionPhase, string> = {
@@ -60,6 +62,9 @@ function commandLabel({ status, code, detail }: CommandCard) {
     case "unconfirmed": return "종료 미확인";
   }
 }
+
+/** 위험·분해 불가 항목은 묶음 결정에서 빼고 항목별로만 정한다. */
+const bulk = (card: CommandCard) => card.risk !== "danger" && !!card.steps;
 
 const STEP_OP: Record<CommandOp, string> = { and: "성공하면", or: "실패하면", then: "이어서", pipe: "출력 전달", background: "동시에" };
 
@@ -138,9 +143,13 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   const [notice, setNotice] = useState("");
   const [compacting, setCompacting] = useState(false);
   const [commands, setCommands] = useState<readonly CommandEntry[]>([]);
-  const [autoRun, setAutoRun] = useState(false);
+  const [skillReads, setSkillReads] = useState<readonly SkillEntry[]>([]);
   const screenBytes = Math.floor(windowSize * 4 * (windowSize < 16000 ? .15 : .25));
   const reset = props.onReset;
+  const store = props.conversations;
+  const saved = useRef<string>(crypto.randomUUID());
+  const [savedList, setSavedList] = useState<readonly ConversationSummary[]>([]);
+  const historyMenu = useAnchoredMenu<HTMLButtonElement>();
   useEffect(() => () => {
     active.current = latest.current = null;
     if (conversation.current) void reset?.(++nextAgentId).catch(() => {});
@@ -157,18 +166,22 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
 
   function events(request: AgentRequest) {
     return (event: AgentEvent) => {
-      if (latest.current !== request) return;
+      // 명령 카드는 대화 ID와 호출 ID로만 맞춘다. 새 턴이 먼저 시작돼도 앞 턴 카드의 마지막 상태는 반영한다.
+      if (latest.current !== request && event.kind !== "command") return;
       if (event.kind === "usage") setUsage(event);
       else if (event.kind === "compacted") {
         setUsage({ used: event.after, window: windowSize });
         setNotice(`compact: ${event.before} → ${event.after}`);
       } else if (event.kind === "screenRequest") {
         void props.onScreen?.(request.conversationId, event.requestId, props.readScreen?.(screenBytes) ?? null).catch(() => {});
+      } else if (event.kind === "skillRead") {
+        const text = `스킬 읽음: ${event.path ? `${event.name}/${event.path}` : event.name}`;
+        setSkillReads((previous) => [...previous, { seq: ++sequence.current, text }]);
       } else if (event.kind === "command") {
         const { kind: _, ...card } = event;
         setCommands((previous) => {
           const index = previous.findIndex((entry) => entry.conversationId === request.conversationId && entry.card.callId === card.callId);
-          if (index < 0) return [...previous, { seq: ++sequence.current, conversationId: request.conversationId, card }];
+          if (index < 0) return latest.current === request ? [...previous, { seq: ++sequence.current, conversationId: request.conversationId, card }] : previous;
           return previous.map((entry, i) => i === index ? { ...entry, card } : entry);
         });
       } else setNotice(`compact 실패: ${event.message}`);
@@ -214,11 +227,13 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
     setCompacting(false);
     latest.current = null;
     conversation.current = ++nextAgentId;
+    saved.current = crypto.randomUUID();
     void reset?.(conversation.current).catch((error) => setNotice(String(error)));
     setUsage(undefined);
     setNotice("");
     setEntries([]);
     setCommands([]);
+    setSkillReads([]);
     setChat({ kind: "idle" });
     stick.current = true;
     input.current?.focus();
@@ -227,6 +242,43 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   useLayoutEffect(() => {
     if (conversation.current && conversation.current === props.retiredConversationId) newChat();
   });
+
+  function refreshSaved() {
+    return store?.list().then((list = []) => { setSavedList(list); return list; }, (error) => { setNotice(String(error)); return []; });
+  }
+
+  /** 저장한 대화를 새 슬롯으로 연다. 다음 전송이 `resume`으로 백엔드 기록을 복원한다. */
+  async function openSaved(id: string) {
+    if (!store) return;
+    try {
+      const view = await store.open(id);
+      newChat();
+      saved.current = view.id;
+      const restored: Entry[] = [];
+      const cards: CommandEntry[] = [];
+      for (const item of view.items) {
+        const seq = ++sequence.current;
+        if (item.kind === "message") restored.push({ seq, message: { role: item.role, content: item.content } });
+        else {
+          const { kind: _, ...card } = item.card;
+          cards.push({ seq, conversationId: conversation.current, card });
+        }
+      }
+      setEntries(restored);
+      setCommands(cards);
+    } catch (error) { setNotice(String(error)); }
+  }
+
+  async function deleteSaved() {
+    if (!store) return;
+    try { await store.remove(saved.current); newChat(); await refreshSaved(); }
+    catch (error) { setNotice(String(error)); }
+  }
+
+  useEffect(() => {
+    void refreshSaved()?.then((list) => { if (list[0]) void openSaved(list[0].id); });
+    // 앱을 켤 때 한 번만 마지막 대화를 연다.
+  }, []);
 
   /** 입력창의 커서 위치에 글자를 넣는다. 전송 중에는 넣지 않는다. */
   function insertDraft(text: string) {
@@ -259,6 +311,14 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
       { label: "새 대화", icon: SquarePen, disabled: !canReset, onSelect: newChat },
     ];
   }
+  const savedItems: MenuItem[] = [
+    ...savedList.map((item) => ({
+      label: `${item.title || "제목 없음"} · ${new Date(item.updated).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}`,
+      icon: item.id === saved.current ? Check : undefined, disabled: chat.kind === "sending" || compacting, onSelect: () => void openSaved(item.id),
+    })),
+    ...(savedList.length ? [{ kind: "separator" as const }] : []),
+    { label: "현재 대화 삭제", icon: X, disabled: !canReset || !savedList.some((item) => item.id === saved.current), onSelect: () => void deleteSaved() },
+  ];
   const moreItems: MenuItem[] = [
     { kind: "label", label: "조회 승인 정책" },
     policy?.blocked
@@ -273,6 +333,10 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
         {policy?.blocked && <span className="a01-head-badge"><ShieldAlert aria-hidden="true" />승인 차단</span>}
         <div className="a01-head-actions">
           <IconButton icon={SquarePen} label="새 대화" disabled={!canReset} onClick={newChat} />
+          {store && <button type="button" ref={historyMenu.anchor} className="icon-button" aria-label="대화 목록" title="대화 목록"
+            aria-haspopup="menu" aria-expanded={historyMenu.open} onClick={() => { if (!historyMenu.open) void refreshSaved(); historyMenu.toggle(); }}
+            onKeyDown={menuKeys(historyMenu.show)}><History aria-hidden="true" /></button>}
+          {historyMenu.open && <AnchoredMenu anchor={historyMenu.anchor} align="end" items={savedItems} label="대화 목록" onClose={historyMenu.close} />}
           {props.onOpenCliReview && <IconButton icon={Inbox} label="CLI 제안 가져오기" disabled={!target}
             onClick={props.onOpenCliReview} />}
           {props.onRefresh && <IconButton icon={RefreshCw} label="모델 및 대상 새로고침" onClick={props.onRefresh} />}
@@ -291,9 +355,10 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
       onKeyDown={(event) => context.open(event, "log", "대화 기록 메뉴")}>
         <Conversation key={JSON.stringify([selected, !!target, target && props.policyVersion])} model={option ? (option.ollama ? option.model : "") : model} target={target}
           entries={entries} chat={chat} order={order.current} nextSeq={() => ++sequence.current} fallbackFocus={input}
-          onInsertDraft={insertDraft} commands={commands} onDecideCommand={props.onDecideCommand && ((entry, allow) =>
+          onInsertDraft={insertDraft} commands={commands} skillReads={skillReads} onDecideCommand={props.onDecideCommand && ((entry, allow) =>
             props.onDecideCommand!(entry.conversationId, entry.card.callId, allow))}
           onDecideAll={props.onDecideAll && ((entry, allow, callIds) => props.onDecideAll!(entry.conversationId, entry.card.batchId, callIds, allow))}
+          onAllowAlways={props.onAllowAlways && ((entry, scope) => props.onAllowAlways!(entry.conversationId, entry.card.callId, scope))}
           proposals={props.proposals} history={props.history} attempted={attempted.current}
           execution={props.execution} onExecuteProposal={props.onExecuteProposal} onStopExecution={props.onStopExecution}
           onRequestProposal={props.onRequestProposal} onDecideProposal={props.onDecideProposal} onReadDecision={props.onReadDecision} />
@@ -307,7 +372,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
           if (name !== model) newChat();
           setModelName(name);
           props.onChooseModel?.(name);
-        }} refresh={props.onRefresh} compacting={compacting} input={input} chat={chat} autoRun={autoRun} onAutoRun={setAutoRun}
+        }} refresh={props.onRefresh} compacting={compacting} input={input} chat={chat} mode={props.permissionMode} onMode={props.onPermissionMode}
           onSend={async (content, attach) => {
             if (active.current) return false;
             const request = begin();
@@ -319,7 +384,8 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
             try {
               const screen = attach ? props.readScreen?.(screenBytes) : null;
               if (attach && !screen) throw new Error("첨부할 활성 화면이 없습니다");
-              const reply = await props.onSendChat({ ...request, text: content, ...(screen && { screen }), ...(autoRun && { autoRun }) }, events(request));
+              const reply = await props.onSendChat({ ...request, text: content, ...(screen && { screen }),
+                ...(store && { resume: saved.current }) }, events(request));
               if (active.current !== request) return false;
               if (reply.kind === "reply") {
                 const assistant = ++sequence.current;
@@ -368,7 +434,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   );
 }
 
-function Composer({ models, options, refresh, compacting, model, onModelChange, input, chat, autoRun, onAutoRun, onSend, children }: {
+function Composer({ models, options, refresh, compacting, model, onModelChange, input, chat, mode, onMode, onSend, children }: {
   options: AiPanelProps["modelOptions"];
   refresh?: () => void;
   compacting: boolean;
@@ -377,8 +443,8 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
   onModelChange: (model: string) => void;
   input: RefObject<HTMLTextAreaElement | null>;
   chat: ChatState;
-  autoRun: boolean;
-  onAutoRun: (value: boolean) => void;
+  mode?: PermissionMode;
+  onMode?: (mode: PermissionMode) => void;
   onSend: (content: string, attach: boolean) => Promise<boolean>;
   children: ReactNode;
 }) {
@@ -392,6 +458,7 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
   const pasting = useRef(false);
   const context = useContextMenu<null>();
   const modelMenu = useAnchoredMenu<HTMLButtonElement>();
+  const modeMenu = useAnchoredMenu<HTMLButtonElement>();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const busy = compacting || chat.kind === "sending";
 
@@ -473,8 +540,17 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
     <div className="a01-toolbar">
       <button type="button" className="a01-chip" aria-pressed={attach} data-active={attach || undefined} disabled={busy}
         onClick={() => setAttachment(!attach)}>화면 첨부</button>
-      <button type="button" className="a01-chip" aria-pressed={autoRun} data-active={autoRun || undefined}
-        onClick={() => onAutoRun(!autoRun)}>자동 실행</button>
+      {onMode && <>
+        <button type="button" ref={modeMenu.anchor} className="a01-chip" data-active={mode !== "ask" || undefined}
+          aria-label={`실행 모드: ${PERMISSION_MODES[mode ?? "ask"]}`} aria-haspopup="menu" aria-expanded={modeMenu.open}
+          onClick={modeMenu.toggle} onKeyDown={menuKeys(modeMenu.show)}>
+          <span className="a01-chip-text">{PERMISSION_MODES[mode ?? "ask"]}</span>
+          <ChevronDown className="a01-chip-caret" aria-hidden="true" />
+        </button>
+        {modeMenu.open && <AnchoredMenu anchor={modeMenu.anchor} placement="above" label="실행 모드" onClose={modeMenu.close}
+          items={(Object.entries(PERMISSION_MODES) as [PermissionMode, string][]).map(([value, label]) =>
+            ({ label, icon: (mode ?? "ask") === value ? Check : undefined, onSelect: () => onMode(value) }))} />}
+      </>}
       <button type="button" ref={modelMenu.anchor} className="a01-model" data-error={models.length === 0 || undefined}
         aria-label={`모델: ${models.length === 0 ? "없음" : label || "선택 안 함"}`} aria-haspopup="dialog"
         aria-expanded={modelMenu.open} disabled={busy}
@@ -495,7 +571,7 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
   </form>{settingsOpen && <AiSettingsDialog onClose={() => { setSettingsOpen(false); refresh?.(); modelMenu.anchor.current?.focus(); }} />}</>;
 }
 
-function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, commands, onDecideCommand, onDecideAll, proposals, history,
+function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, commands, skillReads, onDecideCommand, onDecideAll, onAllowAlways, proposals, history,
   attempted, execution, onExecuteProposal, onStopExecution, onRequestProposal, onDecideProposal, onReadDecision }:
   Pick<AiPanelProps, "proposals" | "history" | "execution" | "onExecuteProposal" | "onStopExecution" | "onRequestProposal" | "onDecideProposal" | "onReadDecision"> & {
     model: string;
@@ -507,8 +583,10 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     fallbackFocus: RefObject<HTMLTextAreaElement | null>;
     onInsertDraft: (text: string) => void;
     commands: readonly CommandEntry[];
+    skillReads: readonly SkillEntry[];
     onDecideCommand?: (entry: CommandEntry, allow: boolean) => Promise<void>;
     onDecideAll?: (entry: CommandEntry, allow: boolean, callIds: readonly string[]) => Promise<void>;
+    onAllowAlways?: (entry: CommandEntry, scope: "target" | "all") => Promise<void>;
     attempted: Set<string>;
   }) {
   const [request, setRequest] = useState<ProposalState>({ kind: "idle" });
@@ -545,6 +623,7 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     ...entries.map((entry) => ({ seq: entry.seq, entry, proposal: undefined, command: undefined })),
     ...[...cards.values()].map((proposal) => ({ seq: order.get(proposal.id)!, entry: undefined, proposal, command: undefined })),
     ...[...batches.values()].map((command) => ({ seq: command[0].seq, entry: undefined, proposal: undefined, command })),
+    ...skillReads.map(({ seq, text }) => ({ seq, entry: undefined, proposal: undefined, command: undefined, skill: text })),
   ].sort((a, b) => a.seq - b.seq);
   // 전송 중인 사용자 메시지 뒤에 이번 턴의 명령 카드를 둔다.
   const pendingSeq = chat.kind === "sending" ? chat.seq : Infinity;
@@ -728,7 +807,7 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
   async function decideCommand(command: CommandEntry, allow: boolean, all?: readonly CommandEntry[]) {
     // 묶음 결정은 화면에 보이고 아직 정하지 않은 항목에만, 항목 결정은 같은 결정이 아닐 때만 보낸다.
     const chosen = (all ?? [command]).filter(({ seq, card }) => card.status === "pending" && card.verdict === "ask"
-      && (all ? !choices.has(seq) : choices.get(seq) !== allow));
+      && (all ? !choices.has(seq) && bulk(card) : choices.get(seq) !== allow));
     const targets = chosen.map(({ seq }) => seq);
     const decide = all ? onDecideAll && (() => onDecideAll(command, allow, chosen.map(({ card }) => card.callId)))
       : onDecideCommand && (() => onDecideCommand(command, allow));
@@ -746,6 +825,19 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
         for (const seq of targets) if (before.has(seq)) next.set(seq, before.get(seq)!); else next.delete(seq);
         return next;
       });
+    }
+  }
+
+  async function allowAlways(command: CommandEntry, scope: "target" | "all") {
+    if (!onAllowAlways || choices.has(command.seq)) return;
+    setChoices((current) => new Map([...current, [command.seq, true]]));
+    setCommandError("");
+    try {
+      await onAllowAlways(command, scope);
+    } catch (error) {
+      if (!mounted.current) return;
+      setCommandError(String(error));
+      setChoices((current) => { const next = new Map(current); next.delete(command.seq); return next; });
     }
   }
 
@@ -788,6 +880,11 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
           <Play aria-hidden="true" />실행</button>
         <button type="button" className="ui-button" disabled={choice === false} onClick={() => void decideCommand(command, false)}>
           <X aria-hidden="true" />거부</button>
+        {card.suggestion && onAllowAlways && choice === undefined && <>
+          <code className="a01-tag" data-field="suggestion">{visibleText(card.suggestion)}</code>
+          <button type="button" className="ui-button" onClick={() => void allowAlways(command, "target")}>이 대상에서 항상 허용</button>
+          <button type="button" className="ui-button" onClick={() => void allowAlways(command, "all")}>모든 대상에서 항상 허용</button>
+        </>}
       </div>}
       {!!card.output && <details className="a01-fold">
         <summary>출력</summary>
@@ -798,7 +895,7 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
 
   function commandBatch(batch: readonly CommandEntry[]) {
     if (batch[0].card.count < 2) return commandCard(batch[0]);
-    const open = batch.some(({ seq, card }) => card.status === "pending" && card.verdict === "ask" && !choices.has(seq));
+    const open = batch.some(({ seq, card }) => card.status === "pending" && card.verdict === "ask" && !choices.has(seq) && bulk(card));
     return <section key={`b${batch[0].seq}`} className="a01-card a01-batch" data-kind="batch" aria-label="명령 묶음">
       <header className="a01-card-head">
         <span className="a01-card-command">명령 {batch[0].card.count}개</span>
@@ -813,7 +910,9 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     </section>;
   }
 
-  function item({ entry, proposal, command }: (typeof timeline)[number]) {
+  function item(row: (typeof timeline)[number]) {
+    const { entry, proposal, command } = row;
+    if ("skill" in row) return <p key={`s${row.seq}`} className="a01-skill">{row.skill}</p>;
     if (command) return commandBatch(command);
     if (proposal) return card(proposal);
     const message = entry!;
