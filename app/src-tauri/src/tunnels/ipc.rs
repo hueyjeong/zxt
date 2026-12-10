@@ -5,7 +5,7 @@ use tauri::{Manager, Webview, ipc::{Invoke, InvokeBody}};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    connections::{SavedRoute, SavedSsm, profile::{Ssh, SshAuth, SshTransport}, with_saved_route},
+    connections::{SavedRoute, SavedSsm, profile::{Ssh, SshAuth, SshTransport}, with_saved_route, with_saved_ssh},
     ssh::{host_trust::{self, Confirm}, registration::confirm_tunnel, terminal::{self, DirectLaunch}},
     workspace_window::EXPIRED,
 };
@@ -50,6 +50,8 @@ struct Document {
     saved: HashMap<String, SavedEnd>,
     autostarted: bool,
     forward: SshForward,
+    /// 문서가 끝나면 취소된다. 승인 전 전달 준비와 첫 연결 확인을 끊는다.
+    ended: CancellationToken,
 }
 
 /// SSH-over-SSM 접속 계획을 준비한다. `trust`가 있으면 핀이 없을 때 전달을 연 포트로 첫 연결 확인을 한다.
@@ -69,11 +71,11 @@ impl Default for SshForward {
 
 /// SSH-over-SSM 대상의 지문이다. 핀이 있으면 AWS를 부르지 않는다.
 /// 핀이 없으면 전달을 열어 첫 연결 확인을 하고, 연 접속 계획을 함께 돌려준다.
-fn ssm_fingerprint(directory: &Path, server: &str, ssh: &Ssh, trust: Option<&Confirm>, prepare: PrepareSsh)
+fn ssm_fingerprint(directory: &Path, server: &str, ssh: &Ssh, trust: Option<&Confirm>, prepare: PrepareSsh, cancel: &CancellationToken)
     -> Result<(String, Option<DirectLaunch>), String>
 {
     if let Some(fingerprint) = host_trust::pinned(directory, ssh)? { return Ok((fingerprint, None)); }
-    let launch = prepare(directory, server, ssh, &CancellationToken::new(), trust)?;
+    let launch = prepare(directory, server, ssh, cancel, trust)?;
     Ok((host_trust::required(directory, ssh)?, Some(launch)))
 }
 
@@ -547,6 +549,7 @@ impl TunnelTabs {
         let mut doc = self.0.lock().unwrap();
         if doc.destroyed { return; }
         let window = doc.epoch.to_string();
+        std::mem::take(&mut doc.ended).cancel();
         doc.epoch += 1;
         doc.destroyed = destroyed;
         doc.close_request = None;
@@ -630,20 +633,20 @@ impl TunnelTabs {
             SshTransport::Ssm(ssm) => format!("\n전송: SSM · {} · {} · {}", ssm.profile, ssm.region, ssm.instance_id),
             SshTransport::Direct {} => String::new(),
         };
-        let prepare = {
+        let (prepare, ended) = {
             let mut doc = self.writable_document(epoch)?;
             if !doc.tunnels.is_open(&owner) { return Err(STALE.into()); }
             if doc.approving { return Err(APPROVAL_PENDING.into()); }
             if doc.entries.len() >= LIMIT { return Err("열 수 있는 터널 수를 초과했습니다".into()); }
             doc.approving = true;
-            doc.forward.0
+            (doc.forward.0, doc.ended.clone())
         };
         // 첫 연결 확인 창은 터널 수와 문서 확인을 통과한 뒤, 승인 대기 상태에서 띄운다.
         // SSH-over-SSM은 핀이 없을 때만 여기서 전달을 열고, 그 접속 계획을 시작에 쓴다.
         let trusted = match &ssh.transport {
-            SshTransport::Ssm(_) => ssm_fingerprint(directory, &target, ssh, trust, prepare),
+            SshTransport::Ssm(_) => ssm_fingerprint(directory, &target, ssh, trust, prepare, &ended),
             SshTransport::Direct {} => host_trust::trusted(directory, ssh, host_trust::Via::Direct,
-                &host_trust::keyscan, trust, &CancellationToken::new()).map(|fingerprint| (fingerprint, None)),
+                &host_trust::keyscan, trust, &ended).map(|fingerprint| (fingerprint, None)),
         };
         let (fingerprint, prepared) = match trusted {
             Ok(trusted) => trusted,
@@ -668,10 +671,16 @@ impl TunnelTabs {
             doc.tunnels.finish_start(id, result.map(Forward::Ssh)).map_err(|error| error.to_string())?;
         } else {
             // 핀이 있는 SSH-over-SSM은 시작 기록만 등록하고 응답한다. 전달은 잠금 밖의 작업이 연다.
-            let (directory, ssh) = (directory.to_owned(), ssh.clone());
+            let (directory, approved) = (directory.to_owned(), approved.clone());
             let prepare = move |cancel: CancellationToken| async move {
-                let launch = tauri::async_runtime::spawn_blocking(move || prepare(&directory, &target, &ssh, &cancel, None)).await
-                    .map_err(|_| "SSM 전달 준비 작업을 완료할 수 없습니다".to_owned())??;
+                let launch = tauri::async_runtime::spawn_blocking(move || {
+                    let launch = prepare(&directory, &target, &approved.1, &cancel, None)?;
+                    // 준비하는 동안 대상이 바뀌었으면 옛 설정으로 연 전달을 잠금 밖에서 버린다.
+                    if !with_saved_ssh(&directory, &target, |current| current.as_ref() == Some(&approved))? {
+                        return Err("승인된 SSH 접속 설정이 변경되었습니다".to_owned());
+                    }
+                    Ok(launch)
+                }).await.map_err(|_| "SSM 전달 준비 작업을 완료할 수 없습니다".to_owned())??;
                 let mut start = start;
                 start.connection = Some(launch.into_parts().1);
                 Ok(move || start.spawn().1)
@@ -858,7 +867,7 @@ fn saved_error(reason: &str) -> String {
 
 /// 저장할 때 띄우는 승인 창의 본문이다. SSH 서버 키가 등록되지 않았으면 `trust` 창으로 먼저 고정한다.
 fn describe_saved(directory: &Path, saved: &super::saved::Saved, route: &SavedRoute,
-                  trust: Option<&Confirm>, prepare: PrepareSsh) -> Result<String, String> {
+                  trust: Option<&Confirm>, prepare: PrepareSsh, cancel: &CancellationToken) -> Result<String, String> {
     let listen = std::net::SocketAddr::from(([127, 0, 0, 1], saved.local_port));
     match route {
         SavedRoute::Ssh((_, ssh)) => {
@@ -867,9 +876,9 @@ fn describe_saved(directory: &Path, saved: &super::saved::Saved, route: &SavedRo
             SshPlan::new(&forward, &forward, SshServerPolicy::FixedLocal).map_err(|error| format!("SSH 전달 설정: {error:?}"))?;
             // SSH-over-SSM은 핀이 없을 때만 전달을 열어 키를 고정하고, 계획을 버려 전달을 닫는다.
             let fingerprint = match &ssh.transport {
-                SshTransport::Ssm(_) => ssm_fingerprint(directory, &saved.target_id, ssh, trust, prepare)?.0,
+                SshTransport::Ssm(_) => ssm_fingerprint(directory, &saved.target_id, ssh, trust, prepare, cancel)?.0,
                 SshTransport::Direct {} => host_trust::trusted(directory, ssh, host_trust::Via::Direct,
-                    &host_trust::keyscan, trust, &CancellationToken::new())?,
+                    &host_trust::keyscan, trust, cancel)?,
             };
             Ok(format!("{}\n{fingerprint}\n{}", ssh_endpoint(ssh), route_label(&forward)))
         }
@@ -988,13 +997,13 @@ impl TunnelTabs {
         let route = with_saved_route(directory, &target_id, |route| route)?.ok_or(SAVED_ROUTE)?;
         let mut saved = super::saved::Saved { id: id.clone().unwrap_or_default(), target_id, host, remote_port, local_port, auto_start, approval: String::new() };
         saved_request(&saved, &route)?;
-        let prepare = {
+        let (prepare, ended) = {
             let mut doc = self.writable_document(epoch)?;
             if doc.approving { return Err(APPROVAL_PENDING.into()); }
             doc.approving = true;
-            doc.forward.0
+            (doc.forward.0, doc.ended.clone())
         };
-        let accepted = describe_saved(directory, &saved, &route, trust, prepare).and_then(|description| {
+        let accepted = describe_saved(directory, &saved, &route, trust, prepare, &ended).and_then(|description| {
             saved.approval = super::saved::approval(directory, &saved, &route)?;
             // 자동 시작만 바꾼 수정은 지문이 같아 다시 묻지 않는다.
             if previous.as_ref().is_some_and(|previous| previous.approval == saved.approval) { return Ok(true); }

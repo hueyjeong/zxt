@@ -1,9 +1,16 @@
 // 시험 전용 가짜 aws CLI다. `cli` 모드는 실제 aws CLI처럼 플러그인 역할의 자식을 띄우고 종료를 기다린다.
 // 인자: <모드> <수신 포트> <세션 ID> [출력할 포트]
+// ssh 인자(`-L <주소>:<포트>:…`)로 실행하면 가짜 ssh로 그 수신 주소에서 연결을 받는다.
 use std::{env, io::{Read, Write}, net::TcpListener, process::{Command, exit}, thread, time::Duration};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if let Some(forward) = args.iter().position(|arg| arg == "-L").map(|index| &args[index + 1]) {
+        let mut parts = forward.split(':');
+        let listener = bind(&format!("{}:{}", parts.next().unwrap(), parts.next().unwrap()));
+        for stream in listener.incoming() { drop(stream); }
+        return;
+    }
     let (mode, port, session) = (args[1].as_str(), args[2].as_str(), args[3].as_str());
     let printed = args.get(4).map_or(port, String::as_str);
     match mode {
@@ -44,10 +51,18 @@ fn main() {
 }
 
 fn plugin(port: &str, session: &str, printed: &str) {
+    let listener = bind(&format!("127.0.0.1:{port}"));
+    let mut out = std::io::stdout();
+    write!(out, "\r\nStarting session with SessionId: {session}\r\nPort {printed} opened for sessionId {session}.\r\nWaiting for connections...\r\n\r\n").unwrap();
+    out.flush().unwrap();
+    serve(listener, session);
+}
+
+fn bind(address: &str) -> TcpListener {
     // 일부 Windows 환경은 bind에서 일시적인 WSAEFAULT를 돌려준다. 포트 사용 중만 실패로 본다.
     let mut attempts = 0;
-    let listener = loop {
-        match TcpListener::bind(format!("127.0.0.1:{port}")) {
+    loop {
+        match TcpListener::bind(address) {
             Ok(listener) => break listener,
             Err(error) if error.kind() != std::io::ErrorKind::AddrInUse && attempts < 200 => {
                 attempts += 1;
@@ -55,10 +70,10 @@ fn plugin(port: &str, session: &str, printed: &str) {
             }
             Err(error) => panic!("{error}"),
         }
-    };
-    let mut out = std::io::stdout();
-    write!(out, "\r\nStarting session with SessionId: {session}\r\nPort {printed} opened for sessionId {session}.\r\nWaiting for connections...\r\n\r\n").unwrap();
-    out.flush().unwrap();
+    }
+}
+
+fn serve(listener: TcpListener, session: &str) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         println!("\nConnection accepted for session [{session}]");

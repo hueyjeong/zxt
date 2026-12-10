@@ -25,6 +25,9 @@ use windows::Readiness;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(super) static TEST_PROGRAM: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
 pub(super) type SavedSsh = (std::num::NonZeroU64, Ssh);
 pub(super) const AUTH_REQUIRED: &str = "SSH 전달에는 Agent, 키 파일 또는 저장된 비밀번호 인증이 필요합니다";
 
@@ -219,6 +222,9 @@ fn base_command(connection: &ConnectionPlan) -> Result<(Command, crate::ssh::Inv
     let call = if saved { connection.saved_invocation(Client::Ssh) } else { connection.invocation(Client::Ssh) }
         .map_err(|error| format!("SSH 전달 준비: {error:?}"))?;
     let mut command = Command::new(call.program);
+    // 시험은 OpenSSH 대신 가짜 ssh 실행 파일을 넣는다.
+    #[cfg(test)]
+    if let Some(program) = TEST_PROGRAM.lock().unwrap().clone() { command = Command::new(program); }
     command.args(&call.args[..2]);
     command.args(["-o", if saved { "NumberOfPasswordPrompts=1" } else { "BatchMode=yes" }, "-o", "ConnectTimeout=10"]);
     for &(key, value) in call.environment {

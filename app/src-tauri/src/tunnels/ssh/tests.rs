@@ -244,3 +244,62 @@ mod loopback {
         assert_eq!(wait(&mut tunnels, id, &reopened), StateKind::Ready);
     }
 }
+
+/// 전달 자식을 닫으면 ssh 자식이 먼저 멈추고 그 뒤에 접속 계획의 SSM 전달이 닫힌다.
+#[test]
+fn closing_stops_the_ssh_child_before_the_forward() {
+    use crate::ssh::{ApprovedHost, Authentication, Endpoint, Transport, TrustStore};
+    use std::sync::{Arc, Mutex};
+    use crate::tunnels::{Destination, Observation, Transport as _};
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+    const SHA: &str = "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ";
+
+    /// 닫힐 때 ssh 자식 역할 프로세스가 아직 수신 중인지 기록한다.
+    struct Probe { child: SocketAddr, seen: Arc<Mutex<Vec<&'static str>>> }
+    impl crate::tunnels::Transport for Probe {
+        fn observe(&mut self) -> Observation { Observation::Listening }
+        fn close(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let alive = TcpStream::connect_timeout(&self.child, Duration::from_millis(500)).is_ok();
+            self.seen.lock().unwrap().push(if alive { "전달 닫힘(ssh 실행 중)" } else { "전달 닫힘" });
+        }
+    }
+
+    // ssh 자식 역할: 가짜 CLI 픽스처의 수신 모드다. 종료되면 연결이 거부된다.
+    let child_address = crate::tunnels::ssm::tests::bind_loopback().local_addr().unwrap();
+    let port = child_address.port().to_string();
+    let mut command = Command::new(crate::tunnels::ssm::tests::fixture_program());
+    command.args(["plugin", &port, "fixture-session", &port]);
+    silent(&mut command);
+    let child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect_timeout(&child_address, Duration::from_millis(200)).is_err() {
+        assert!(Instant::now() < deadline, "ssh 자식 역할 프로세스가 수신하지 않습니다");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let store = TrustStore::create(&root.path().join(crate::ssh::TRUST_DIRECTORY)).unwrap();
+    let endpoint = Endpoint::new("dev.example.test", 2222).unwrap();
+    let approved = ApprovedHost::confirm(&endpoint, &endpoint, SHA).unwrap();
+    store.register(&approved, KEY).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let forward = Box::new(Probe { child: child_address, seen: seen.clone() });
+    let connection = Arc::new(ConnectionPlan::prepare(&store, &approved, "deploy",
+        Transport::Ssm { port: 40022, forward }, Authentication::Agent { public_key: KEY }).unwrap());
+    let route = Route::SshLocal { server: "ssh-server".into(), listen: SocketAddr::from(([127, 0, 0, 1], 15441)),
+        destination: Destination { host: "127.0.0.1".into(), port: 5432 } };
+    let plan = SshPlan::new(&route, &route, SshServerPolicy::FixedLocal).unwrap();
+    let mut configured = Command::new(crate::tunnels::ssm::tests::fixture_program());
+    let readiness = Readiness::configure(&mut configured, crate::tunnels::ssm::tests::fixture_program(), &plan).unwrap();
+    let forward = SshChild {
+        child, readiness, plan, deadline: Instant::now(), ready: false,
+        #[cfg(any(windows, target_os = "linux"))]
+        _exchange: None,
+        _connection: connection,
+    };
+    drop(forward);
+    assert_eq!(*seen.lock().unwrap(), ["전달 닫힘"]);
+}

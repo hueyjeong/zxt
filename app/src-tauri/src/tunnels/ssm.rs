@@ -629,6 +629,14 @@ fn fixture_verified(mode: &str, listen: SocketAddr, printed: Option<u16>, verify
     )
 }
 
+/// `open_ssh_forward`와 같은 대기·취소 경로를 가짜 CLI 트리로 실행한다. 플러그인이 수신하고 세션 확인이 통과한다.
+#[cfg(test)]
+pub(crate) fn fixture_ssh_forward(cancel: &CancellationToken, terminated: Arc<std::sync::atomic::AtomicBool>) -> Result<(u16, SsmChild), String> {
+    ready_on_free_port(cancel, || tests::bind_loopback().local_addr(), |listen| {
+        fixture_child("cli", listen, None, Ok(tests::SESSION), Some(terminated.clone()))
+    })
+}
+
 /// `open_ssh_forward`와 같은 대기·취소 경로를 가짜 CLI 트리로 실행한다. 플러그인은 bind 없이 준비 문장을 출력하고,
 /// 세션 확인은 `held`로 알린 뒤 전달이 닫힐 때까지 붙잡아 준비 중으로 둔다.
 #[cfg(test)]

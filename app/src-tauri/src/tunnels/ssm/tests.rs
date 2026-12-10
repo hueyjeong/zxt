@@ -14,7 +14,7 @@ mod live;
 pub(super) const SESSION: &str = "fixture-0123456789abcdef0";
 const NODE: &str = "i-0123456789abcdef0";
 
-pub(super) fn fixture_program() -> &'static Path {
+pub(in crate::tunnels) fn fixture_program() -> &'static Path {
     static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
     PROGRAM.get_or_init(|| {
         let root = tempfile::tempdir().unwrap().keep();

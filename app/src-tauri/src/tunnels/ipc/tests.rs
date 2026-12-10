@@ -1078,7 +1078,7 @@ struct Gate { opened: AtomicUsize, waiting: AtomicUsize, closed: AtomicUsize, bl
 #[allow(clippy::declare_interior_mutable_const)]
 const GATE: Gate = Gate { opened: AtomicUsize::new(0), waiting: AtomicUsize::new(0), closed: AtomicUsize::new(0),
     block: std::sync::atomic::AtomicBool::new(false) };
-static GATES: [Gate; 5] = [GATE; 5];
+static GATES: [Gate; 6] = [GATE; 6];
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -1265,4 +1265,123 @@ fn saved_ssh_over_ssm_tunnels_prepare_concurrently_and_keep_a_running_preparatio
     assert_eq!(gate.opened.load(SeqCst), 2);
     tabs.navigate(false);
     until(|| gate.closed.load(SeqCst) == 2);
+}
+
+#[test]
+fn navigation_cancels_the_first_connect_forward_before_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    ssm_ssh_target(directory, false);
+    let (tabs, handle) = ssm_ssh_tabs::<5>(directory);
+    let gate = &GATES[5];
+    gate.block.store(true, SeqCst);
+    let trust: Confirm = Arc::new(|_, cancel: &CancellationToken| {
+        if cancel.is_cancelled() { return Err("확인 창이 취소되었습니다".into()); }
+        Ok(true)
+    });
+    let result = thread::scope(|scope| {
+        let start = scope.spawn(|| tabs.start_trusting(0, directory, &handle, local(15438), Some(&trust), |_| panic!("승인 창을 열었습니다")));
+        until(|| gate.waiting.load(SeqCst) == 1);
+        // 승인 대기 중에는 다른 시작이 막히고, 문서가 끝나면 전달 대기가 끊긴다.
+        assert_eq!(tabs.start(0, directory, &handle, local(15439), |_| Ok(true)).unwrap_err(), APPROVAL_PENDING);
+        tabs.navigate(false);
+        start.join().unwrap()
+    });
+    assert_eq!(result.unwrap_err(), "확인 창이 취소되었습니다");
+    assert_eq!((gate.waiting.load(SeqCst), gate.closed.load(SeqCst)), (0, 1));
+    assert!(!tabs.0.lock().unwrap().approving);
+}
+
+// Integration W3: 가짜 aws CLI·플러그인 트리(`tunnels/ssm/fixture.rs`)로 실제 전달 프로세스를 띄운다.
+static TERMINATED: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+static FORWARD_PORT: [std::sync::atomic::AtomicU16; 2] = [const { std::sync::atomic::AtomicU16::new(0) }; 2];
+
+struct Flag(usize);
+impl Drop for Flag {
+    fn drop(&mut self) { TERMINATED[self.0].store(true, SeqCst); }
+}
+
+fn fixture_open<const N: usize>(_: &crate::connections::profile::Ssm, port: u16, cancel: &CancellationToken)
+    -> Result<(u16, super::super::ssm::SsmChild), String>
+{
+    assert_eq!(port, 2222);
+    let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (forward, child) = super::super::ssm::fixture_ssh_forward(cancel, terminated.clone())?;
+    FORWARD_PORT[N].store(forward, SeqCst);
+    // 원격 세션 종료 작업이 실행되면 시험 쪽 표지에 옮긴다.
+    thread::spawn(move || {
+        let _flag = Flag(N);
+        while !terminated.load(SeqCst) { thread::sleep(Duration::from_millis(10)); }
+    });
+    Ok((forward, child))
+}
+
+fn fixture_prepare<const N: usize>(config: &Path, id: &str, ssh: &Ssh, cancel: &CancellationToken, trust: Option<&Confirm>)
+    -> Result<DirectLaunch, String>
+{
+    let endpoint = crate::ssh::Endpoint::new(&ssh.host, ssh.port).map_err(|error| format!("{error:?}"))?;
+    terminal::prepare_saved_with(config, id, ssh, &endpoint, cancel, trust, |_, host, port, _| {
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(port, FORWARD_PORT[N].load(SeqCst));
+        Ok(format!("[{host}]:{port} {PINNED_KEY}"))
+    }, fixture_open::<N>)
+}
+
+fn closed(port: u16) -> bool {
+    TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).is_err()
+}
+
+#[test]
+fn executable_forward_first_connect_refusal_ends_the_forward_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    ssm_ssh_target(directory, false);
+    let tabs = TunnelTabs::default();
+    tabs.0.lock().unwrap().forward = SshForward(fixture_prepare::<0>);
+    let handle = tabs.open(0, directory, "ssh-server".into(), "SSM SSH 탭".into()).unwrap();
+    let refuse: Confirm = Arc::new(|description, _: &CancellationToken| {
+        // 확인 창이 뜰 때 가짜 플러그인이 전달 포트에서 수신 중이다.
+        assert!(!closed(FORWARD_PORT[0].load(SeqCst)), "{description}");
+        Ok(false)
+    });
+    let result = tabs.start_trusting(0, directory, &handle, local(15440), Some(&refuse), |_| panic!("승인 창을 열었습니다"));
+    assert_eq!(result.unwrap_err(), crate::ssh::host_trust::DECLINED);
+    until(|| TERMINATED[0].load(SeqCst));
+    assert!(closed(FORWARD_PORT[0].load(SeqCst)));
+    assert!(tabs.document(0).unwrap().tunnels.entries.is_empty());
+}
+
+/// 핀이 있는 대상: 가짜 전달 → 가짜 ssh(`-L` 수신) → 준비 완료 → 닫기 뒤 둘 다 종료.
+/// Windows 준비 판정은 ssh 자식이 수신 소켓을 소유하는지만 본다. Unix 판정은 ssh 제어 명령이 필요하다.
+#[cfg(windows)]
+#[test]
+fn executable_pinned_tunnel_becomes_ready_and_closes_both_processes() {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) { *super::super::ssh::TEST_PROGRAM.lock().unwrap() = None; }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path();
+    ssm_ssh_target(directory, true);
+    let tabs = TunnelTabs::default();
+    tabs.0.lock().unwrap().forward = SshForward(fixture_prepare::<1>);
+    let handle = tabs.open(0, directory, "ssh-server".into(), "SSM SSH 탭".into()).unwrap();
+    *super::super::ssh::TEST_PROGRAM.lock().unwrap() = Some(super::super::ssm::tests::fixture_program().to_owned());
+    let _restore = Restore;
+    let listen = super::super::ssm::tests::bind_loopback().local_addr().unwrap().port();
+    tabs.start(0, directory, &handle, local(listen), |_| Ok(true)).unwrap().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = tabs.snapshot(0, &handle).unwrap().remove(0);
+        match status.state {
+            "ready" => break,
+            "starting" => assert!(std::time::Instant::now() < deadline, "준비 시간 초과"),
+            state => panic!("{state}: {:?}", status.error),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!closed(listen) && !closed(FORWARD_PORT[1].load(SeqCst)));
+    tabs.close(0, &handle).unwrap();
+    until(|| TERMINATED[1].load(SeqCst));
+    assert!(closed(listen) && closed(FORWARD_PORT[1].load(SeqCst)));
 }
