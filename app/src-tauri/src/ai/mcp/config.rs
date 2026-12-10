@@ -145,12 +145,15 @@ pub(crate) fn digest(definition: &Definition) -> String {
     hex(&Sha256::digest(canonical.to_string().as_bytes()))
 }
 
-/// 네이티브 확인 창 문구다. env·헤더는 `${VAR}`를 바꾸지 않은 원문 값을 보인다. 이 문구는 WebView로 보내지 않는다.
+/// 확인 창 문구의 상한이다. 넘는 정의는 자르지 않고 설정 오류로 둔다(뒤쪽에 숨긴 값이 보이지 않게 된다).
+pub(crate) const MAX_APPROVAL: usize = 2000;
+
+/// 네이티브 확인 창 문구다. 자르지 않는다. env·헤더는 `${VAR}`를 바꾸지 않은 원문 값을 보인다. 이 문구는 WebView로 보내지 않는다.
 pub(crate) fn approval_text(name: &str, definition: &Definition, program: Option<&Path>) -> String {
     match definition {
         Definition::Stdio { command, args, cwd, raw, .. } => {
             let mut line = vec![shown(&program.map_or_else(|| command.clone(), |path| path.display().to_string()))];
-            line.extend(args.iter().map(|arg| capped(arg)));
+            line.extend(args.iter().map(|arg| shown(arg)));
             format!("MCP 서버: {name}\n명령: {}\n작업 위치: {}\nenv: {}\n\n이 서버를 실행할까요?",
                 line.join(" "), cwd.as_deref().map_or_else(|| "기본".into(), shown), pairs_or_none(raw))
         }
@@ -158,14 +161,8 @@ pub(crate) fn approval_text(name: &str, definition: &Definition, program: Option
     }
 }
 
-/// 값 하나는 200자까지 보이고 넘으면 전체 길이를 붙인다.
-fn capped(text: &str) -> String {
-    let count = text.chars().count();
-    if count <= 200 { shown(text) } else { format!("{}… (전체 {count}자)", shown(&text.chars().take(200).collect::<String>())) }
-}
-
 fn pairs_or_none(pairs: &[(String, String)]) -> String {
-    if pairs.is_empty() { "없음".into() } else { pairs.iter().map(|(name, value)| format!("{}={}", shown(name), capped(value))).collect::<Vec<_>>().join(", ") }
+    if pairs.is_empty() { "없음".into() } else { pairs.iter().map(|(name, value)| format!("{}={}", shown(name), shown(value))).collect::<Vec<_>>().join(", ") }
 }
 
 /// 확인 창에서 줄을 위조하지 못하게 제어·서식 문자를 드러낸다.
@@ -347,7 +344,7 @@ mod tests {
         let stdio = stdio(&["-y", "srv\n가짜: 줄", &long], None, &[("NODE_OPTIONS", "--import=data:,x"), ("API_KEY", "${API_KEY}")], "expanded-secret");
         let text = approval_text("files", &stdio, Some(Path::new("/usr/bin/npx")));
         assert!(text.contains("명령: /usr/bin/npx -y srv\\u{a}가짜: 줄 "), "{text}");
-        assert!(text.contains(&format!("{}… (전체 250자)", "x".repeat(200))), "{text}");
+        assert!(text.contains(&format!(" {long}\n")), "{text}");
         assert!(text.contains("env: NODE_OPTIONS=--import=data:,x, API_KEY=${API_KEY}"), "{text}");
         let http = http("https://mcp.example.test", &[("Authorization", "Bearer ${GH_TOKEN}")], "Bearer expanded-secret");
         let text = approval_text("web", &http, None);
