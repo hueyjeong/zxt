@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { FolderOpen, KeyRound, RefreshCw, Search, Trash2, Vault, X } from "lucide-react";
-import type { KeyKind, PasswordActions, PasswordIdentity, VaultItem } from "../connectionIpc";
+import type { KeyKind, PasswordActions, PasswordIdentity, VaultItem, VaultProvider } from "../connectionIpc";
 import { DeleteDialog } from "../DeleteDialog";
 import type { SshAuth, SshInput } from "../profiles";
 import { editError, identityKey, passwordIdentity, splitHostInput } from "../sessionEditorState";
@@ -65,6 +65,8 @@ function PasswordStatus({ ssh, password, vault }: Readonly<{ ssh: SshInput; pass
   const vaultItem = section(section(useSettings(), "profiles"), targetId).vaultItem;
   const [query, setQuery] = useState<string>();
   const [items, setItems] = useState<readonly VaultItem[]>();
+  // 1Password 항목 ID는 `<보관함 ID>/<항목 ID>`다. 기록된 항목의 금고를 처음 값으로 쓴다.
+  const [provider, setProvider] = useState<VaultProvider>(() => typeof vaultItem === "string" && vaultItem.includes("/") ? "1password" : "bitwarden");
   const [notice, setNotice] = useState<string>();
   const searching = query !== undefined;
   const { vaultSearch, vaultClose } = actions;
@@ -88,7 +90,7 @@ function PasswordStatus({ ssh, password, vault }: Readonly<{ ssh: SshInput; pass
       setBusy(false);
     }
   }
-  const search = () => vaultSearch && query?.trim() && void run(async () => setItems(await vaultSearch(query)), "검색 중");
+  const search = () => vaultSearch && query?.trim() && void run(async () => setItems(await vaultSearch(query, provider)), "검색 중");
   /** 확인 창에서 저장하면 항목 ID를 설정에 남긴다. 다시 가져오기는 끝난 뒤 바로 잠근다. */
   const importItem = (itemId: string, close: boolean) => identity && vaultImport && void run(async () => {
     if (!await vaultImport(identity, itemId, close)) return;
@@ -129,6 +131,11 @@ function PasswordStatus({ ssh, password, vault }: Readonly<{ ssh: SshInput; pass
     </span>
     {searching && <div className="vault-search">
       <span className="path-input">
+        <select aria-label="금고" value={provider} disabled={busy}
+          onChange={event => { setProvider(event.target.value as VaultProvider); setItems(undefined); }}>
+          <option value="bitwarden">Bitwarden</option>
+          <option value="1password">1Password</option>
+        </select>
         <input aria-label="금고 검색" value={query} spellCheck={false} onChange={event => setQuery(event.target.value)}
           onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); search(); } }} />
         <IconButton icon={Search} label="검색" disabled={busy || !query.trim()} onClick={search} />
