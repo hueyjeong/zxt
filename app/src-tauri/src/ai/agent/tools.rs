@@ -106,6 +106,12 @@ pub(super) trait Host {
     /// 남은 결정을 버린다.
     fn close(&self);
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome;
+    /// 켜진 MCP 서버를 시작하고 도구 정의를 돌려준다. 처음 보는 서버 정의는 네이티브 확인 창을 거친다.
+    async fn mcp_tools(&self) -> Vec<Tool> { Vec::new() }
+    /// 모델 도구 이름의 서버와 원래 도구 이름이다.
+    async fn mcp_resolve(&self, _name: &str) -> Option<(String, String)> { None }
+    /// 도구 결과 텍스트다. MCP 오류 결과는 `Err`이다.
+    async fn mcp_call(&self, _server: &str, _tool: &str, _args: &Value) -> std::result::Result<String, String> { Err("MCP 서버 없음".into()) }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -342,6 +348,66 @@ async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn
                 format!("실패: {detail}\n{}", outcome.output)
             }
         }));
+    }
+    Ok(results)
+}
+
+/// MCP 도구 호출을 하나씩 카드로 결정받아 부른다. 판정은 `mcp:` 규칙만 보고(기본 확인), 결과는 신뢰할 수 없는 블록으로 감싼다.
+pub(super) async fn run_mcp(host: &impl Host, calls: Vec<(usize, &str, &Value)>, limit: usize, next: &mut u64,
+    emit: &impl Fn(Event) -> Result<()>, token: &CancellationToken) -> Result<Vec<(usize, String)>> {
+    let mut results = Vec::with_capacity(calls.len());
+    for (index, name, args) in calls {
+        *next += 1;
+        if token.is_cancelled() { results.push((index, "취소됨".into())); continue; }
+        let resolved = host.mcp_resolve(name).await;
+        let verdict = permission::classify_mcp(name, &host.permissions().await);
+        let skip = if host.policy().0 { Some("정책 차단") } else if resolved.is_none() { Some("MCP 도구 없음") }
+            else if verdict == Verdict::Deny { Some("정책 거부") } else { None };
+        let (server, tool) = resolved.unwrap_or_default();
+        let shown = if args.is_null() { "{}".into() } else { args.to_string() };
+        let pattern = format!("mcp:{}", name.strip_prefix("mcp__").unwrap_or(name));
+        let item = Item {
+            index, batch_id: next.to_string(), position: 0, count: 1,
+            verdict: std::sync::Mutex::new(if verdict == Verdict::Allow { "auto" } else { "ask" }),
+            call_id: next.to_string(), target_id: format!("mcp:{server}"), target: format!("MCP {server}"), revision: 0,
+            command: shown, cwd: None, skip, title: tool.chars().take(40).collect(), explanation: None, steps: None, risk: Risk::Normal,
+            shell_known: true, shell: Shell::Posix, segments: None, suggestion: Some(pattern.clone()), remote: false,
+        };
+        if let Some(reason) = skip {
+            emit(item.card("skipped", None, Some(reason.into()), None))?;
+            results.push((index, format!("실행 안 함({reason})")));
+            continue;
+        }
+        host.open(&item.batch_id, vec![super::Call { id: item.call_id.clone(), danger: false, rule: Some((pattern, "*".into())) }]);
+        let _close = Close(host);
+        emit(item.card(if verdict == Verdict::Allow { "queued" } else { "pending" }, None, None, None))?;
+        let decision = match verdict {
+            Verdict::Allow | Verdict::Deny => settled(verdict, host.settle(&item.call_id)),
+            Verdict::Ask => host.decide(&item.call_id, token, &|permissions| permission::classify_mcp(name, permissions)).await,
+        };
+        match decision {
+            Decision::Deny => {
+                emit(item.card("skipped", None, Some("정책 거부".into()), None))?;
+                results.push((index, "실행 안 함(정책 거부)".into()));
+                continue;
+            }
+            Decision::Reject if token.is_cancelled() => { results.push((index, "취소됨".into())); continue; }
+            Decision::Reject => {
+                emit(item.card("rejected", None, None, None))?;
+                results.push((index, "사용자가 거부했습니다".into()));
+                continue;
+            }
+            Decision::Run => {}
+        }
+        emit(item.card("running", None, None, None))?;
+        let outcome = host.mcp_call(&server, &tool, args).await;
+        let text = match &outcome { Ok(text) | Err(text) => text.clone() };
+        emit(match &outcome {
+            Ok(_) => item.card("exited", Some(0), None, Some(bounded(&text, CARD_OUTPUT))),
+            Err(_) => item.card("failed", None, Some("도구 오류".into()), Some(bounded(&text, CARD_OUTPUT))),
+        })?;
+        let wrapped = crate::ai::mcp::config::untrusted(&server, &tool, &text, limit);
+        results.push((index, if outcome.is_ok() { wrapped } else { format!("도구 오류\n{wrapped}") }));
     }
     Ok(results)
 }

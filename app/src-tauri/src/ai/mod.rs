@@ -6,6 +6,7 @@ pub mod cli;
 pub(crate) mod control;
 pub(crate) mod execution;
 pub(crate) mod ipc;
+pub(crate) mod mcp;
 mod ollama;
 pub(crate) mod providers;
 pub(crate) mod session_selection;

@@ -269,20 +269,34 @@ fn risky_powershell(words: &[String]) -> bool {
 pub(super) enum Mode { #[default] Ask, ReadAuto, FullAuto }
 
 /// `run:<토큰 접두>` 규칙이다. 끝의 ` *`는 인자 유무와 무관하게 일치한다.
+/// `mcp:<서버>__<도구>` 규칙은 `mcp`에 담고 명령에는 맞추지 않는다. 끝의 `*`는 그 앞까지의 접두와 일치한다.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Rule { tokens: Vec<String>, rest: bool, target: String }
+struct Rule { tokens: Vec<String>, rest: bool, target: String, mcp: Option<String> }
 
 impl Rule {
     fn parse(value: &Value) -> Option<Self> {
-        let pattern = value.get("pattern")?.as_str()?.strip_prefix("run:")?;
+        let pattern = value.get("pattern")?.as_str()?;
+        if let Some(tool) = pattern.strip_prefix("mcp:") {
+            return (!tool.is_empty()).then(|| Self { tokens: Vec::new(), rest: false, target: "*".into(), mcp: Some(tool.to_owned()) });
+        }
+        let pattern = pattern.strip_prefix("run:")?;
         let target = value.get("target").and_then(Value::as_str).unwrap_or("*").to_owned();
         let (pattern, rest) = pattern.strip_suffix(" *").map_or((pattern, false), |pattern| (pattern, true));
         let tokens: Vec<String> = pattern.split_whitespace().map(str::to_owned).collect();
-        (!tokens.is_empty()).then_some(Self { tokens, rest, target })
+        (!tokens.is_empty()).then_some(Self { tokens, rest, target, mcp: None })
+    }
+
+    /// `tool`은 모델 도구 이름에서 `mcp__`를 뺀 `<서버>__<도구>`다.
+    fn matches_mcp(&self, tool: &str) -> bool {
+        self.mcp.as_deref().is_some_and(|pattern| match pattern.strip_suffix('*') {
+            Some(prefix) => tool.starts_with(prefix),
+            None => tool == pattern,
+        })
     }
 
     /// 명령 이름은 위험 판정과 같은 방식으로 정규화해 비교한다(`/bin/rm`, `& Remove-Item`, `kubectl.exe`, `2>x rm`).
     fn matches(&self, words: &[String], target: &str, shell: Shell) -> bool {
+        if self.mcp.is_some() { return false; }
         let Some((at, first)) = command(words, shell) else { return false };
         let words = &words[at + 1..];
         let (head, tokens) = self.tokens.split_first().expect("빈 규칙은 parse가 거른다");
@@ -668,6 +682,14 @@ pub(super) fn classify(command: &str, segments: Option<&[Segment]>, permissions:
     let opens = shell == Shell::PowerShell && segments.iter().enumerate().skip(1).any(|(at, segment)| PIPE_OPENERS.contains(&name(segment).as_str())
         && !(name(segment) == "select-string" && name(&segments[at - 1]) == "get-content"));
     if permissions.mode == Mode::ReadAuto && piped && !opens && segments.iter().all(|segment| read_only(segment, shell, remote)) { Verdict::Allow } else { Verdict::Ask }
+}
+
+/// MCP 도구 호출의 판정이다. 모드와 무관하게 `deny` > `ask` > `allow` 규칙 순이고, 규칙이 없으면 묻는다.
+pub(super) fn classify_mcp(tool: &str, permissions: &Permissions) -> Verdict {
+    let tool = tool.strip_prefix("mcp__").unwrap_or(tool);
+    let hit = |rules: &[Rule]| rules.iter().any(|rule| rule.matches_mcp(tool));
+    if hit(&permissions.deny) { Verdict::Deny } else if hit(&permissions.ask) { Verdict::Ask }
+    else if hit(&permissions.allow) { Verdict::Allow } else { Verdict::Ask }
 }
 
 /// **항상 허용** 제안 패턴이다. "명령 + 첫 하위 명령"까지이고, 규칙이 자동 실행으로 이어질 수 있는 단일 명령에만 낸다.
