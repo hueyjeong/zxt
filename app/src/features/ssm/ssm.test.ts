@@ -292,6 +292,11 @@ describe("SSM 선택", () => {
     expect(nodeRadios().map((radio) => radio.value)).toEqual(["i-00000003"]);
     await choose("온라인 노드", "i-00000003");
     expect(selected()).toEqual({ profile: "alpha", region: east, instanceId: "i-00000003" });
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "batch");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(nodeRadios().map((radio) => [radio.value, radio.checked])).toEqual([["i-00000001", false], ["i-00000003", true]]);
     expect(host.querySelector("datalist")?.querySelector(`option[value="${east}"]`)).not.toBeNull();
   });
 });

@@ -74,11 +74,11 @@ function RegionField({ state, input, regions }: { state: SsmSelection; input: Fi
 
 const nodeName = (node: SsmOnlineNode) => node.name ?? node.instanceId;
 
-/** 이름순으로 두고, 검색어가 있으면 빠른 열기와 같은 점수로 다시 줄 세운다. */
-export function rankNodes(nodes: readonly SsmOnlineNode[], query: string) {
+/** 이름순으로 두고, 검색어가 있으면 빠른 열기와 같은 점수로 다시 줄 세운다. 고른 노드는 검색어와 맞지 않아도 남긴다. */
+export function rankNodes(nodes: readonly SsmOnlineNode[], query: string, selectedId?: string | null) {
   return nodes
     .map((node) => ({ node, score: score([node.name, node.instanceId, node.ip, node.platform].filter(Boolean).join(" "), query) }))
-    .filter((result) => result.score > 0)
+    .filter((result) => result.score > 0 || result.node.instanceId === selectedId)
     .sort((a, b) => b.score - a.score || nodeName(a.node).localeCompare(nodeName(b.node))
       || a.node.instanceId.localeCompare(b.node.instanceId))
     .map((result) => result.node);
@@ -95,7 +95,7 @@ function NodeList({ state }: { state: SsmSelection }) {
     <label>노드 검색{" "}<input type="search" value={query} disabled={disabled} spellCheck={false}
       onChange={(event) => setQuery(event.currentTarget.value)} /></label>
     <div role="radiogroup" aria-label="온라인 노드" className="ssm-node-list">
-      {rankNodes(nodes, query).map((node) => (
+      {rankNodes(nodes, query, selectedId).map((node) => (
         <label key={node.instanceId}>
           <input type="radio" name={group} value={node.instanceId} disabled={disabled}
             checked={selectedId === node.instanceId} onChange={() => chooseNode(node.instanceId)} />
