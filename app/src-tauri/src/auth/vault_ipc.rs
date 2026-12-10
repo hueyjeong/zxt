@@ -169,9 +169,11 @@ async fn opened(session: &VaultSession, caller: &Webview, document: u64) -> Resu
 
 /// 확인 창에 넣는 금고 값이다. 제어 문자는 `\u{..}`로 바꾸고 80자에서 자른다.
 fn shown(text: &str) -> String {
-    // 제어 문자와 글자 순서를 바꾸는 서식 문자(양방향, 폭 없는 문자)를 드러낸다.
+    // 제어 문자, 줄 구분 문자, 보이지 않거나 글자 순서를 바꾸는 서식 문자(Cf)를 드러낸다.
+    // 표준 라이브러리와 의존성에 유니코드 범주 판정이 없어 해당 범위를 직접 적는다.
     let hidden = |c: char| c.is_control()
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+        || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}');
     let mut shown: String = text.chars().take(80).flat_map(|c| {
         if hidden(c) { c.escape_unicode().collect::<Vec<_>>() } else { vec![c] }
     }).collect();
@@ -307,6 +309,9 @@ mod tests {
         assert!(text.contains("x\\u{a}대상: 가짜") && text.contains('…'), "{text}");
         let reversed = confirm_text(&Item { name: "a\u{202E}b\u{2066}c\u{200B}".into(), username: None, id: String::new() }, "t", "a@h:22");
         assert!(reversed.contains("a\\u{202e}b\\u{2066}c\\u{200b}"), "{reversed}");
+        // 줄 구분 문자로 확인 창의 줄을 위조하지 못한다.
+        let forged = confirm_text(&Item { name: "a\u{2028}대상: 가짜\u{2029}\u{00AD}\u{E0041}".into(), username: None, id: String::new() }, "t", "a@h:22");
+        assert!(forged.contains("a\\u{2028}대상: 가짜\\u{2029}\\u{ad}\\u{e0041}"), "{forged}");
     }
 
     #[test]
