@@ -16,9 +16,9 @@ vi.mock("../ssm/ssmDiscovery", () => ({
     firstLogin: async () => ({ ok: true, value: undefined }),
     openInstallGuide: async () => ({ ok: true, value: undefined }),
     configuredRegion: async () => ({ ok: true, value: "ap-northeast-2" }),
-    listOnlineNodes: async () => ({ ok: true, value: [
+    listOnlineNodes: async () => ({ ok: true, value: { caller: null, nodes: [
       { instanceId: "i-0123456789abcdef0", name: "web" }, { instanceId: "i-0fedcba9876543210", name: "api" },
-    ] }),
+    ] } }),
     relogin: async () => ({ ok: true, value: undefined }),
   }),
 }));

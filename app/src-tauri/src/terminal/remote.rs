@@ -39,6 +39,8 @@ pub(crate) enum RemoteClose {
 pub(crate) struct Target {
     scope: Scope,
     instance_id: String,
+    /// 저장 때 연결 시험으로 확인한 계정. 시작 때의 STS 계정이 다르면 `CallerChanged`다.
+    account: Option<String>,
     #[cfg(test)]
     pub(super) fixture: Option<std::path::PathBuf>,
 }
@@ -49,9 +51,15 @@ impl Target {
         Ok(Self {
             scope,
             instance_id: instance_id.into(),
+            account: None,
             #[cfg(test)]
             fixture: None,
         })
+    }
+
+    pub(super) fn expect_account(mut self, account: Option<&str>) -> Self {
+        self.account = account.map(str::to_owned);
+        self
     }
 
     pub(super) async fn prepare_control(&self, binding: &Arc<ControlBinding>) -> Result<Remote, String> {
@@ -79,6 +87,7 @@ impl Target {
         let node = cli.online_nodes(&self.scope, cancel).await.map_err(start_error)?
             .into_iter().find(|node| node.instance_id() == self.instance_id)
             .ok_or_else(|| start_error(CliError::TargetNotConnected))?;
+        node.require_account(self.account.as_deref()).map_err(start_error)?;
         cli.check_plugin(cancel).await.map_err(start_error)?;
         let request = cli.prepare_document_start(&self.scope, &node, document, cancel).map_err(start_error)?;
         Ok(Remote {
@@ -416,6 +425,7 @@ pub(crate) fn start_error(error: CliError) -> String {
         CliError::CredentialsExpired => "자격 증명 만료",
         CliError::Cancelled => "시작 취소",
         CliError::CallerChanged => "AWS 프로필의 신원이 바뀌었습니다",
+        CliError::InteractiveRequired => "입력이 필요한 AWS 프로필",
         CliError::InvalidProfile => "AWS 프로필 이름 오류",
         CliError::ProfileNotFound => "AWS 프로필 없음",
         CliError::UnsupportedProfile => "지원하지 않는 AWS 프로필",

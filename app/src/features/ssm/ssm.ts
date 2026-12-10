@@ -2,14 +2,18 @@ import { useEffect, useRef, useState } from "react";
 
 export type SsmScope = Readonly<{ profile: string; region: string }>;
 export type SsmTarget = SsmScope & Readonly<{ instanceId: string }>;
-export type SsmProfileKind = "sso" | "login";
+export const ssmProfileKinds = ["sso", "login", "static", "process", "role"] as const;
+export type SsmProfileKind = typeof ssmProfileKinds[number];
 export type SsmProfile = Readonly<{ name: string; kind: SsmProfileKind }>;
 export type SsmInstallGuide = "awsCli" | "plugin";
 export type SsmOnlineNode = Readonly<{ instanceId: string; name?: string; ip?: string; platform?: string }>;
+/** 노드 목록을 조회한 STS 호출자. 노드가 없으면 비어 있다. */
+export type SsmCaller = Readonly<{ account: string; arn: string }>;
+export type SsmInventory = Readonly<{ caller: SsmCaller | null; nodes: readonly SsmOnlineNode[] }>;
 /** Rust `ssm::ipc::Code`와 같은 목록이다. */
 export const ssmFailures = [
   "InvalidRequest", "RequestLimit", "Cancelled", "AwsCliMissing", "AwsCliNotV2", "AwsCliUpgradeRequired",
-  "PluginMissing", "CallerChanged", "InvalidProfile", "ProfileNotFound", "UnsupportedProfile", "InvalidRegion",
+  "PluginMissing", "CallerChanged", "InteractiveRequired", "InvalidProfile", "ProfileNotFound", "UnsupportedProfile", "InvalidRegion",
   "InvalidConfiguration", "CredentialsUnavailable", "CredentialsExpired", "SsoLoginRequired", "SsoLoginNotApplicable",
   "AccessDenied", "EndpointUnavailable", "TimedOut", "Unknown",
 ] as const;
@@ -27,7 +31,7 @@ export type SsmDiscovery = Readonly<{
   firstLogin: (region: string, signal: AbortSignal) => Promise<SsmResult<void>>;
   openInstallGuide: (guide: SsmInstallGuide, signal: AbortSignal) => Promise<SsmResult<void>>;
   configuredRegion: (profile: string, signal: AbortSignal) => Promise<SsmResult<string | null>>;
-  listOnlineNodes: (scope: SsmScope, signal: AbortSignal) => Promise<SsmResult<readonly SsmOnlineNode[]>>;
+  listOnlineNodes: (scope: SsmScope, signal: AbortSignal) => Promise<SsmResult<SsmInventory>>;
   relogin: (scope: SsmScope, cause: ReloginCause, signal: AbortSignal) => Promise<SsmResult<void>>;
 }>;
 
@@ -44,7 +48,7 @@ type Step = { kind: "idle" }
   | { kind: "nodes-loading"; scope: SsmScope }
   | { kind: "logging-in"; scope: SsmScope }
   | { kind: "nodes-error"; scope: SsmScope; error: Failure }
-  | { kind: "nodes-ready"; scope: SsmScope; nodes: readonly SsmOnlineNode[]; selectedId: string | null };
+  | { kind: "nodes-ready"; scope: SsmScope; nodes: readonly SsmOnlineNode[]; caller: SsmCaller | null; selectedId: string | null };
 
 export type SsmSelection = Readonly<{
   profiles: Profiles;
@@ -139,7 +143,7 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
         if (signal.aborted) return;
         retainExpired = !result.ok && reloginCause(result.error);
         advance(result.ok
-          ? { kind: "nodes-ready", scope, nodes: result.value, selectedId: null }
+          ? { kind: "nodes-ready", scope, nodes: result.value.nodes, caller: result.value.caller, selectedId: null }
           : { kind: "nodes-error", scope, error: result.error });
       });
     }

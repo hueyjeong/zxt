@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
-  reloginCause, ssmFailures, type SsmDiscovery, type SsmFailure, type SsmInstallGuide, type SsmOnlineNode, type SsmProfile,
-  type SsmResult, type SsmScope,
+  reloginCause, ssmFailures, ssmProfileKinds, type SsmDiscovery, type SsmFailure, type SsmInstallGuide, type SsmInventory,
+  type SsmProfile, type SsmProfileKind, type SsmResult, type SsmScope,
 } from "./ssm";
 
 const documentEvent = "zxt:ssm-document";
@@ -111,7 +111,7 @@ export function createSsmDiscovery(): SsmDiscovery {
     listProfiles: (signal) => run({ kind: "listProfiles" }, signal, (value): value is SsmProfile[] =>
       Array.isArray(value) && value.every((profile: unknown) => !!profile && typeof profile === "object"
         && "name" in profile && typeof profile.name === "string" && profile.name.length > 0
-        && "kind" in profile && (profile.kind === "sso" || profile.kind === "login"))),
+        && "kind" in profile && ssmProfileKinds.includes(profile.kind as SsmProfileKind))),
     firstLogin: (region, signal) => run({ kind: "firstLogin", region }, signal, (value): value is undefined => value === null)
       .then((result) => result.ok ? { ok: true, value: undefined } : result),
     openInstallGuide: (guide, signal) => run({ kind: "installGuide", guide }, signal, (value): value is undefined => value === null)
@@ -119,9 +119,12 @@ export function createSsmDiscovery(): SsmDiscovery {
     configuredRegion: (profile, signal) => run({ kind: "configuredRegion", profile }, signal,
       (value): value is string | null => value === null || (typeof value === "string" && value.length > 0)),
     listOnlineNodes: (scope, signal) => run({ kind: "listOnlineNodes", profile: scope.profile, region: scope.region }, signal,
-      (value): value is SsmOnlineNode[] => Array.isArray(value) && value.every((node: unknown) =>
-        !!node && typeof node === "object" && "instanceId" in node && typeof node.instanceId === "string"
-        && node.instanceId.length > 0 && ["name", "ip", "platform"].every((key) => optionalText(node, key))), scope),
+      (value): value is SsmInventory => !!value && typeof value === "object" && "caller" in value && "nodes" in value
+        && (value.caller === null || (!!value.caller && typeof value.caller === "object"
+          && ["account", "arn"].every((key) => typeof (value.caller as Record<string, unknown>)[key] === "string")))
+        && Array.isArray(value.nodes) && value.nodes.every((node: unknown) =>
+          !!node && typeof node === "object" && "instanceId" in node && typeof node.instanceId === "string"
+          && node.instanceId.length > 0 && ["name", "ip", "platform"].every((key) => optionalText(node, key))), scope),
     async relogin(scope, cause, signal) {
       const lookup = expired.get(scope);
       if (!reloginCause(cause) || !lookup || signal.aborted) return unknown;

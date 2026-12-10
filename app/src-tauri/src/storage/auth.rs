@@ -22,6 +22,59 @@ impl std::fmt::Display for LoginRequired {
 impl std::error::Error for LoginRequired {}
 
 #[derive(Debug)]
+pub(super) struct InteractiveRequired;
+
+impl std::fmt::Display for InteractiveRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AWS profile requires input")
+    }
+}
+impl std::error::Error for InteractiveRequired {}
+
+/// 정적 키·`credential_process`·역할 프로필의 자격을 사용자 실제 설정으로 내보낸다.
+pub(super) struct External {
+    scope: crate::ssm::Scope,
+    cache: ExpiringCache<Credentials, CredentialsError>,
+}
+
+impl std::fmt::Debug for External {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("External")
+    }
+}
+
+/// 만료 시각이 없는 자격도 이 간격마다 다시 내보낸다.
+const EXTERNAL_REFRESH: Duration = Duration::from_secs(15 * 60);
+
+impl External {
+    pub(super) fn new(scope: crate::ssm::Scope) -> Self {
+        Self { scope, cache: ExpiringCache::new(Duration::from_secs(60)) }
+    }
+
+    async fn fetch(&self) -> Result<(Credentials, SystemTime), CredentialsError> {
+        let credentials = crate::ssm::export_external(&self.scope, &crate::ssm::CancellationToken::new()).await
+            .map_err(|error| match error {
+                crate::ssm::CliError::InteractiveRequired => CredentialsError::provider_error(InteractiveRequired),
+                _ => CredentialsError::not_loaded("AWS profile export failed"),
+            })?;
+        let refresh = SystemTime::now() + EXTERNAL_REFRESH;
+        let expiry = credentials.expiry().map_or(refresh, |expiry| expiry.min(refresh));
+        Ok((credentials, expiry))
+    }
+}
+
+impl ProvideCredentials for External {
+    fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+        ProvideFuture::new(async move {
+            if let Some(credentials) = self.cache.yield_or_clear_if_expired(SystemTime::now()).await {
+                return Ok(credentials);
+            }
+            self.cache.get_or_load(|| self.fetch()).await
+        })
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Provider {
     client: Client,
     account: String,

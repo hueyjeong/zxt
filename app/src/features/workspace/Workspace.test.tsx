@@ -1316,7 +1316,7 @@ describe("C02 SSM 연결", () => {
       if (request.action === "reserve") return `request-${++requestId}`;
       if (request.operation?.kind === "listProfiles") return [{ name: node.profile, kind: "sso" }];
       if (request.operation?.kind === "configuredRegion") return null;
-      if (request.operation?.kind === "listOnlineNodes") return [{ instanceId: node.instanceId }];
+      if (request.operation?.kind === "listOnlineNodes") return { caller: null, nodes: [{ instanceId: node.instanceId }] };
       throw new Error("예상하지 않은 요청");
     };
     runConnectionCommand = async (command) => {
@@ -1369,7 +1369,7 @@ describe("C02 SSM 연결", () => {
       if (request.action === "reserve") return `request-${++requestId}`;
       if (request.operation?.kind === "listProfiles") return [{ name: node.profile, kind: "sso" }];
       if (request.operation?.kind === "configuredRegion") return node.region;
-      if (request.operation?.kind === "listOnlineNodes") return [node.instanceId, otherNode].map(instanceId => ({ instanceId }));
+      if (request.operation?.kind === "listOnlineNodes") return { caller: null, nodes: [node.instanceId, otherNode].map(instanceId => ({ instanceId })) };
       throw new Error("예상하지 않은 요청");
     };
     runConnectionCommand = async (command, args) => {
@@ -1417,7 +1417,7 @@ describe("C02 SSM 연결", () => {
       if (request.action === "reserve") return String(++requestId);
       if (request.operation?.kind === "listProfiles") return [{ name: node.profile, kind: "sso" }];
       if (request.operation?.kind === "configuredRegion") return node.region;
-      if (request.operation?.kind === "listOnlineNodes") return [{ instanceId: node.instanceId }];
+      if (request.operation?.kind === "listOnlineNodes") return { caller: null, nodes: [{ instanceId: node.instanceId }] };
       throw new Error("예상하지 않은 요청");
     };
     runConnectionCommand = async (command, args) => {

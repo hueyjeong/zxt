@@ -89,11 +89,13 @@ fn wire_contract_accepts_only_discovery_and_masks_failures() {
         assert!(operation(bad).is_err());
     }
     assert_eq!(
-        serde_json::to_value(Value::Nodes(vec![])).unwrap(),
-        json!([])
+        serde_json::to_value(Value::Nodes(Inventory { caller: None, nodes: vec![] })).unwrap(),
+        json!({"caller":null,"nodes":[]})
     );
     assert_eq!(
-        serde_json::to_value(Value::Nodes(vec![
+        serde_json::to_value(Value::Nodes(Inventory { caller: Some(Caller {
+            account: "123456789012".into(), arn: "arn:aws:iam::123456789012:user/fixture".into(),
+        }), nodes: vec![
             Node {
                 instance_id: "i-0123456789abcdef0".into(),
                 name: None,
@@ -106,13 +108,14 @@ fn wire_contract_accepts_only_discovery_and_masks_failures() {
                 ip: Some("10.0.0.5".into()),
                 platform: Some("Amazon Linux".into()),
             },
-        ]))
+        ] }))
         .unwrap(),
-        json!([
+        json!({"caller":{"account":"123456789012","arn":"arn:aws:iam::123456789012:user/fixture"},"nodes":[
             {"instanceId":"i-0123456789abcdef0"},
             {"instanceId":"i-34567890","name":"web","ip":"10.0.0.5","platform":"Amazon Linux"},
-        ])
+        ]})
     );
+    assert_eq!(Code::from(CliError::InteractiveRequired), Code::InteractiveRequired);
 }
 
 #[test]

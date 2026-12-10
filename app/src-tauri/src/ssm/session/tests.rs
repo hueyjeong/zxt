@@ -275,8 +275,7 @@ async fn start_requires_an_online_node_from_the_same_scope() {
     let nodes = cli
         .online_nodes_with(
             &scope,
-            "[default]\n",
-            Arc::new(super::super::home::CliHome::new().unwrap()),
+            super::super::Source::Isolated { config: "[default]\n".into(), home: Arc::new(super::super::home::CliHome::new().unwrap()) },
             |spec| {
                 assert_eq!(spec.program(), cli.0.as_ref());
                 let action = spec.args()[1].clone();
@@ -450,8 +449,7 @@ async fn expired_export_stops_before_sts_or_discovery() {
     let result = fixture_cli()
         .online_nodes_with(
             &request().scope,
-            "[default]\n",
-            Arc::new(super::super::home::CliHome::new().unwrap()),
+            super::super::Source::Isolated { config: "[default]\n".into(), home: Arc::new(super::super::home::CliHome::new().unwrap()) },
             |spec| {
                 assert_eq!(spec.args()[1], "export-credentials");
                 std::future::ready(Ok(capture(expired.as_bytes().to_vec())))
@@ -871,4 +869,74 @@ async fn long_lived_credentials_skip_renewal_without_a_cli_call() {
     // 남은 수명이 넉넉하면 프로필을 읽지도 않는다. 이 범위의 프로필은 시험 환경에 없다.
     let mut request = request();
     assert_eq!(fixture_cli().renew_credentials(&mut request, &CancellationToken::new()).await, Ok(()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn external_export_reads_only_the_named_user_files_and_keeps_the_owner_on_renewal() {
+    let files = tempfile::tempdir().unwrap();
+    let (config, shared) = (files.path().join("config"), files.path().join("credentials"));
+    let scope = request().scope;
+    let null = super::super::credentials::NULL_CONFIG;
+    let mut captured = Vec::new();
+    let nodes = fixture_cli()
+        .online_nodes_with(
+            &scope,
+            super::super::Source::User { config: config.clone(), credentials: shared.clone() },
+            |spec| {
+                let mut environment = std::collections::HashMap::new();
+                spec.bound_environment(|key, value| {
+                    environment.insert(key.to_owned(), value.to_os_string());
+                });
+                let action = spec.args()[1].clone();
+                let reply = if action == "export-credentials" {
+                    assert_eq!(spec.args()[2..6], ["--profile", "team", "--format", "process"]);
+                    assert_eq!(environment["AWS_CONFIG_FILE"], config.as_os_str());
+                    assert_eq!(environment["AWS_SHARED_CREDENTIALS_FILE"], shared.as_os_str());
+                    assert!(!environment.contains_key("AWS_ACCESS_KEY_ID"));
+                    // 정적 키: 토큰과 만료 시각이 없다.
+                    capture(br#"{"Version":1,"AccessKeyId":"fixture-key","SecretAccessKey":"fixture-secret"}"#.to_vec())
+                } else {
+                    assert_eq!(environment["AWS_CONFIG_FILE"], null);
+                    assert_eq!(environment["AWS_SHARED_CREDENTIALS_FILE"], null);
+                    assert_eq!(environment["AWS_ACCESS_KEY_ID"], "fixture-key");
+                    assert!(!environment.contains_key("AWS_SESSION_TOKEN"));
+                    match action.as_str() {
+                        "get-caller-identity" => identity(),
+                        "describe-instance-information" => fixture(json!({"InstanceInformationList": [
+                            {"InstanceId": TARGET, "PingStatus": "Online"}
+                        ]})),
+                        _ => panic!("unexpected command"),
+                    }
+                };
+                captured.push(action);
+                std::future::ready(Ok(reply))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(captured, ["export-credentials", "get-caller-identity", "describe-instance-information"]);
+    assert_eq!(nodes[0].require_account(Some("123456789012")), Ok(()));
+    assert_eq!(nodes[0].require_account(Some("000000000000")), Err(CliError::CallerChanged));
+
+    // 입력을 기다리다 한도를 넘긴 내보내기는 입력 필요로 끝난다.
+    let user = || super::super::Source::User { config: config.clone(), credentials: shared.clone() };
+    let mut timed_out = |_: CommandSpec| std::future::ready(Err(CliError::TimedOut));
+    assert_eq!(
+        fixture_cli().caller_with(&scope, user(), &mut timed_out).await.err(),
+        Some(CliError::InteractiveRequired)
+    );
+
+    // 같은 프로필이 다른 신원의 자격을 내면 갱신하지 않는다.
+    let other = "arn:aws:sts::000000000000:assumed-role/Other/Other";
+    let mut replies = VecDeque::from([
+        capture(EXPORT.as_bytes().to_vec()),
+        fixture(json!({"Arn": other, "Account": "000000000000", "UserId": "AROAOTHER:Other"})),
+    ]);
+    let mut renewal = |_: CommandSpec| std::future::ready(Ok(replies.pop_front().unwrap()));
+    let fresh = fixture_cli().caller_with(&scope, user(), &mut renewal).await
+        .map(|(credentials, owner, _)| (credentials, owner));
+    let mut started = request_with(expiring_in(Duration::from_secs(60)));
+    let before = started.credentials.clone();
+    assert_eq!(started.adopt(fresh), Err(VerificationError::Unconfirmed));
+    assert!(Arc::ptr_eq(&started.credentials, &before));
 }

@@ -37,6 +37,8 @@ fn login_keys(scope: &Scope, auth: &ProfileAuth) -> [String; 2] {
             "sso:{}", config.session.as_deref().map_or_else(|| format!("url:{}", config.start_url), |session| format!("session:{session}")),
         ),
         ProfileAuth::Login(config) => format!("login:{}", config.session),
+        // `config`가 먼저 거부하므로 로그인 잠금에 닿지 않는다.
+        ProfileAuth::External(_) => "external".to_owned(),
     };
     [format!("profile:{}", scope.profile()), session]
 }
@@ -128,10 +130,10 @@ struct Cli<'a>(&'a CancellationToken);
 
 impl Sso for Cli<'_> {
     fn config(&self, scope: &Scope) -> Result<ProfileAuth, CliError> {
-        scope.auth().map_err(|error| match error {
-            CliError::UnsupportedProfile => CliError::SsoLoginNotApplicable,
-            error => error,
-        })
+        match scope.auth() {
+            Err(CliError::UnsupportedProfile) | Ok(ProfileAuth::External(_)) => Err(CliError::SsoLoginNotApplicable),
+            result => result,
+        }
     }
 
     async fn check(&self, scope: &Scope, config: &ProfileAuth) -> Result<(), CliError> {

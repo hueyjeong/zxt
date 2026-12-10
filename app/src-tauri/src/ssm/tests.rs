@@ -182,19 +182,19 @@ fn discovery_commands_use_literal_arguments_and_never_fallback() {
             ],
         ),
         (
-            cli.login_command(&scope, &ProfileAuth::Sso(fixture_sso())),
+            cli.login_command(&scope, &ProfileAuth::Sso(fixture_sso())).unwrap(),
             vec!["sso", "login", "--profile", profile],
         ),
         (
             cli.login_command(&scope, &ProfileAuth::Login(profile::LoginConfig {
                 session: "arn:aws:iam::123456789012:root".into(), region: None,
-            })),
+            })).unwrap(),
             vec!["login", "--profile", profile, "--region", "us-west-2"],
         ),
         (
             cli.login_command(&scope, &ProfileAuth::Login(profile::LoginConfig {
                 session: "arn:aws:iam::123456789012:root".into(), region: Some("ap-northeast-1".into()),
-            })),
+            })).unwrap(),
             vec!["login", "--profile", profile, "--region", "ap-northeast-1"],
         ),
     ] {
@@ -350,4 +350,40 @@ fn hybrid_nodes_use_activation_name() {
         ("mi-0123456789abcdef0", Some("rack-a"), Some("192.168.0.10"), Some("Ubuntu")),
         ("mi-0123456789abcdef1", Some("host-b"), None, None),
     ]);
+}
+
+#[test]
+fn credentials_without_token_or_expiration_are_current_and_omit_the_token() {
+    let exported = Credentials::parse(response(0, r#"{"Version":1,"AccessKeyId":"fixture-key","SecretAccessKey":"fixture-secret"}"#, "")).unwrap();
+    assert_eq!(exported.require_current(), Ok(()));
+    // 수명 정보가 없으면 갱신하지 않고, 세션 시작마다 새로 내보낸다.
+    assert!(!exported.expires_within(std::time::Duration::from_secs(3600)));
+    assert!(exported.expires_after(&fixture_credentials()));
+    assert!(!fixture_credentials().expires_after(&exported));
+    let mut environment = std::collections::HashMap::new();
+    exported.env("us-west-2", |key, value| { environment.insert(key.to_owned(), value.to_os_string()); });
+    assert_eq!(environment["AWS_ACCESS_KEY_ID"], "fixture-key");
+    assert!(!environment.contains_key("AWS_SESSION_TOKEN"));
+    // 빈 토큰도 같은 뜻이다. 공백이 섞인 토큰은 거부한다.
+    let empty = Credentials::parse(response(0, r#"{"Version":1,"AccessKeyId":"k","SecretAccessKey":"s","SessionToken":""}"#, "")).unwrap();
+    let mut environment = std::collections::HashMap::new();
+    empty.env("us-west-2", |key, value| { environment.insert(key.to_owned(), value.to_os_string()); });
+    assert!(!environment.contains_key("AWS_SESSION_TOKEN"));
+    assert_eq!(
+        Credentials::parse(response(0, r#"{"Version":1,"AccessKeyId":"k","SecretAccessKey":"s","SessionToken":"a b"}"#, "")).err(),
+        Some(CliError::InvalidResponse)
+    );
+}
+
+#[test]
+fn start_compares_the_sts_account_with_the_tested_account() {
+    let stdout = r#"{"InstanceInformationList":[{"InstanceId":"i-01234567","PingStatus":"Online"}]}"#;
+    let scope = Scope::new("fixture".into(), "us-west-2".into()).unwrap();
+    let nodes = fixture_cli()
+        .parse_online_nodes(&scope, Arc::from("arn:aws:iam::123456789012:user/fixture"), None, fixture_credentials(), response(0, stdout, ""))
+        .unwrap();
+    assert_eq!(nodes[0].account_id(), "123456789012");
+    assert_eq!(nodes[0].require_account(Some("123456789012")), Ok(()));
+    assert_eq!(nodes[0].require_account(None), Ok(()));
+    assert_eq!(nodes[0].require_account(Some("000000000000")), Err(CliError::CallerChanged));
 }

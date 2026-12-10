@@ -8,9 +8,10 @@ use super::{process::Launch, remote};
 use crate::ssm::CancellationToken;
 
 pub(super) fn launch(config: &Path, id: &str) -> Result<Launch, String> {
-    with_saved_method(config, id, |method, _| match method {
+    with_saved_method(config, id, |method, account| match method {
         MethodRef::Local { shell, start_directory } => local(shell, start_directory).map(Launch::Local),
-        MethodRef::Ssm { profile, region, instance_id } => remote::Target::new(profile, region, instance_id).map(Launch::Ssm),
+        MethodRef::Ssm { profile, region, instance_id } => remote::Target::new(profile, region, instance_id)
+            .map(|target| Launch::Ssm(target.expect_account(account))),
         MethodRef::Ssh { ssh } => crate::ssh::terminal::saved(config, id, ssh, &CancellationToken::new()).map(Launch::Ssh),
         MethodRef::S3 { .. } => Err("S3 연결은 스토리지 탭에서 열 수 있습니다".into()),
         MethodRef::Desktop { .. } => Err("원격 화면 연결은 RDP·VNC 탭에서 열 수 있습니다".into()),
@@ -26,9 +27,10 @@ pub(super) fn launch_interactive(
     trust: &crate::ssh::host_trust::Confirm,
     confirm: impl FnOnce(String) -> Result<bool, String>,
 ) -> Result<Launch, String> {
-    with_saved_method(config, id, |method, _| match method {
+    with_saved_method(config, id, |method, account| match method {
         MethodRef::Local { shell, start_directory } => local(shell, start_directory).map(Launch::Local),
-        MethodRef::Ssm { profile, region, instance_id } => remote::Target::new(profile, region, instance_id).map(Launch::Ssm),
+        MethodRef::Ssm { profile, region, instance_id } => remote::Target::new(profile, region, instance_id)
+            .map(|target| Launch::Ssm(target.expect_account(account))),
         MethodRef::Ssh { ssh } => crate::ssh::terminal::saved_interactive(config, id, ssh, owner, document, trust, confirm).map(Launch::from),
         MethodRef::S3 { .. } => Err("S3 연결은 스토리지 탭에서 열 수 있습니다".into()),
         MethodRef::Desktop { .. } => Err("원격 화면 연결은 RDP·VNC 탭에서 열 수 있습니다".into()),

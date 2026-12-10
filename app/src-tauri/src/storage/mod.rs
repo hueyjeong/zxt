@@ -88,6 +88,8 @@ pub(crate) enum Failure {
     InvalidResponse,
     Credentials,
     SsoLoginRequired,
+    /// MFA 코드나 입력을 기다리는 프로필이다.
+    InteractiveRequired,
     Destination,
     Tls,
     Redirect { status: u16, code: Option<String> },
@@ -158,7 +160,14 @@ impl Error {
 #[derive(PartialEq, Eq)]
 struct VerifiedSsoSelection {
     scope: crate::ssm::Scope,
-    config: crate::ssm::DirectSsoConfig,
+    auth: S3Auth,
+}
+
+/// S3 자격의 출처. `External`은 STS 계정을 저장 때 시험한 계정과 대조한다.
+#[derive(Clone, PartialEq, Eq)]
+enum S3Auth {
+    Sso(crate::ssm::DirectSsoConfig),
+    External { scope: crate::ssm::Scope, account: String },
 }
 
 #[derive(Clone)]
@@ -168,18 +177,31 @@ pub(crate) struct AwsS3 {
     region: String,
 }
 
+fn https() -> SharedHttpClient {
+    SharedHttpClient::new(aws_smithy_http_client::Builder::new()
+        .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
+            aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
+        )).build_https())
+}
+
 impl AwsS3 {
-    async fn for_sso_profile(region: &str, config: crate::ssm::DirectSsoConfig) -> Result<Self, Error> {
-        Self::for_sso_profile_with_account(region, config).await.map(|(client, _)| client)
+    async fn for_profile(region: &str, auth: S3Auth) -> Result<Self, Error> {
+        match auth {
+            S3Auth::Sso(config) => Self::for_sso_profile_with_account(region, config).await,
+            S3Auth::External { scope, account } => Self::for_external_profile(scope, Some(&account)).await,
+        }.map(|(client, _)| client)
     }
 
     async fn for_sso_profile_with_account(region: &str, config: crate::ssm::DirectSsoConfig) -> Result<(Self, String), Error> {
         let home = crate::ssm::user_home().map_err(|_| Error::at(Stage::Profile, Failure::InvalidSsoProfile))?;
-        let transport = aws_smithy_http_client::Builder::new()
-            .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-                aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
-            )).build_https();
-        Self::verified_with_account(region, config, home, SharedHttpClient::new(transport), SharedTimeSource::default()).await
+        Self::verified_with_account(region, config, home, https(), SharedTimeSource::default()).await
+    }
+
+    /// `expected`가 없으면 연결 시험이다. 돌려준 STS 계정이 `tested_account_id`가 된다.
+    async fn for_external_profile(scope: crate::ssm::Scope, expected: Option<&str>) -> Result<(Self, String), Error> {
+        let region = scope.region().to_owned();
+        let provider = SharedCredentialsProvider::new(auth::External::new(scope));
+        Self::verified_provider(&region, provider, expected, https(), SharedTimeSource::default()).await
     }
 
     #[cfg(test)]
@@ -192,6 +214,11 @@ impl AwsS3 {
         transport: SharedHttpClient, clock: SharedTimeSource) -> Result<(Self, String), Error> {
         let expected = config.account.clone();
         let provider = SharedCredentialsProvider::new(auth::Provider::new(config, home, transport.clone(), clock.clone()));
+        Self::verified_provider(region, provider, Some(&expected), transport, clock).await
+    }
+
+    async fn verified_provider(region: &str, provider: SharedCredentialsProvider, expected: Option<&str>,
+        transport: SharedHttpClient, clock: SharedTimeSource) -> Result<(Self, String), Error> {
         let sts = aws_sdk_sts::Client::from_conf(aws_sdk_sts::Config::builder()
             .behavior_version_latest().region(Region::new(region.to_owned()))
             .endpoint_url(format!("https://sts.{region}.{}", dns_suffix(region)))
@@ -201,7 +228,7 @@ impl AwsS3 {
             .credentials_provider(provider.clone()).build());
         let identity = sts.get_caller_identity().send().await.map_err(|error| sdk_error(Stage::Identity, error))?;
         let account = identity.account.ok_or_else(|| Error::at(Stage::Identity, Failure::InvalidResponse))?;
-        if account != expected {
+        if expected.is_some_and(|expected| account != expected) {
             return Err(Error::at(Stage::Identity, Failure::AccountMismatch));
         }
         if identity.arn.as_deref().and_then(|arn| arn.split(':').nth(4)) != Some(account.as_str()) {
@@ -570,6 +597,10 @@ fn sdk_error<E: ProvideErrorMetadata + StdError + 'static>(
                     || source.is::<auth::LoginRequired>()
                 {
                     failure = Failure::SsoLoginRequired;
+                    break;
+                }
+                if source.is::<auth::InteractiveRequired>() {
+                    failure = Failure::InteractiveRequired;
                     break;
                 }
                 cause = source.source();

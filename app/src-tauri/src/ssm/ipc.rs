@@ -24,6 +24,7 @@ enum Code {
     AwsCliUpgradeRequired,
     PluginMissing,
     CallerChanged,
+    InteractiveRequired,
     InvalidProfile,
     ProfileNotFound,
     UnsupportedProfile,
@@ -48,6 +49,7 @@ impl From<CliError> for Code {
             CliError::AwsCliUpgradeRequired { .. } => Self::AwsCliUpgradeRequired,
             CliError::PluginMissing => Self::PluginMissing,
             CliError::CallerChanged => Self::CallerChanged,
+            CliError::InteractiveRequired => Self::InteractiveRequired,
             CliError::InvalidProfile => Self::InvalidProfile,
             CliError::ProfileNotFound => Self::ProfileNotFound,
             CliError::UnsupportedProfile => Self::UnsupportedProfile,
@@ -115,7 +117,21 @@ enum Value {
     Empty,
     Profiles(Vec<Profile>),
     Region(Option<String>),
-    Nodes(Vec<Node>),
+    Nodes(Inventory),
+}
+
+/// 선택 화면에 표시하는 STS 호출자와 노드 목록.
+/// shortcut: 호출자는 노드에서 읽으므로 노드가 없으면 비어 있다. 빈 목록에서도 필요해지면 `online_nodes`가 호출자를 따로 돌려준다.
+#[derive(Serialize)]
+struct Inventory {
+    caller: Option<Caller>,
+    nodes: Vec<Node>,
+}
+
+#[derive(Serialize)]
+struct Caller {
+    account: String,
+    arn: String,
 }
 
 #[derive(Serialize)]
@@ -282,8 +298,12 @@ async fn execute(
                 }
                 Err(error) => Err(error),
                 Ok(mut nodes) => cli.apply_name_tags(&mut nodes, cancel).await.map(|()| {
-                    Value::Nodes(
-                        nodes
+                    Value::Nodes(Inventory {
+                        caller: nodes.first().map(|node| Caller {
+                            account: node.account_id().to_owned(),
+                            arn: node.caller_arn().to_owned(),
+                        }),
+                        nodes: nodes
                             .iter()
                             .map(|node| Node {
                                 instance_id: node.instance_id().to_owned(),
@@ -292,7 +312,7 @@ async fn execute(
                                 platform: node.platform().map(str::to_owned),
                             })
                             .collect(),
-                    )
+                    })
                 }),
             }
         }

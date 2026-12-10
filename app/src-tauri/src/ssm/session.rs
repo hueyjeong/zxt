@@ -392,11 +392,9 @@ impl AwsCli {
         }
         let scope = request.scope.clone();
         let fresh = async {
-            let auth = scope.auth()?;
-            self.require_auth_support(&auth)?;
-            let home = super::export_home(&auth, cancel).await?;
+            let source = self.source(&scope, &scope.auth()?, cancel).await?;
             let mut capture = |spec: CommandSpec| async move { spec.capture(cancel).await };
-            self.caller_with(&scope, &auth.cli_ini_for("default", scope.region()), Arc::new(home), &mut capture)
+            self.caller_with(&scope, source, &mut capture)
                 .await
                 .map(|(credentials, owner, _)| (credentials, owner))
         }
@@ -830,7 +828,7 @@ fn require_node_scope(program: &Path, scope: &Scope, node: &OnlineNode) -> Resul
     Ok(())
 }
 
-fn caller_account_id(owner: &str) -> &str {
+pub(super) fn caller_account_id(owner: &str) -> &str {
     owner.splitn(6, ':').nth(4).expect("validated STS caller ARN")
 }
 

@@ -38,13 +38,13 @@ JS는 문서에서 `window.__ZXT_SSM_DOCUMENT__`를 읽는다. 아직 값이 없
 | `{ action: "run", requestId, operation: { kind: "firstLogin", region } }` | `null` |
 | `{ action: "run", requestId, operation: { kind: "installGuide", guide: "awsCli" \| "plugin" } }` | `null` |
 | `{ action: "run", requestId, operation: { kind: "configuredRegion", profile } }` | `string \| null` |
-| `{ action: "run", requestId, operation: { kind: "listOnlineNodes", profile, region } }` | `{ instanceId: string, name?: string, ip?: string, platform?: string }[]` |
+| `{ action: "run", requestId, operation: { kind: "listOnlineNodes", profile, region } }` | `{ caller: { account: string, arn: string } \| null, nodes: { instanceId: string, name?: string, ip?: string, platform?: string }[] }` |
 | `{ action: "relogin", requestId }` | `null` |
 | `{ action: "cancel", requestId }` | `null` |
 
-명령 실패는 `{ code }`로 거부된다. `code`는 `ssm::ipc::Code`의 값이며(`PluginMissing`, `AwsCliUpgradeRequired`, `CallerChanged` 포함) 프런트는 목록에 없는 값만 `Unknown`으로 바꾼다. 선택 화면은 코드마다 문구와 단추 하나를 둔다: `SsoLoginRequired`·`CredentialsExpired`는 **다시 로그인**, `AwsCliMissing`·`AwsCliNotV2`·`AwsCliUpgradeRequired`·`PluginMissing`은 **설치 안내 열기**, `InvalidRegion`은 **리전 입력**(리전 칸으로 포커스), `CallerChanged`는 **프로필 다시 선택**(프로필 칸으로 포커스), 그 밖은 **다시 시도**. `SsoLoginRequired` 또는 `CredentialsExpired`를 반환한 노드 조회만 해당 ID로 한 번 재로그인할 수 있다.
+명령 실패는 `{ code }`로 거부된다. `code`는 `ssm::ipc::Code`의 값이며(`PluginMissing`, `AwsCliUpgradeRequired`, `CallerChanged` 포함) 프런트는 목록에 없는 값만 `Unknown`으로 바꾼다. 선택 화면은 코드마다 문구와 단추 하나를 둔다: `SsoLoginRequired`·`CredentialsExpired`는 **다시 로그인**, `AwsCliMissing`·`AwsCliNotV2`·`AwsCliUpgradeRequired`·`PluginMissing`은 **설치 안내 열기**, `InvalidRegion`은 **리전 입력**(리전 칸으로 포커스), `CallerChanged`·`InteractiveRequired`는 **프로필 다시 선택**(프로필 칸으로 포커스), 그 밖은 **다시 시도**. `SsoLoginRequired` 또는 `CredentialsExpired`를 반환한 노드 조회만 해당 ID로 한 번 재로그인할 수 있다.
 
-프로필 목록은 종류(SSO, `aws login`)를 함께 보여 준다. 지원하는 프로필이 하나도 없으면 리전 칸과 **AWS 로그인** 단추가 나온다. `firstLogin`은 AWS CLI 2.32.0 이상에서 `aws login --profile default --region <region>`을 사용자 설정 파일(프로필 목록을 읽은 `AWS_CONFIG_FILE` 또는 `~/.aws/config`)과 사용자 로그인 캐시로 실행한다. 리전을 넘겨 새 프로필의 대화형 리전 질문을 막는다. 설정이나 자격 파일에 `default` 프로필이 이미 있으면 종류와 무관하게 실행하지 않고 `UnsupportedProfile`로 끝난다. 성공하면 목록을 다시 읽고 `default`를 골라 노드 목록까지 조회한다.
+프로필 목록은 종류(SSO, `aws login`, 액세스 키, `credential_process`, 역할)를 함께 보여 준다. 노드 목록 아래에는 노드를 조회한 STS 호출자의 계정 번호와 ARN(`caller`)을 표시한다. 온라인 노드가 없으면 `caller`는 `null`이다. 지원하는 프로필이 하나도 없으면 리전 칸과 **AWS 로그인** 단추가 나온다. `firstLogin`은 AWS CLI 2.32.0 이상에서 `aws login --profile default --region <region>`을 사용자 설정 파일(프로필 목록을 읽은 `AWS_CONFIG_FILE` 또는 `~/.aws/config`)과 사용자 로그인 캐시로 실행한다. 리전을 넘겨 새 프로필의 대화형 리전 질문을 막는다. 설정이나 자격 파일에 `default` 프로필이 이미 있으면 종류와 무관하게 실행하지 않고 `UnsupportedProfile`로 끝난다. 성공하면 목록을 다시 읽고 `default`를 골라 노드 목록까지 조회한다.
 
 `installGuide`는 Rust에 고정된 AWS 공식 설치 문서(AWS CLI는 설치 안내, 플러그인은 OS별 안내)만 OS 기본 브라우저로 연다(Windows `explorer.exe`, macOS `open`, Linux `xdg-open`). WebView는 종류 값만 보내며 URL을 넘길 수 없다. AWS CLI가 없어도 열리도록 CLI 확인 전에 처리한다. 사용자가 재로그인을 고르면 같은 ID를 보내고, 성공하면 새 ID로 같은 프로필·리전을 조회한다. 취소가 ID 발급보다 먼저 오면 발급 직후 `cancel`만 호출한다. 프로필·리전 전환 또는 편집 창 닫기에서는 대기 중인 요청과 미사용 만료 ID를 `cancel`로 정리한다. 문서 전환·창 종료에서는 Rust가 해당 문서의 요청을 취소한다.
 
@@ -68,7 +68,7 @@ SSM 셸, SSH-over-SSM, SSM 경로의 RDP·VNC, SSM 포트 전달을 열다가 `S
 
 ### `aws login` 프로필
 
-AWS CLI 2.32 이상의 `aws login`이 만든 프로필(`login_session`과 선택적 `region`만 있는 프로필)을 SSM 셸, SSH-over-SSM, SSM 경로의 RDP·VNC, SSM 포트 전달에서 쓴다. `login_session`이 `arn:`으로 시작하지 않거나, `aws_*`·`sso_*`·`credential_process`·`credential_source`·`source_profile`·`role_arn`·`web_identity_token_file` 키가 함께 있으면 지원하지 않는 프로필로 거부한다. S3 저장소는 SSO 토큰을 직접 쓰므로 SSO 프로필만 받고, `aws login` 프로필 대상에는 `S3는 SSO 프로필만 지원`을 표시한다. AWS CLI가 2.32.0보다 낮으면 `aws login` 프로필의 내보내기와 로그인을 `SSM: AWS CLI 업그레이드 필요 (2.32.0 이상)`으로 거부한다.
+AWS CLI 2.32 이상의 `aws login`이 만든 프로필(`login_session`과 선택적 `region`만 있는 프로필)을 SSM 셸, SSH-over-SSM, SSM 경로의 RDP·VNC, SSM 포트 전달에서 쓴다. `login_session`이 `arn:`으로 시작하지 않거나, `aws_*`·`sso_*`·`credential_process`·`credential_source`·`source_profile`·`role_arn`·`web_identity_token_file` 키가 함께 있으면 지원하지 않는 프로필로 거부한다. S3 저장소는 `aws login` 프로필을 받지 않고 `S3는 aws login 프로필 미지원`을 표시한다. AWS CLI가 2.32.0보다 낮으면 `aws login` 프로필의 내보내기와 로그인을 `SSM: AWS CLI 업그레이드 필요 (2.32.0 이상)`으로 거부한다.
 
 - **자격 내보내기.** 임시 홈의 스냅샷은 `login_session`과 `region`만 담는다. 프로필에 리전이 없으면 대상 리전을 넣는다. CLI는 자격을 갱신할 때 새 갱신 토큰을 캐시에 다시 쓰므로, 캐시를 복사하지 않고 `AWS_LOGIN_CACHE_DIRECTORY`로 사용자 로그인 캐시(`AWS_LOGIN_CACHE_DIRECTORY` 설정값, 없으면 `~/.aws/login/cache`)를 가리킨다. 앱 안의 내보내기는 같은 `login_session`끼리 한 번에 하나씩 실행해 같은 갱신 토큰으로 동시에 갱신하지 않는다. 잠금은 `export-credentials` 동안만 잡고, 기다리는 중에도 취소된다.
 - **만료 판정.** `Error loading login session token: `으로 시작하는 오류(캐시 없음·필드 누락·키 손상), `Your session has expired. Please reauthenticate using 'aws login'.`, 암호 변경 오류를 `SsoLoginRequired`로 분류한다.
@@ -76,9 +76,31 @@ AWS CLI 2.32 이상의 `aws login`이 만든 프로필(`login_session`과 선택
 - **재로그인.** 같은 스냅샷과 사용자 로그인 캐시로 `aws login --profile <profile> --region <region>`을 실행한다. 리전을 넘겨 CLI의 대화형 리전 질문을 막는다. 다른 계정으로 로그인하면 CLI가 프로필 덮어쓰기를 묻고, 입력이 닫혀 있으므로 저장 없이 실패한다.
 - **실기 확인(2026-11-24).** 루트 `aws login` 프로필이 만료된 상태에서 앱 경로가 `LoggedIn`과 이어지는 `Valid`를 반환했다. 같은 프로필로 `tunnels::ssm::tests::live`의 두 시험이 앱 내보내기 경로로 통과했다.
 
+### 정적 키·`credential_process`·역할 프로필
+
+설정 파일이나 공유 자격 파일에 다음 중 하나만 있는 프로필을 SSM과 S3에서 쓴다. 종류는 위에서부터 정한다.
+
+- 역할: `role_arn`과 `source_profile`.
+- `credential_process`: `credential_process`(`source_profile` 없음).
+- 액세스 키: `aws_access_key_id`와 `aws_secret_access_key`(`source_profile` 없음).
+
+`sso_*`, `login_session`, `credential_source`, `web_identity_token_file`이 함께 있거나 값이 비어 있으면 지원하지 않는 프로필이다. `mfa_serial`이 있는 프로필은 목록에 남고, 고르면 명령을 실행하지 않고 `InteractiveRequired`로 끝난다.
+
+**신뢰 경계.** 이 종류는 임시 홈의 스냅샷 대신 사용자 실제 설정으로 자격을 내보낸다.
+
+- 격리 홈 밖에서 실행하는 호출은 `aws configure export-credentials --profile <profile> --format process` 하나다. `AWS_CONFIG_FILE`·`AWS_SHARED_CREDENTIALS_FILE`에는 프로필 목록을 읽은 경로(설정값, 없으면 `~/.aws/config`·`~/.aws/credentials`)를 명시하고, 상속한 그 밖의 `AWS_*`는 지운다. 입력은 닫혀 있고 한도는 30초다. 한도를 넘기면 입력을 기다린 것으로 보고 `InteractiveRequired`를 반환한다.
+- `credential_process`에 적힌 명령과 `source_profile`이 가리키는 공급자는 사용자 권한으로 실행된다. 사용자가 터미널에서 `aws --profile <profile>`을 실행할 때와 같은 범위다.
+- 그 뒤의 신원·노드 조회, PTY의 CLI와 플러그인, 종료 확인은 내보낸 자격만 자식 환경으로 받고 `AWS_CONFIG_FILE`·`AWS_SHARED_CREDENTIALS_FILE`은 빈 장치다. 액세스 키 프로필에서는 장기 키가 이 자식 환경에 실린다. 앱은 키를 파일·설정·로그·WebView에 쓰지 않는다.
+- 내보낸 자격에 `SessionToken`이 없거나 비어 있으면 `AWS_SESSION_TOKEN`을 넣지 않는다. `Expiration`이 없으면 만료 검사를 통과하고 세션 중 갱신하지 않으며, 세션을 시작할 때마다 다시 내보낸다. 만료 시각이 있으면 다른 종류와 같이 남은 수명이 2분보다 짧을 때 다시 내보내고 호출자 ARN이 같을 때만 바꾼다.
+- 다시 로그인은 해당하지 않는다(`SsoLoginNotApplicable`).
+
+**신원 고정.** 저장된 SSM 대상을 열 때 노드를 조회한 STS 계정을 연결 시험에서 기록한 계정(`tested_account_id`)과 대조하고, 다르면 `CallerChanged`로 끝난다. S3 대상은 STS 계정이 다르면 `AccountMismatch`다. S3는 같은 공급자를 15분마다, 만료 시각이 있으면 그 1분 전에 다시 내보낸다. SSH-over-SSM 대상에는 기록한 계정이 없고, 호스트 키 핀과 인스턴스 ID가 신원을 맡는다.
+
+격리 시험: `cargo test --manifest-path app/src-tauri/Cargo.toml ssm::profile ssm::session ssm::tests storage`.
+
 ### 연결 프로필과 시험 자격
 
-세션 편집 창의 `AWS SSM` 방식은 AWS 프로필(SSO 또는 `aws login`), 리전, 온라인 노드를 선택한다. 리전을 수정한 뒤에는 `리전 적용`을 눌러 새 범위에서 노드를 다시 선택해야 시험하거나 저장할 수 있다. 프로필·리전·노드를 바꾸면 이전 시험과 저장 자격이 취소된다. 시험 실패 후에도 선택한 값은 남는다. 저장된 세션을 편집하면 새 노드를 고르기 전까지 저장된 AWS 프로필, 리전, 인스턴스 ID를 표시하고 그대로 둔다.
+세션 편집 창의 `AWS SSM` 방식은 AWS 프로필(SSO, `aws login`, 액세스 키, `credential_process`, 역할), 리전, 온라인 노드를 선택한다. 리전을 수정한 뒤에는 `리전 적용`을 눌러 새 범위에서 노드를 다시 선택해야 시험하거나 저장할 수 있다. 프로필·리전·노드를 바꾸면 이전 시험과 저장 자격이 취소된다. 시험 실패 후에도 선택한 값은 남는다. 저장된 세션을 편집하면 새 노드를 고르기 전까지 저장된 AWS 프로필, 리전, 인스턴스 ID를 표시하고 그대로 둔다.
 
 저장 스키마는 버전 1을 유지한다. 대상은 기존 `id`, `groupId`, `displayName`과 다음 두 방식 중 하나로 구성한다.
 

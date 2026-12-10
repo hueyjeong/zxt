@@ -36,6 +36,8 @@ pub enum CliError {
     InvalidRegion,
     InvalidTarget,
     CallerChanged,
+    /// MFA 코드나 입력을 기다리는 프로필이다. 앱은 입력을 넘기지 않는다.
+    InteractiveRequired,
     InvalidConfiguration,
     CredentialsUnavailable,
     CredentialsExpired,
@@ -101,6 +103,8 @@ pub struct CommandSpec {
     tool: Tool,
     program: Arc<Path>,
     config: Option<(PathBuf, Arc<super::home::CliHome>)>,
+    /// 사용자 실제 설정 파일과 자격 파일. `External` 내보내기만 쓴다.
+    user_files: Option<(PathBuf, PathBuf)>,
     bound: Option<(super::Scope, Arc<super::Credentials>)>,
     args: Vec<String>,
 }
@@ -187,6 +191,7 @@ impl CommandSpec {
             tool: Tool::Aws,
             program: program.clone(),
             config: None,
+            user_files: None,
             bound: None,
             args,
         }
@@ -197,6 +202,7 @@ impl CommandSpec {
             tool,
             program,
             config: None,
+            user_files: None,
             bound: None,
             args: vec!["--version".into()],
         }
@@ -204,6 +210,11 @@ impl CommandSpec {
 
     pub(super) fn with_config(mut self, path: &Path, home: Arc<super::home::CliHome>) -> Self {
         self.config = Some((path.into(), home));
+        self
+    }
+
+    pub(super) fn with_user_files(mut self, config: PathBuf, credentials: PathBuf) -> Self {
+        self.user_files = Some((config, credentials));
         self
     }
 
@@ -220,6 +231,10 @@ impl CommandSpec {
         if let Some((path, home)) = &self.config {
             home.env(&mut set);
             super::export_env(path, &mut set);
+        }
+        if let Some((config, credentials)) = &self.user_files {
+            set("AWS_CONFIG_FILE", config.as_os_str());
+            set("AWS_SHARED_CREDENTIALS_FILE", credentials.as_os_str());
         }
         if let Some((scope, credentials)) = &self.bound {
             credentials.env(scope.region(), set);

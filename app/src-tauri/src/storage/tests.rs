@@ -552,7 +552,7 @@ async fn live_s3_object_edit_round_trip() {
         session: std::env::var("ZXT_LIVE_PROFILE_SESSION").ok(),
         scopes: None,
     };
-    let client = AwsS3::for_sso_profile("ap-northeast-1", config).await.expect("SSO 프로필");
+    let client = AwsS3::for_profile("ap-northeast-1", super::S3Auth::Sso(config)).await.expect("SSO 프로필");
     let opened = client.read_object_for_edit(&bucket, &key).await.expect("GetObject 검증");
     assert!(opened.text.contains("S3"));
     let edited = format!("{}라이브 저장 확인\n", opened.text);
@@ -561,4 +561,21 @@ async fn live_s3_object_edit_round_trip() {
     let again = client.read_object_for_edit(&bucket, &key).await.expect("저장 결과 읽기");
     assert_eq!(again.text, edited);
     eprintln!("live S3 편집 통과: {}바이트", edited.len());
+}
+
+#[tokio::test]
+async fn external_credentials_open_only_for_the_tested_account() {
+    for (expected, actual, result) in [
+        (Some("123456789012"), "000000000000", Err(Error::at(Stage::Identity, Failure::AccountMismatch))),
+        (Some("123456789012"), "123456789012", Ok("123456789012".to_owned())),
+        // 연결 시험은 STS 계정을 그대로 돌려주어 저장한다.
+        (None, "000000000000", Ok("000000000000".to_owned())),
+    ] {
+        let transport = replay([caller_identity(actual)]);
+        let provider = SharedCredentialsProvider::new(Credentials::new("synthetic", "synthetic", None, None, "fixture"));
+        let verified = AwsS3::verified_provider("eu-west-1", provider, expected,
+            SharedHttpClient::new(transport.clone()), SharedTimeSource::default()).await;
+        assert_eq!(verified.map(|(_, account)| account), result);
+        assert_eq!(transport.actual_requests().count(), 1);
+    }
 }

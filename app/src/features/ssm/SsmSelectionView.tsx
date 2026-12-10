@@ -12,6 +12,7 @@ export const failureText: Record<SsmFailure, string> = {
   AwsCliUpgradeRequired: "AWS CLI 업그레이드 필요",
   PluginMissing: "Session Manager 플러그인 없음",
   CallerChanged: "AWS 프로필의 신원이 바뀌었습니다",
+  InteractiveRequired: "입력이 필요한 AWS 프로필",
   InvalidProfile: "AWS 프로필 이름 오류",
   ProfileNotFound: "선택한 AWS 프로필을 찾을 수 없음",
   UnsupportedProfile: "지원하지 않는 AWS 프로필",
@@ -27,7 +28,9 @@ export const failureText: Record<SsmFailure, string> = {
   Unknown: "분류되지 않은 오류",
 };
 
-const kindLabel: Record<SsmProfileKind, string> = { sso: "SSO", login: "aws login" };
+const kindLabel: Record<SsmProfileKind, string> = {
+  sso: "SSO", login: "aws login", static: "액세스 키", process: "credential_process", role: "역할",
+};
 
 /** 리전 입력 후보. 상업 리전만 둔다. */
 const knownRegions = [
@@ -48,7 +51,7 @@ function Failure({ prefix, error, state, fields, relogin }: {
       ? ["설치 안내 열기", () => state.openInstallGuide("awsCli")]
       : error === "PluginMissing" ? ["설치 안내 열기", () => state.openInstallGuide("plugin")]
         : error === "InvalidRegion" ? ["리전 입력", () => fields.region.current?.focus()]
-      : error === "CallerChanged" ? ["프로필 다시 선택", () => fields.profile.current?.focus()]
+      : error === "CallerChanged" || error === "InteractiveRequired" ? ["프로필 다시 선택", () => fields.profile.current?.focus()]
         : ["다시 시도", state.retry];
   return <>
     <p role="alert">{prefix}: {failureText[error]}</p>
@@ -146,6 +149,10 @@ export function SsmSelectionView({ state, regions = [] }: { state: SsmSelection;
       {step.kind === "region-error" && <Failure prefix="기본 리전 조회" error={step.error} state={state} fields={fields} />}
       <NodeList state={state} />
       {step.kind === "nodes-loading" && <p role="status">온라인 노드 조회 중</p>}
+      {step.kind === "nodes-ready" && step.caller && <dl className="ssm-caller">
+        <dt>계정</dt><dd>{step.caller.account}</dd>
+        <dt>ARN</dt><dd>{step.caller.arn}</dd>
+      </dl>}
       {step.kind === "nodes-ready" && step.nodes.length === 0 && <p role="status">온라인 노드 없음</p>}
       {step.kind === "logging-in" && <p role="status">{profile}: AWS 재로그인 중</p>}
       {step.kind === "nodes-error" && <Failure prefix={profile} error={step.error} state={state} fields={fields} relogin />}

@@ -55,11 +55,27 @@ pub(crate) struct LoginConfig {
     pub(crate) region: Option<String>,
 }
 
+/// 합성 설정으로 재현하지 않고 사용자 실제 설정으로 자격만 내보내는 프로필.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExternalConfig {
+    pub(crate) kind: ExternalKind,
+    /// `mfa_serial`이 있으면 CLI가 입력을 기다리므로 앱에서 쓰지 않는다.
+    pub(crate) interactive: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalKind {
+    Static,
+    Process,
+    Role,
+}
+
 /// 앱이 내보낼 수 있는 프로필 인증 방식.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ProfileAuth {
     Sso(DirectSsoConfig),
     Login(LoginConfig),
+    External(ExternalConfig),
 }
 
 /// 선택 화면에 표시하는 프로필 종류.
@@ -68,6 +84,9 @@ pub(crate) enum ProfileAuth {
 pub(crate) enum ProfileKind {
     Sso,
     Login,
+    Static,
+    Process,
+    Role,
 }
 
 impl ProfileAuth {
@@ -75,17 +94,22 @@ impl ProfileAuth {
         match self {
             Self::Sso(_) => ProfileKind::Sso,
             Self::Login(_) => ProfileKind::Login,
+            Self::External(ExternalConfig { kind: ExternalKind::Static, .. }) => ProfileKind::Static,
+            Self::External(ExternalConfig { kind: ExternalKind::Process, .. }) => ProfileKind::Process,
+            Self::External(ExternalConfig { kind: ExternalKind::Role, .. }) => ProfileKind::Role,
         }
     }
 
     /// 자격 갱신에는 리전이 필요하다. 프로필에 리전이 없으면 대상 리전을 쓴다.
-    pub(super) fn cli_ini_for(&self, profile: &str, fallback_region: &str) -> String {
+    /// `External`은 합성 설정을 만들지 않고 실제 설정으로 내보낸다.
+    pub(super) fn cli_ini_for(&self, profile: &str, fallback_region: &str) -> Result<String, CliError> {
         match self {
-            Self::Sso(config) => config.cli_ini_for(profile),
-            Self::Login(config) => format!(
+            Self::Sso(config) => Ok(config.cli_ini_for(profile)),
+            Self::Login(config) => Ok(format!(
                 "[{}]\nlogin_session = {}\nregion = {}\n",
                 section(profile), config.session, config.login_region(fallback_region),
-            ),
+            )),
+            Self::External(_) => Err(CliError::SsoLoginNotApplicable),
         }
     }
 }
@@ -101,6 +125,11 @@ pub(super) fn config_path() -> Result<PathBuf, CliError> {
     path("AWS_CONFIG_FILE", "config")
 }
 
+/// 사용자 AWS CLI의 공유 자격 파일.
+pub(super) fn credentials_path() -> Result<PathBuf, CliError> {
+    path("AWS_SHARED_CREDENTIALS_FILE", "credentials")
+}
+
 /// 사용자 AWS CLI와 같은 로그인 캐시 디렉터리.
 pub(super) fn login_cache_dir() -> Result<PathBuf, CliError> {
     path("AWS_LOGIN_CACHE_DIRECTORY", "login/cache")
@@ -110,17 +139,18 @@ pub(super) struct Profiles {
     known: HashSet<String>,
     direct: HashMap<String, DirectSsoConfig>,
     login: HashMap<String, LoginConfig>,
+    external: HashMap<String, ExternalConfig>,
 }
 
 impl Profiles {
     pub(super) fn load() -> Result<Self, CliError> {
         let config = read(&config_path()?)?;
-        let credentials = read(&path("AWS_SHARED_CREDENTIALS_FILE", "credentials")?)?;
+        let credentials = read(&credentials_path()?)?;
         Self::parse(&config, &credentials)
     }
 
     pub(super) fn require(&self, name: &str) -> Result<(), CliError> {
-        if self.direct.contains_key(name) || self.login.contains_key(name) {
+        if self.direct.contains_key(name) || self.login.contains_key(name) || self.external.contains_key(name) {
             Ok(())
         } else if self.known.contains(name) {
             Err(CliError::UnsupportedProfile)
@@ -140,9 +170,12 @@ impl Profiles {
 
     pub(super) fn auth(&self, name: &str) -> Result<ProfileAuth, CliError> {
         self.require(name)?;
-        Ok(match self.direct.get(name) {
-            Some(config) => ProfileAuth::Sso(config.clone()),
-            None => ProfileAuth::Login(self.login[name].clone()),
+        Ok(if let Some(config) = self.direct.get(name) {
+            ProfileAuth::Sso(config.clone())
+        } else if let Some(config) = self.login.get(name) {
+            ProfileAuth::Login(config.clone())
+        } else {
+            ProfileAuth::External(self.external[name])
         })
     }
 
@@ -189,6 +222,11 @@ impl Profiles {
         let mut known = HashSet::new();
         let mut direct = HashMap::new();
         let mut login = HashMap::new();
+        let mut external = HashMap::new();
+        // 정적 키 프로필은 자격 파일에만 있는 경우가 많다.
+        for name in credentials.keys() {
+            profiles.entry((*name).to_owned()).or_default();
+        }
         for (name, mut profile) in profiles {
             if let Some(shared) = credentials.get(name.as_str()) {
                 // CLI는 login_session을 설정 파일에서만 읽는다.
@@ -210,11 +248,16 @@ impl Profiles {
                 && let Some(config) = login_config(&profile.options)
             {
                 login.insert(name.clone(), config);
+            } else if !profile.unsupported
+                && !name.contains(['#', '\\'])
+                && let Some(config) = external_config(&profile.options)
+            {
+                external.insert(name.clone(), config);
             }
             known.insert(name);
         }
         known.extend(credentials.keys().map(|name| (*name).to_owned()));
-        Ok(Self { known, direct, login })
+        Ok(Self { known, direct, login, external })
     }
 }
 
@@ -288,6 +331,32 @@ fn direct_config(
         session: name.map(str::to_owned),
         scopes,
     })
+}
+
+/// 정적 키, `credential_process`, `role_arn`+`source_profile`. 다른 공급자 키가 섞이면 받지 않는다.
+fn external_config(options: &Options<'_>) -> Option<ExternalConfig> {
+    if options.keys().any(|key| {
+        key.starts_with("sso_") || matches!(key.as_str(), "login_session" | "credential_source" | "web_identity_token_file")
+    }) {
+        return None;
+    }
+    let present = |key: &str| options.get(key).is_some_and(|value| !value.is_empty());
+    let kind = if options.contains_key("role_arn") {
+        if !present("role_arn") || !present("source_profile") {
+            return None;
+        }
+        ExternalKind::Role
+    } else if options.contains_key("credential_process") {
+        if !present("credential_process") || options.contains_key("source_profile") {
+            return None;
+        }
+        ExternalKind::Process
+    } else if present("aws_access_key_id") && present("aws_secret_access_key") && !options.contains_key("source_profile") {
+        ExternalKind::Static
+    } else {
+        return None;
+    };
+    Some(ExternalConfig { kind, interactive: options.contains_key("mfa_serial") })
 }
 
 fn login_config(options: &Options<'_>) -> Option<LoginConfig> {
