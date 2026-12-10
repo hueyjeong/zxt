@@ -30,6 +30,13 @@ pub(crate) fn with_saved_method<T>(directory: &Path, id: &str, use_method: impl 
     use_method(target.profile.method(), target.tested_account_id.as_deref())
 }
 
+/// 저장된 대상의 표시 이름이다. 없거나 읽지 못하면 `None`이다.
+pub(crate) fn saved_name(directory: &Path, id: &str) -> Option<String> {
+    store::Store::new(directory).load().ok()?.targets.into_iter()
+        .find(|entry| entry.profile.id.as_str() == id)
+        .map(|entry| entry.profile.display_name)
+}
+
 pub(crate) fn with_saved_ssh<T>(
     directory: &Path,
     id: &str,

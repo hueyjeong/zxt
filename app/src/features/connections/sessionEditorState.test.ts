@@ -455,6 +455,12 @@ describe("호스트 칸 붙여 넣기", () => {
     ["[::1]:22", { host: "::1", port: "22" }],
     ["dev.example.test", null],
     ["::1", null],
+    ["ssh://deploy@dev.example.test:2222", { host: "dev.example.test", port: "2222", account: "deploy" }],
+    ["user@[fe80::1]", { host: "fe80::1", account: "user" }],
+    ["deploy:Secret123@10.0.0.5:22", "password"],
+    ["ssh://deploy:Secret123@10.0.0.5", "password"],
+    ["dev.example.test:99999", null],
+    ["dev.example.test:0", null],
   ])("%s", (text, expected) => {
     expect(splitHostInput(text)).toEqual(expected);
   });

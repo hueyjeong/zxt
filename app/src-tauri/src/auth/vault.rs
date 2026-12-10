@@ -327,13 +327,13 @@ pub(crate) fn valid_item(item: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const ITEM: &str = "21eb36c3-234d-439d-9e1f-1d3cc5ba8125";
 
     /// 가짜 `bw`를 임시 폴더에 빌드한다. 세션 없이 시작한다.
-    fn fixture() -> (tempfile::TempDir, Bitwarden) {
+    pub(crate) fn fixture() -> (tempfile::TempDir, Bitwarden) {
         let dir = tempfile::tempdir().unwrap();
         let bw = dir.path().join(BW);
         let source = Path::new(file!()).parent().unwrap().join("tests/bw_fixture.rs");
@@ -342,7 +342,7 @@ mod tests {
         (dir, vault)
     }
 
-    fn events(dir: &tempfile::TempDir) -> String {
+    pub(crate) fn events(dir: &tempfile::TempDir) -> String {
         std::fs::read_to_string(dir.path().join("events")).unwrap_or_default()
     }
 

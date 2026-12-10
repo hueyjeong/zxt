@@ -46,6 +46,18 @@ pub mod local_auth {
     pub(crate) use self::implementation::vault::valid_item;
 }
 
+// 금고 가져오기는 OS 자격 증명 저장소가 있는 OS에만 있다. 프런트는 `connection_capabilities`의 `savedPassword`로 버튼을 숨긴다.
+#[cfg(any(windows, target_os = "linux"))]
+use local_auth::vault_ipc::VaultSession;
+#[cfg(not(any(windows, target_os = "linux")))]
+#[derive(Default)]
+struct VaultSession;
+#[cfg(not(any(windows, target_os = "linux")))]
+impl VaultSession {
+    fn end_later(&self, _: &str) {}
+    async fn end(&self, _: Option<&str>) {}
+}
+
 use editor::registry::LocalEditors;
 use editor::sftp_ipc::SftpIpc;
 use storage::ipc::{self as storage_ipc, StorageIpc};
@@ -75,7 +87,7 @@ pub fn run() {
         .manage(SftpIpc::default())
         .manage(editor::nano_bridge::NanoBridge::default())
         .manage(StorageIpc::default())
-        .manage(local_auth::vault_ipc::VaultSession::default())
+        .manage(VaultSession::default())
         .manage(ai::ipc::State::default())
         .manage(ai::agent::State::default())
         .manage(ai::execution::State::default())
@@ -131,6 +143,7 @@ pub fn run() {
                     .document_changed(webview.label(), sessions.document(webview.label()));
                 webview.state::<SftpIpc>().navigate(webview.label(), sessions.document(webview.label()));
                 webview.state::<StorageIpc>().navigate(webview.label());
+                webview.state::<VaultSession>().end_later(webview.label());
                 if main {
                     webview.state::<tunnels::ipc::TunnelTabs>().navigate(false);
                 }
@@ -165,8 +178,11 @@ pub fn run() {
                     invoke.resolver.reject("이 빌드에서는 저장 인증 기반 sudo 승격을 사용할 수 없습니다");
                     true
                 }
-            } else if local_auth::vault_ipc::handles(invoke.message.command()) {
+            } else if matches!(invoke.message.command(), "vault_search" | "vault_import" | "vault_close") {
+                #[cfg(any(windows, target_os = "linux"))]
                 local_auth::vault_ipc::dispatch(invoke);
+                #[cfg(not(any(windows, target_os = "linux")))]
+                invoke.resolver.reject("이 OS에서는 금고에서 가져올 수 없습니다");
                 true
             } else if ai::session_selection::handles(invoke.message.command()) {
                 ai::session_selection::dispatch(invoke);
@@ -232,6 +248,7 @@ pub fn run() {
                 app.state::<SftpIpc>().destroy(&label);
                 app.state::<LocalEditors>().destroy(&label);
                 app.state::<StorageIpc>().navigate(&label);
+                app.state::<VaultSession>().end_later(&label);
                 if label == "main" {
                     app.state::<tunnels::ipc::TunnelTabs>().navigate(true);
                 }
@@ -247,6 +264,7 @@ pub fn run() {
                 app.state::<LocalEditors>().destroy("main");
                 app.state::<SftpIpc>().shutdown();
                 app.state::<StorageIpc>().shutdown();
+                tauri::async_runtime::block_on(app.state::<VaultSession>().end(None));
                 app.state::<Sessions>().shutdown();
             }
             _ => {}

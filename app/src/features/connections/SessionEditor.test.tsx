@@ -562,9 +562,60 @@ describe("손 입력 줄이기", () => {
     await render({ request: { target, revision: 1 } });
     const paste = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(paste, "clipboardData", { value: { getData: () => "admin@10.0.0.5:2222" } });
+    // 기존 값 중간에 붙여 넣으면 나누지 않는다.
+    (control("호스트") as HTMLInputElement).setSelectionRange(3, 3);
+    await act(async () => { control("호스트")!.dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(false);
+    (control("호스트") as HTMLInputElement).select();
     await act(async () => { control("호스트")!.dispatchEvent(paste); });
     expect(paste.defaultPrevented).toBe(true);
     expect([control("호스트")!.value, control("포트")!.value, control("계정")!.value]).toEqual(["10.0.0.5", "2222", "admin"]);
+  });
+
+  it("비밀번호가 든 주소는 어느 칸에도 넣지 않고 호스트 칸에 오류를 보인다", async () => {
+    await render({ request: { target, revision: 1 } });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { getData: () => "admin:Secret123@10.0.0.5:2222" } });
+    await act(async () => { control("호스트")!.dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(true);
+    expect([control("호스트")!.value, control("포트")!.value, control("계정")!.value]).toEqual(["dev.example.test", "22", "deploy"]);
+    expect(errorOf("호스트")).toBe("비밀번호가 든 주소");
+    expect(host.innerHTML).not.toContain("Secret123");
+  });
+
+  const vaultActions = () => ({
+    passwordState: vi.fn(async () => ({ passwordSaved: false })),
+    setPassword: vi.fn(async () => ({ passwordSaved: true })),
+    deletePassword: vi.fn(async () => ({ passwordSaved: false })),
+    vaultSearch: vi.fn(async () => []),
+    vaultImport: vi.fn(async () => true),
+    vaultClose: vi.fn(async () => null),
+  });
+
+  it("검색 칸을 닫으면 금고를 잠그고 결과 없음은 상태로 보인다", async () => {
+    const password = vaultActions();
+    await render({ request: { target, revision: 1 }, password, capabilities });
+    await press("금고에서 가져오기");
+    await press("검색");
+    expect(host.querySelector('[role="status"]')?.textContent).toBe("결과 없음");
+    expect(password.vaultClose).not.toHaveBeenCalled();
+    await press("닫기");
+    expect(password.vaultClose).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('input[aria-label="금고 검색"]')).toBeNull();
+  });
+
+  it("검색 칸이 열린 채 편집 창이 사라지면 금고를 잠근다", async () => {
+    const password = vaultActions();
+    await render({ request: { target, revision: 1 }, password, capabilities });
+    await press("금고에서 가져오기");
+    expect(password.vaultClose).not.toHaveBeenCalled();
+    await act(async () => root.render(<></>));
+    expect(password.vaultClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("OS 저장소가 없는 빌드에서는 금고 버튼이 없다", async () => {
+    await render({ request: { target, revision: 1 }, password: vaultActions(), capabilities: async () => ({ storedAuth: false, savedPassword: false }) });
+    expect(button("금고에서 가져오기")).toBeUndefined();
   });
 
   it("금고에서 고른 항목을 가져오고 항목 ID를 설정에 남긴 뒤 금고를 잠근다", async () => {
