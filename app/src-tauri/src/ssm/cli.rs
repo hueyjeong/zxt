@@ -345,13 +345,13 @@ async fn capture(
             (io::ErrorKind::NotFound, Tool::Plugin) => CliError::PluginMissing,
             _ => CliError::ProcessIo,
         })?;
-    /// 끝날 때 남은 자손을 모두 끝낸다(Windows 작업 개체, Unix 프로세스 그룹).
-    struct KillTree(Tree);
+    /// 놓지 않고 버리면 남은 자손을 모두 끝낸다(Windows 작업 개체, Unix 프로세스 그룹).
+    struct KillTree(Option<Tree>);
     impl Drop for KillTree {
-        fn drop(&mut self) { self.0.kill(); }
+        fn drop(&mut self) { if let Some(tree) = &self.0 { tree.kill(); } }
     }
-    let _tree = match tree.then(|| Tree::adopt(&child)).transpose() {
-        Ok(tree) => tree.map(KillTree),
+    let tree = match tree.then(|| Tree::adopt(&child)).transpose() {
+        Ok(tree) => KillTree(tree),
         Err(_) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
@@ -380,6 +380,15 @@ async fn capture(
             result.unwrap_or(Err(CliError::TimedOut))
         }
     };
+    match &result {
+        // 성공한 내보내기는 도구가 띄운 브라우저 로그인 창과 자격 캐시 데몬을 남긴다.
+        Ok(captured) if captured.exit_code == Some(0) => {
+            let mut tree = tree;
+            if let Some(tree) = tree.0.take() { tree.release(); }
+        }
+        // 한도 초과·취소·실패는 자식을 거두기 전에 자손까지 끝낸다.
+        _ => drop(tree),
+    }
     if result.is_err() {
         reap(&mut child).await?;
     }

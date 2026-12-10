@@ -225,7 +225,17 @@ fn process_fixture() {
         }
         Ok("wait") => std::thread::sleep(Duration::from_secs(15)),
         // `credential_process`처럼 손자를 띄우고 기다린다. 손자는 늦게 표지 파일을 쓴다.
-        Ok("grandchild") => {
+        Ok(mode @ ("grandchild" | "grandchild-exit")) => {
+            // 손자가 출력 파이프를 물려받으면 캡처가 손자 종료까지 기다리므로 상속을 끊는다.
+            #[cfg(windows)]
+            // SAFETY: 이 프로세스의 표준 핸들에 상속 표시만 지운다.
+            unsafe {
+                use windows_sys::Win32::{Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+                    System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE}};
+                for id in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                    SetHandleInformation(GetStdHandle(id), HANDLE_FLAG_INHERIT, 0);
+                }
+            }
             let _grandchild = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "ssm::cli::tests::process_fixture"])
                 .env("ZXT_SSM_TEST_FIXTURE", "late-mark")
@@ -233,7 +243,7 @@ fn process_fixture() {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
-            std::thread::sleep(Duration::from_secs(15));
+            if mode == "grandchild" { std::thread::sleep(Duration::from_secs(15)); }
         }
         Ok("late-mark") => {
             std::thread::sleep(Duration::from_millis(1500));
@@ -360,4 +370,20 @@ async fn timed_out_user_export_ends_grandchildren_too() {
     );
     tokio::time::sleep(Duration::from_millis(2000)).await;
     assert!(!mark.exists());
+}
+
+#[tokio::test]
+async fn successful_user_export_leaves_grandchildren_running() {
+    let marks = tempfile::tempdir().unwrap();
+    let mark = marks.path().join("mark");
+    let mut cmd = fixture("grandchild-exit");
+    cmd.env("ZXT_SSM_TEST_MARK", &mark);
+    // 브라우저 로그인 창이나 자격 캐시 데몬처럼 내보내기 뒤에도 남아야 한다.
+    let captured = capture(cmd, Tool::Aws, LOOKUP_TIMEOUT, &CancellationToken::new(), true).await.unwrap();
+    assert_eq!(captured.exit_code, Some(0));
+    for _ in 0..40 {
+        if mark.exists() { return; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("손자 프로세스가 끝났다");
 }

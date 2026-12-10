@@ -95,6 +95,17 @@ pub(crate) mod tree {
             // SAFETY: 소유한 작업 개체 핸들이다. 빈 작업 개체에도 성공한다.
             unsafe { TerminateJobObject(self.0.as_raw_handle(), 1); }
         }
+
+        /// 자손을 남긴 채 놓는다. "핸들을 닫으면 끝내기"를 먼저 지운다. 지우지 못하면 닫지 않고 남긴다.
+        pub(crate) fn release(self) {
+            let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            // SAFETY: 구조체 포인터와 크기가 정보 클래스와 일치하고, 핸들은 이 호출 동안 유효하다.
+            let cleared = unsafe {
+                SetInformationJobObject(self.0.as_raw_handle(), JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32) != 0
+            };
+            if !cleared { std::mem::forget(self); }
+        }
     }
 }
 
@@ -122,6 +133,9 @@ pub(crate) mod tree {
             // SAFETY: 자식이 만든 그룹 번호로 신호만 보낸다. 그룹이 이미 없으면 ESRCH로 끝난다.
             unsafe { libc::killpg(self.0, libc::SIGKILL); }
         }
+
+        /// 자손을 남긴 채 놓는다. 그룹에는 신호를 보내지 않는다.
+        pub(crate) fn release(self) {}
     }
 }
 
