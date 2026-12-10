@@ -555,8 +555,11 @@ fn secret(segment: &Segment, shell: Shell) -> bool {
             || (word.starts_with('-') && word.contains('E'))))
         || (command == "kubectl" && args.iter().any(|word| word.contains("secret")))
         || (recursive && args.iter().any(|word| home_like(word)))
-        // 앞에 붙은 리다이렉션 대상(`<~/.aws/credentials cat`)까지 모든 단어를 본다.
-        || segment.words.iter().map(|word| word.to_ascii_lowercase().replace('\\', "/")).any(|word| {
+        // 앞에 붙은 리다이렉션 대상(`<~/.aws/credentials cat`)까지 모든 단어를 보고, `-Path:.env`는 값도 떼어 본다.
+        || segment.words.iter().map(|word| word.to_ascii_lowercase().replace('\\', "/")).flat_map(|word| {
+            let value = word.strip_prefix('-').and_then(|rest| rest.split_once(':')).map(|(_, value)| value.to_string());
+            std::iter::once(word).chain(value)
+        }).any(|word| {
             word.contains("env:") || word.contains(".kube/config") || word.contains(".config/gh") || word.contains(".m2/settings.xml")
                 // 공백이 든 인자는 경로 구분자가 있을 때만 경로로 본다(커밋 메시지 등). `/etc/passwd`는 해시가 없는 공개 파일이다.
                 || (!(word.contains(char::is_whitespace) && !word.contains('/')) && word != "/etc/passwd" && {
@@ -574,33 +577,53 @@ const CONTENT_READERS: &[&str] = &["cat", "head", "tail", "grep", "wc", "sort", 
 const PIPE_OPENERS: &[&str] = &["get-content", "select-string", "get-filehash", "get-item", "get-acl", "get-childitem"];
 
 /// 읽기 자동 표다. `remote` PowerShell 대상은 실제 별칭이 다를 수 있어 정식 이름만 맞춘다.
+/// PowerShell 읽기 표 cmdlet의 인자 값은 ASCII 글자·숫자와 `_ . / \ -` 공백만 받는다. 앞머리는 `X:\`·`X:/`·`~\`·`~/`만 허용하고,
+/// 공백이나 점으로 끝나면 묻는다(`C:.env`, `a,.env`, `'.env '`, en dash 매개변수).
+fn plain_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let rest = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') { &value[3..] }
+        else if value.starts_with("~\\") || value.starts_with("~/") { &value[2..] } else { value };
+    // 끝 점은 Windows가 지운다(`.env.`→`.env`). 현재·상위 폴더(`.`, `..`)만 받는다.
+    let dots = matches!(value.rsplit(['\\', '/']).next(), Some("." | ".."));
+    !value.is_empty() && !value.ends_with(' ') && (dots || !value.ends_with('.'))
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | '-' | ' '))
+}
+
 fn read_only(segment: &Segment, shell: Shell, remote: bool) -> bool {
     let words = &segment.words;
     let Some((at, name)) = command(words, shell) else { return false };
     if CONTENT_READERS.contains(&name.as_str()) && segment.glob { return false; }
+    // 장치 파일은 내용이 끝나지 않거나 하드웨어를 읽는다.
+    if CONTENT_READERS.contains(&name.as_str()) && words[at + 1..].iter().any(|word| word.starts_with("/dev/") && word != "/dev/null") { return false; }
     if shell == Shell::PowerShell {
         if at != 0 || (remote && words[0].to_ascii_lowercase().trim_end_matches(".exe") != name) { return false; }
         let Some((_, parameters)) = READ_POWERSHELL.iter().find(|(cmdlet, _)| *cmdlet == name) else { return false };
-        // PowerShell은 따옴표·백틱 안의 와일드카드도 cmdlet이 펼친다. Select-String의 패턴 자리(`-Pattern` 값, 첫 인자)만 뺀다.
-        if CONTENT_READERS.contains(&name.as_str()) {
-            let pattern = if name != "select-string" { None } else {
-                words.iter().position(|word| word.eq_ignore_ascii_case("-pattern")).map(|at| at + 1)
-                    .or(words.get(1).filter(|word| !word.starts_with('-')).map(|_| 1))
-            };
-            if words.iter().enumerate().skip(1).any(|(at, word)| Some(at) != pattern
-                && !word.to_ascii_lowercase().starts_with("-pattern:") && word.contains(['*', '?', '['])) { return false; }
-        }
-        return words[1..].iter().all(|word| {
-            let word = word.to_ascii_lowercase();
-            // `-Path:HKCU:\x`처럼 인자 이름에 붙은 값도 본다.
-            let (flag, value) = if word.starts_with('-') { word.split_once(':').unwrap_or((word.as_str(), "")) } else { ("", word.as_str()) };
-            // UNC·공급자 경로는 원격 호스트에 Windows 인증을 보내고, `HKLM:`·`Cert:` 같은 드라이브는 파일이 아니다.
-            !(word.contains("\\\\") || word.contains("//") || word.contains("::") || value.find(':').is_some_and(|at| at > 1))
-                && (flag.is_empty() || parameters.contains(&flag))
+        // Select-String의 패턴 자리(`-Pattern` 값, 첫 위치 인자)는 값 검사에서 뺀다.
+        let pattern = if name != "select-string" { None } else {
+            words.iter().position(|word| word.eq_ignore_ascii_case("-pattern")).map(|at| at + 1)
+                .or(words.get(1).filter(|word| !word.starts_with('-')).map(|_| 1))
+        };
+        return words.iter().enumerate().skip(1).all(|(at, word)| {
+            let lower = word.to_ascii_lowercase();
+            // UNC·공급자 경로는 원격 호스트에 Windows 인증을 보낸다.
+            if lower.contains("\\\\") || lower.contains("//") || lower.contains("::") { return false; }
+            if Some(at) == pattern { return true; }
+            match lower.strip_prefix('-') {
+                Some(_) => {
+                    let (flag, value) = lower.split_once(':').map_or((lower.as_str(), None), |(flag, value)| (flag, Some(value)));
+                    parameters.contains(&flag) && (flag == "-pattern" || value.is_none_or(plain_value))
+                }
+                None => plain_value(word),
+            }
         });
     }
     let Some((_, subcommands, allowed)) = READ.iter().find(|(name, ..)| *name == words[0]) else { return false };
     let rest = if subcommands.is_empty() { 1 } else { 2 };
+    // `date 0101000030`은 시각을 바꾼다. 인자는 `+형식`만 받는다.
+    if name == "date" && words[1..].iter().any(|word| !word.starts_with('-') && !word.starts_with('+')) { return false; }
+    // BSD ps의 `-e`는 환경 변수를 보인다. 로컬 Linux에서만 받는다.
+    if name == "ps" && words[1..].iter().any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('e'))
+        && !(cfg!(target_os = "linux") && !remote) { return false; }
     (subcommands.is_empty() || words.get(1).is_some_and(|sub| subcommands.contains(&sub.as_str()))) && {
         // `head -5`·`tail -20`의 숫자 옵션은 줄 수다.
         let lines = matches!(name.as_str(), "head" | "tail");
@@ -640,10 +663,10 @@ pub(super) fn classify(command: &str, segments: Option<&[Segment]>, permissions:
     // 파이프로만 이은 명령은 모든 조각이 읽기 표에 있을 때만 바로 실행한다. 원격은 실제 셸이 다를 수 있어 묻는다.
     let piped = segments[1..].iter().all(|segment| segment.op == Some(Op::Pipe)) && (segments.len() == 1 || !remote);
     // 둘째 조각 이후의 PowerShell 명령은 받은 이름의 파일을 열 수 있다.
-    // 앞 조각이 파일·경로 객체를 내면 둘째 조각 이후의 PowerShell 명령이 그 파일을 연다.
+    // 둘째 조각 이후의 PowerShell 명령은 받은 이름의 파일을 열 수 있다. 바로 앞이 get-content인 select-string만 받은 줄을 거른다.
     let name = |segment: &Segment| self::command(&segment.words, shell).map(|(_, name)| name).unwrap_or_default();
     let opens = shell == Shell::PowerShell && segments.iter().enumerate().skip(1).any(|(at, segment)| PIPE_OPENERS.contains(&name(segment).as_str())
-        && segments[..at].iter().any(|earlier| matches!(name(earlier).as_str(), "get-childitem" | "get-item" | "resolve-path" | "get-location")));
+        && !(name(segment) == "select-string" && name(&segments[at - 1]) == "get-content"));
     if permissions.mode == Mode::ReadAuto && piped && !opens && segments.iter().all(|segment| read_only(segment, shell, remote)) { Verdict::Allow } else { Verdict::Ask }
 }
 
@@ -863,9 +886,12 @@ mod tests {
             assert_eq!(verdict(command, PowerShell, &full), Verdict::Ask, "{command:?}");
         }
         // 비밀 경로와 일치할 수 없는 글로브와 일반 시스템 정보는 그대로 읽기 자동이다.
-        for command in ["ls *.log", "cat /proc/meminfo", "ps aux", "ps -ef", "ls ~/projects"] {
+        for command in ["ls *.log", "cat /proc/meminfo", "ps aux", "ls ~/projects"] {
             assert_eq!(verdict(command, Posix, &read), Verdict::Allow, "{command:?}");
         }
+        // BSD ps의 `-e`는 환경 변수를 보여 로컬 Linux에서만 읽기 자동이다.
+        let ps = if cfg!(target_os = "linux") { Verdict::Allow } else { Verdict::Ask };
+        assert_eq!(verdict("ps -ef", Posix, &read), ps);
     }
 
     #[test]
@@ -1093,7 +1119,7 @@ mod tests {
             ("cat tokenizer.py", Posix), ("grep 'a.*b' f", Posix), ("grep 'error$' f", Posix), ("sls 'a.*' x.txt", PowerShell),
             ("Get-Content a.log | Select-String err", PowerShell), ("Select-String -Path a.log -Pattern 'err.*'", PowerShell), ("ls -la", Posix), ("du -sh .", Posix), ("head -n5 a", Posix), ("grep -A3 -i x f", Posix),
             ("sort -k2 -n f", Posix), ("cat token.rs", Posix), ("cat src/secret/mod.rs", Posix), ("cat docs/password-reset.md", Posix),
-            ("Get-ChildItem -Recurse -Filter *.log", PowerShell), ("docker logs --tail 10 web", Posix), ("systemctl status nginx --no-pager", Posix)] {
+            ("Get-ChildItem -Recurse -Filter log", PowerShell), ("docker logs --tail 10 web", Posix), ("systemctl status nginx --no-pager", Posix)] {
             assert_eq!(verdict(command, shell, &read), Verdict::Allow, "{command:?}");
         }
         assert_eq!(verdict("echo $PATH", Posix, &full), Verdict::Allow);
@@ -1197,4 +1223,32 @@ mod tests {
         }
         assert_eq!(suggestion(split("ls", Posix).ok().as_deref(), Posix, false, true), None);
     }
+
+    #[test]
+    fn closing_fixes_take_only_plain_powershell_values_and_pipe_openers_ask() {
+        let read = settings(serde_json::json!({"permissions": {"mode": "readAuto"}}));
+        let full = settings(serde_json::json!({"permissions": {"mode": "fullAuto"}}));
+        for command in ["Get-Service \u{2013}ComputerName h", "Get-Content C:.env", "Get-Content a,.env", "Get-Content '.env '",
+            "Get-Content 'a.log.'", "Get-Content 'a*.log'", "Get-Content a`?.log", "Get-Module -ListAvailable | Get-Content",
+            "Get-Process | Select-String x", "Get-ChildItem | Get-FileHash", "Get-Content -Path:.env", "Get-ChildItem -Filter *.log", "Get-Content ...."] {
+            assert_eq!(verdict(command, PowerShell, &read), Verdict::Ask, "{command:?}");
+        }
+        for mode in [&read, &full] {
+            assert_eq!(verdict("Get-Content -Path:.env", PowerShell, mode), Verdict::Ask);
+        }
+        for command in ["date 0101000030", "cat /dev/sda", "head -c 10 /dev/urandom", "tail /dev/tty"] {
+            assert_eq!(verdict(command, Posix, &read), Verdict::Ask, "{command:?}");
+        }
+        for command in ["Get-Process", "gps | select Name", "Get-Content F:\\x\\package.json", "Get-Content a.log | Select-String err",
+            "sls 'a.*' x.txt", "Get-ChildItem -Force", "Get-Content ~/a.log", "Get-Content -Path:C:/x/a.log", "Resolve-Path ..\\x\\.."] {
+            assert_eq!(verdict(command, PowerShell, &read), Verdict::Allow, "{command:?}");
+        }
+        for command in ["date +%F", "ps aux | grep nginx", "cat /dev/null", "date -u"] {
+            assert_eq!(verdict(command, Posix, &read), Verdict::Allow, "{command:?}");
+        }
+        let remote = |command: &str| classify(command, split(command, Posix).ok().as_deref(), &read, "web", Posix, true, true);
+        assert_eq!(remote("ps -ef"), Verdict::Ask);
+        assert_eq!(remote("ps aux"), Verdict::Allow);
+    }
+
 }
