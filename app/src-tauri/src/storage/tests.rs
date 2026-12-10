@@ -605,3 +605,25 @@ async fn external_export_failures_reach_the_s3_screen() {
         assert_eq!(transport.actual_requests().count(), 0);
     }
 }
+
+#[tokio::test]
+async fn refreshed_external_credentials_from_another_account_stop_s3_requests() {
+    use aws_credential_types::provider::{ProvideCredentials, future::ProvideCredentials as ProvideFuture};
+    // 첫 내보내기는 시험한 계정, 다시 내보낸 자격은 다른 계정이라 `export_external`이 `CallerChanged`를 낸다.
+    #[derive(Debug, Default)]
+    struct Refreshing(std::sync::atomic::AtomicUsize);
+    impl ProvideCredentials for Refreshing {
+        fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+            ProvideFuture::ready(match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Ok(Credentials::new("synthetic", "synthetic", None, None, "fixture")),
+                _ => Err(CredentialsError::provider_error(super::auth::ExportFailed(crate::ssm::CliError::CallerChanged))),
+            })
+        }
+    }
+    let transport = replay([caller_identity("123456789012")]);
+    let (client, _) = AwsS3::verified_provider("eu-west-1", SharedCredentialsProvider::new(Refreshing::default()),
+        Some("123456789012"), SharedHttpClient::new(transport.clone()), SharedTimeSource::default()).await.unwrap();
+    assert_eq!(client.list_buckets(None).await.err().map(|error| error.failure), Some(Failure::AccountMismatch));
+    // STS 한 번 뒤 S3 요청은 나가지 않는다.
+    assert_eq!(transport.actual_requests().count(), 1);
+}
