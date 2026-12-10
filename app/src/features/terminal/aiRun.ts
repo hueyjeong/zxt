@@ -7,7 +7,6 @@ export type AiRunReport =
   | { kind: "exit"; code: number | null; output: string };
 
 const QUIET_MS = 1500;
-const LIMIT_MS = 120_000;
 const OUTPUT_LINES = 2000;
 
 /** 정규 버퍼의 `from`부터 `to`까지 행을 줄바꿈으로 이어진 논리 줄로 묶는다. */
@@ -40,7 +39,7 @@ export function watchAiRun(term: Terminal, start: AiRunEvent, report: (report: A
   const marker = term.registerMarker(0);
   const from = () => Math.max(marker.line, 0);
   const cursor = () => term.buffer.normal.baseY + term.buffer.normal.cursorY;
-  const text = new RegExp(`__ZXT${start.nonce}:(-?\\d+)`);
+  const text = new RegExp(`__ZXT${start.nonce}:(-?\\d+)$`);
   let quiet: ReturnType<typeof setTimeout> | undefined;
   // 이미 표지가 없다고 확인한 논리 줄 뒤의 첫 줄이다. 스크롤백이 잘려도 같은 줄을 가리키도록 표지로 둔다.
   let checked: ReturnType<Terminal["registerMarker"]> | undefined;
@@ -64,24 +63,23 @@ export function watchAiRun(term: Terminal, start: AiRunEvent, report: (report: A
     }
     if (term.buffer.active.type === "alternate") return;
     const end = cursor();
-    if (!lines(term, Math.max(from(), checked?.line ?? 0), end).some((row) => text.test(row))) {
+    // 커서가 있는 마지막 논리 줄은 아직 개행이 오지 않았다. 종료 코드가 청크 경계에서 잘릴 수 있어 표지로 받지 않는다.
+    if (!lines(term, Math.max(from(), checked?.line ?? 0), end).slice(0, -1).some((row) => text.test(row))) {
       let last = end;
       while (last > from() && term.buffer.normal.getLine(last)?.isWrapped) last--;
       checked?.dispose();
       checked = term.registerMarker(last - end);
       return;
     }
-    const rows = lines(term, from(), end);
+    const rows = lines(term, from(), end).slice(0, -1);
     const index = rows.findIndex((row) => text.test(row));
     const match = text.exec(rows[index])!;
     finish(Number.parseInt(match[1], 10), [...rows.slice(0, index), rows[index].slice(0, match.index)]);
   });
-  const limit = setTimeout(() => run.dispose(), LIMIT_MS);
   const run = {
     dispose() {
       done = true;
       clearTimeout(quiet);
-      clearTimeout(limit);
       osc.dispose();
       parsed.dispose();
       marker.dispose();

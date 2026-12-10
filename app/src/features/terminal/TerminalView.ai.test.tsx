@@ -37,8 +37,8 @@ it("OSC 7711 표지에서 nonce가 맞을 때만 입력 줄 뒤의 출력과 종
 
 it("텍스트 표지: 에코된 입력 줄은 표지로 인식되지 않고 출력 줄만 인식된다", async () => {
   for (const echo of [
-    "ls; printf '%s%s:%s\\n' __ZXT 'n1' \"$?\"",
-    "try { ls } finally { Write-Host ('__ZXT'+'n1:'+$(if($?){0}elseif($LASTEXITCODE){$LASTEXITCODE}else{1})) }",
+    "ls; command printf '%s%s:%s\\n' __ZXT 'n1' \"$?\"",
+    "try { ls } finally { Microsoft.PowerShell.Utility\\Write-Host ('__ZXT'+'n1:'+$(if($?){0}elseif($LASTEXITCODE){$LASTEXITCODE}else{1})) }",
   ]) {
     const { term, reports, write, report } = fixture();
     await write("__ZXTn1:5\r\n$ ");
@@ -60,6 +60,16 @@ it("줄바꿈으로 나뉜 텍스트 표지와 다른 nonce의 텍스트 표지�
   expect(reports).toHaveLength(1);
   await write(`${"x".repeat(50)}__ZXTabcdef0123456789abcdef0123456789:1\r\n`);
   expect(reports[1]).toMatchObject({ kind: "exit", code: 1 });
+  term.dispose();
+});
+
+it("텍스트 표지는 개행이 온 뒤에만 받아 청크 경계에서 잘린 종료 코드를 쓰지 않는다", async () => {
+  const { term, reports, write, report } = fixture();
+  watchAiRun(term, start(), report);
+  await write("cmd\r\nout\r\n__ZXTn1:12");
+  expect(reports).toHaveLength(1);
+  await write("7\r\n$ ");
+  expect(reports[1]).toEqual({ kind: "exit", code: 127, output: "out" });
   term.dispose();
 });
 
@@ -127,6 +137,13 @@ it("탭은 자기 세션 ID의 AI 실행만 받아 AI 실행 중을 표시하고
 
     await act(async () => { emit({ ...start(), active: false }); });
     expect(status()).not.toContain("AI 실행 중");
+
+    // 시간 초과로 끝 알림이 와도 감시는 남아 늦은 종료 표지를 보고한다.
+    await act(async () => { emit(start("posix", "n2")); });
+    await act(async () => { emit({ ...start("posix", "n2"), active: false }); });
+    expect(status()).not.toContain("AI 실행 중");
+    await act(async () => { receive(Uint8Array.from(new TextEncoder().encode("ssh\r\n__ZXTn2:0\r\n")).buffer); });
+    await vi.waitFor(() => expect(aiReport).toHaveBeenCalledWith("s1", "n2", { kind: "exit", code: 0, output: "" }));
   } finally {
     await act(async () => { root.unmount(); });
     host.remove();

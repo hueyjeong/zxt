@@ -153,7 +153,8 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     const stopAiRuns = terminalIpc.aiRuns?.((event) => {
       if (disposed || event.id !== sessionId) return;
       if (!event.active) {
-        if (aiRun?.nonce === event.nonce) endAiRun();
+        // 감시는 남겨 시간 초과 뒤 늦게 온 종료 표지도 보고한다. Rust는 그 보고로 미종료 상태를 푼다.
+        if (aiRun?.nonce === event.nonce) setAiRunning(false);
         return;
       }
       endAiRun();

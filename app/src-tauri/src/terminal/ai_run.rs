@@ -17,6 +17,7 @@ const BUSY: &str = "이 터미널에서 AI 명령 실행 중";
 const NO_SCREEN: &str = "터미널 화면 응답 없음";
 const ALTERNATE: &str = "전체 화면 프로그램 실행 중";
 const CANCELLED: &str = "취소됨";
+const CONTROL_CHAR: &str = "명령에 제어 문자가 있음";
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const POLL: Duration = Duration::from_millis(100);
 
@@ -89,13 +90,13 @@ fn line(command: &str, shell: TerminalShell, nonce: &str, marker: Marker) -> Str
     // PowerShell은 `$?`를 다른 부분식보다 먼저 읽는다. 종료 오류(throw, -ErrorAction Stop)에도 표지가 나오도록 finally에 둔다.
     const STATUS: &str = "$(if($?){0}elseif($LASTEXITCODE){$LASTEXITCODE}else{1})";
     match (shell, marker) {
-        (TerminalShell::Posix, Marker::Osc) => format!("{command}; printf '\\033]7711;{nonce};%s\\007' \"$?\"\r"),
-        (TerminalShell::Posix, Marker::Text) => format!("{command}; printf '%s%s:%s\\n' __ZXT '{nonce}' \"$?\"\r"),
+        (TerminalShell::Posix, Marker::Osc) => format!("{command}; command printf '\\033]7711;{nonce};%s\\007' \"$?\"\r"),
+        (TerminalShell::Posix, Marker::Text) => format!("{command}; command printf '%s%s:%s\\n' __ZXT '{nonce}' \"$?\"\r"),
         (TerminalShell::PowerShell, Marker::Osc) => format!(
-            "try {{ {command} }} finally {{ Write-Host -NoNewline ('{{0}}]7711;{nonce};{{1}}{{2}}' -f [char]27,{STATUS},[char]7) }}\r"
+            "try {{ {command} }} finally {{ Microsoft.PowerShell.Utility\\Write-Host -NoNewline ('{{0}}]7711;{nonce};{{1}}{{2}}' -f [char]27,{STATUS},[char]7) }}\r"
         ),
         (TerminalShell::PowerShell, Marker::Text) => format!(
-            "try {{ {command} }} finally {{ Write-Host ('__ZXT'+'{nonce}:'+{STATUS}) }}\r"
+            "try {{ {command} }} finally {{ Microsoft.PowerShell.Utility\\Write-Host ('__ZXT'+'{nonce}:'+{STATUS}) }}\r"
         ),
         (TerminalShell::None, _) => format!("{command}\r"),
     }
@@ -131,6 +132,10 @@ impl Sessions {
         &self, owner: &str, document: u64, id: &str, command: &str, shell: TerminalShell, cancel: &CancellationToken,
         notify: impl Fn(&AiStart) -> Result<(), String>, timing: Timing,
     ) -> Result<AiExit, String> {
+        // 제어 바이트(Ctrl-U·Ctrl-P 등)로 줄을 바꾸거나 히스토리 명령을 불러오는 입력을 쓰기 전에 막는다.
+        if command.chars().any(|c| matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}')) {
+            return Err(CONTROL_CHAR.into());
+        }
         let session = self.registry.lock().unwrap().main_session(owner, document, id).cloned().ok_or(NOT_FOUND)?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let deadline = Instant::now() + timing.limit;
@@ -143,6 +148,7 @@ impl Sessions {
         let _clear = Clear(&session);
         let mut event = AiStart { id: id.into(), nonce: nonce.clone(), shell, active: true };
         notify(&event)?;
+        let mut written = false;
         let result = (|| {
             let next = |until: Instant| -> Result<Option<AiReport>, String> {
                 loop {
@@ -161,9 +167,11 @@ impl Sessions {
                 Some(AiReport::Armed { alternate: true }) => return Err(ALTERNATE.into()),
                 Some(AiReport::Exit { .. }) | None => return Err(NO_SCREEN.into()),
             }
-            session.wait_user_idle(timing.settle, timing.typing)?;
             if cancel.is_cancelled() { return Err(CANCELLED.into()); }
-            session.ai_input(line(command, shell, &nonce, marker()).as_bytes())?;
+            // 입력 전에 온 종료 보고는 이번 명령의 결과가 아니다.
+            session.ai_input_when_idle(line(command, shell, &nonce, marker()).as_bytes(), timing.settle, timing.typing,
+                || while reports.try_recv().is_ok() {})?;
+            written = true;
             loop {
                 match next(deadline) {
                     Ok(Some(AiReport::Exit { code, mut output })) => {
@@ -181,6 +189,12 @@ impl Sessions {
                 }
             }
         })();
+        // 종료 표지로 끝나지 않은 입력 뒤에는 셸 상태를 모른다.
+        let unfinished = match &result {
+            Ok(_) => shell == TerminalShell::None,
+            Err(error) => written && (error == TIMED_OUT || error == CANCELLED),
+        };
+        if unfinished { session.set_ai_unfinished(&nonce); }
         event.active = false;
         let _ = notify(&event);
         result
@@ -189,6 +203,7 @@ impl Sessions {
     /// 프런트의 표지 보고다. nonce와 시간 한도가 맞을 때만 대기 중 실행에 전달한다.
     pub(crate) fn ai_report(&self, owner: &str, id: &str, nonce: &str, report: AiReport) -> Result<(), String> {
         let session = self.get(owner, id)?;
+        if matches!(report, AiReport::Exit { .. }) && session.finish_ai_unfinished(nonce) { return Ok(()); }
         let slot = session.ai_run.lock().unwrap();
         let pending = slot.as_ref().filter(|pending| pending.nonce == nonce && Instant::now() < pending.deadline)
             .ok_or("AI 실행 표지가 맞지 않음")?;
@@ -199,7 +214,7 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::process::{TYPED_LINE, TYPING, typing};
+    use super::super::process::{AI_UNFINISHED, TYPED_LINE, TYPING, typing};
     use std::{sync::{Arc, Mutex}, thread};
 
     const OWNER: &str = "main";
@@ -261,6 +276,11 @@ mod tests {
         fn session(&self) -> Arc<super::super::process::Session> { self.sessions.get(OWNER, &self.id).unwrap() }
     }
 
+    /// 쓰지 않고 AI 입력 가능 여부만 확인한다.
+    fn idle(session: &super::super::process::Session, settle: Duration, limit: Duration) -> Result<(), String> {
+        session.ai_input_when_idle(b"", settle, limit, || {})
+    }
+
     fn armed(sessions: &Sessions, start: &AiStart) {
         sessions.ai_report(OWNER, &start.id, &start.nonce, AiReport::Armed { alternate: false }).unwrap();
     }
@@ -285,7 +305,7 @@ mod tests {
         assert_eq!(events, [start.clone(), AiStart { active: false, ..start.clone() }]);
         assert!(start.active);
         assert_eq!(fixture.written.text(), line("echo 12", TerminalShell::Posix, &start.nonce, marker()));
-        assert!(fixture.written.text().starts_with("echo 12; printf '"));
+        assert!(fixture.written.text().starts_with("echo 12; command printf '"));
         assert!(fixture.written.text().ends_with("\"$?\"\r"));
         assert!(fixture.session().ai_run.lock().unwrap().is_none());
     }
@@ -319,38 +339,54 @@ mod tests {
         let fixture = Fixture::new();
         let session = fixture.session();
         fixture.input(b"ab");
-        assert_eq!(session.wait_user_idle(Duration::ZERO, Duration::ZERO), Err(TYPED_LINE.into()));
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Err(TYPED_LINE.into()));
         let (result, _) = fixture.run("ls", TerminalShell::Posix, FAST, armed);
         assert_eq!(result, Err(TYPED_LINE.into()));
         assert_eq!(fixture.written.text(), "ab");
         fixture.input(b"\r");
-        assert_eq!(session.wait_user_idle(Duration::ZERO, Duration::ZERO), Ok(()));
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Ok(()));
         fixture.input(b"cd");
         fixture.input(b"\x03");
-        assert_eq!(session.wait_user_idle(Duration::ZERO, Duration::ZERO), Ok(()));
-        fixture.input(b"ef\x15");
-        assert_eq!(session.wait_user_idle(Duration::ZERO, Duration::ZERO), Ok(()));
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Ok(()));
+        // Ctrl-U는 줄 비움으로 보지 않는다: Home 뒤 Ctrl-U는 커서 오른쪽을 남긴다.
+        fixture.input(b"ef");
+        fixture.input(b"\x1b[H");
+        fixture.input(b"\x15");
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Err(TYPED_LINE.into()));
+        // Ctrl-U 뒤 Ctrl-Y는 지운 글자를 되살린다.
+        fixture.input(b"\r");
+        fixture.input(b"gh\x15");
+        fixture.input(b"\x19");
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Err(TYPED_LINE.into()));
+        fixture.input(b"\x03");
+        fixture.input(b"\x19");
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Err(TYPED_LINE.into()));
     }
 
     #[test]
-    fn w11a_terminal_replies_do_not_touch_the_flag_but_arrows_and_paste_do() {
+    fn w11a_terminal_replies_do_not_touch_the_flag_but_every_key_does() {
         let fixture = Fixture::new();
         let session = fixture.session();
         // xterm.js의 응답: CPR(DSR 6), DECXCPR, DSR 5, DA1, DA2, 포커스 보고, DECRQSS, OSC 색 응답, 창 크기 보고
         for reply in [&b"\x1b[12;40R"[..], b"\x1b[?12;40R", b"\x1b[0n", b"\x1b[?1;2c", b"\x1b[>0;276;0c", b"\x1b[I", b"\x1b[O",
-            b"\x1bP1$r0m\x1b\\", b"\x1b]11;rgb:0f0f/1414/1717\x1b\\", b"\x1b[8;24;80t"]
+            b"\x1bP1$r0m\x1b\\", b"\x1b]11;rgb:0f0f/1414/1717\x1b\\", b"\x1b[8;24;80t", b"\x1b[?2004;1$y",
+            b"\x1b[M !!", b"\x1b[<0;10;5M", b"\x1b[<0;10;5m"]
         {
             fixture.input(reply);
             assert!(typing(reply).is_none(), "{reply:?}");
         }
-        assert_eq!(session.wait_user_idle(Duration::from_secs(60), Duration::ZERO), Ok(()));
-        for key in [&b"\x1b[A"[..], b"\x1b[B", b"\x1bOA", b"\x1bOB", b"\x7f", b"\x08", "가".as_bytes(), b"\x1b[200~ls\r\x1b[201~"] {
+        assert_eq!(idle(&session, Duration::from_secs(60), Duration::ZERO), Ok(()));
+        // 방향키 전부, Home·End, F 키, Ctrl 조합, Tab, Alt-키, Esc, BS·DEL, 인쇄 문자, 붙여 넣기
+        for key in [&b"\x1b[A"[..], b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1bOA", b"\x1bOD", b"\x1b[H", b"\x1b[F", b"\x1b[1~",
+            b"\x1b[1;5C", b"\x1bOP", b"\x01", b"\x05", b"\x15", b"\x19", b"\x10", b"\t", b"\x1b.", b"\x1b]", b"\x1b",
+            b"\x7f", b"\x08", "가".as_bytes(), b"\x1b[200~ls\r\x1b[201~"]
+        {
             assert_eq!(typing(key), Some(true), "{key:?}");
         }
-        assert_eq!(typing(b"\x1b[C"), None);
         assert_eq!(typing(b"ls\r"), Some(false));
+        assert_eq!(typing(b"ls\x03"), Some(false));
         fixture.input(b"\x1b[A");
-        assert_eq!(session.wait_user_idle(Duration::ZERO, Duration::ZERO), Err(TYPED_LINE.into()));
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Err(TYPED_LINE.into()));
     }
 
     #[test]
@@ -358,11 +394,11 @@ mod tests {
         let fixture = Fixture::new();
         let session = fixture.session();
         session.ai_input(b"ls").unwrap();
-        assert_eq!(session.wait_user_idle(Duration::from_secs(60), Duration::ZERO), Ok(()));
+        assert_eq!(idle(&session, Duration::from_secs(60), Duration::ZERO), Ok(()));
         fixture.input(b"\r");
         session.ai_input(b"ab").unwrap();
-        assert_eq!(session.wait_user_idle(Duration::ZERO, Duration::ZERO), Ok(()));
-        assert_eq!(session.wait_user_idle(Duration::from_secs(60), Duration::ZERO), Err(TYPING.into()));
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Ok(()));
+        assert_eq!(idle(&session, Duration::from_secs(60), Duration::ZERO), Err(TYPING.into()));
     }
 
     #[test]
@@ -471,6 +507,57 @@ mod tests {
             let text = line("ls", shell, "n1", Marker::Text);
             assert!(!text.contains("__ZXTn1:"), "{text}");
         }
+    }
+
+    #[test]
+    fn w11a_unfinished_run_blocks_until_user_enter_or_late_marker() {
+        let fixture = Fixture::new();
+        let (result, events) = fixture.run("ssh host", TerminalShell::Posix, FAST, armed);
+        assert_eq!(result, Err(TIMED_OUT.into()));
+        let written = fixture.written.text();
+        let (result, _) = fixture.run("ls", TerminalShell::Posix, FAST, armed);
+        assert_eq!(result, Err(AI_UNFINISHED.into()));
+        assert_eq!(fixture.written.text(), written);
+        // 늦게 도착한 같은 nonce의 종료 표지가 미종료 상태를 지운다. 다른 nonce는 지우지 않는다.
+        assert!(fixture.sessions.ai_report(OWNER, &fixture.id, "0000", AiReport::Exit { code: Some(0), output: String::new() }).is_err());
+        fixture.sessions.ai_report(OWNER, &fixture.id, &events[0].nonce, AiReport::Exit { code: Some(0), output: String::new() }).unwrap();
+        let (result, _) = fixture.run("ls", TerminalShell::Posix, FAST, exits(&fixture.written, Some(0)));
+        assert!(result.is_ok(), "{result:?}");
+
+        // `none` 셸의 정지 판정 뒤에도 미종료다. 사용자 Ctrl-C가 지운다.
+        let (result, _) = fixture.run("python", TerminalShell::None, FAST, exits(&fixture.written, None));
+        assert!(result.is_ok(), "{result:?}");
+        let session = fixture.session();
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Err(AI_UNFINISHED.into()));
+        fixture.input(b"x");
+        fixture.input(b"\x03");
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Ok(()));
+        session.set_ai_unfinished("n");
+        fixture.input(b"\r");
+        assert_eq!(idle(&session, Duration::ZERO, Duration::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn w11a_rejects_control_characters_before_writing() {
+        let fixture = Fixture::new();
+        let notify = |_: &AiStart| -> Result<(), String> { panic!("알림 없음") };
+        for command in ["\u{15}ls", "ls\n", "ls\r", "a\u{0}", "a\u{7f}", "a\u{85}", "a\u{9f}", "a\u{2028}", "a\u{2029}", "\u{1b}[A"] {
+            let result = fixture.sessions.run_with(OWNER, 0, &fixture.id, command, TerminalShell::Posix, &CancellationToken::new(), notify, FAST);
+            assert_eq!(result, Err(CONTROL_CHAR.into()), "{command:?}");
+        }
+        assert_eq!(fixture.written.text(), "");
+    }
+
+    #[test]
+    fn w11a_exit_reports_before_the_input_are_discarded() {
+        let fixture = Fixture::new();
+        fixture.input(b"\r");
+        let (result, _) = fixture.run("ls", TerminalShell::Posix, FAST, |sessions, start| {
+            armed(sessions, start);
+            sessions.ai_report(OWNER, &start.id, &start.nonce, AiReport::Exit { code: Some(0), output: "이전".into() }).unwrap();
+        });
+        assert_eq!(result, Err(TIMED_OUT.into()));
+        assert!(fixture.written.text().contains("ls; command printf"));
     }
 
     #[test]
