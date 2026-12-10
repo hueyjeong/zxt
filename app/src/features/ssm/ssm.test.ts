@@ -292,6 +292,44 @@ describe("SSM 선택", () => {
     expect(nodeRadios()).toHaveLength(2);
   });
 
+  it("첫 로그인을 취소하고, 로그인 뒤 목록 읽기가 실패해도 다시 시도에서 만든 프로필을 고른다", async () => {
+    const adapter = discovery();
+    const pending = Promise.withResolvers<SsmResult<void>>();
+    adapter.listProfiles.mockResolvedValueOnce(ok([]))
+      .mockResolvedValueOnce({ ok: false, error: "TimedOut" })
+      .mockResolvedValueOnce(ok([{ name: "default", kind: "login" }]));
+    adapter.firstLogin.mockReturnValueOnce(pending.promise);
+    await render(adapter);
+    const input = regionField();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, west);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => button("AWS 로그인")?.click());
+    await act(async () => button("취소")?.click());
+    expect(adapter.firstLogin.mock.calls[0][1].aborted).toBe(true);
+    expect(status()).toBe("AWS 프로필 없음");
+    await act(async () => button("AWS 로그인")?.click());
+    expect(adapter.firstLogin).toHaveBeenCalledTimes(2);
+    expect(error()).toBe("프로필 조회: 시간 초과");
+    await act(async () => button("다시 시도")?.click());
+    expect(field("프로필").value).toBe("default");
+    expect(adapter.configuredRegion.mock.calls.map(([profile]) => profile)).toEqual(["default"]);
+  });
+
+  it("설치 안내를 열지 못하면 버튼 옆에 오류를 보인다", async () => {
+    const adapter = discovery();
+    adapter.listOnlineNodes.mockResolvedValueOnce({ ok: false, error: "PluginMissing" });
+    adapter.openInstallGuide.mockResolvedValueOnce({ ok: false, error: "Unknown" }).mockResolvedValueOnce(ok(undefined));
+    await render(adapter);
+    await choose("프로필", "alpha");
+    await act(async () => button("설치 안내 열기")?.click());
+    expect([...host.querySelectorAll('[role="alert"]')].map((item) => item.textContent))
+      .toEqual(["alpha: Session Manager 플러그인 없음", "설치 안내 열기 실패: 분류되지 않은 오류"]);
+    await act(async () => button("설치 안내 열기")?.click());
+    expect(host.querySelectorAll('[role="alert"]')).toHaveLength(1);
+  });
+
   it("첫 로그인이 실패하면 오류와 함께 로그인 버튼을 남긴다", async () => {
     const adapter = discovery();
     adapter.listProfiles.mockResolvedValueOnce(ok([]));

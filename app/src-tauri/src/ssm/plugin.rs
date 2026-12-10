@@ -163,24 +163,26 @@ fn check_precedence(_: &Path, _: &Path, _: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Windows·시스템 폴더 경로. 환경 변수 대신 API로 읽는다.
+#[cfg(windows)]
+pub(super) fn directory(
+    get: unsafe extern "system" fn(*mut u16, u32) -> u32,
+) -> Result<PathBuf, CliError> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = [0u16; 260];
+    // 두 API는 길이를 UTF-16 코드 단위로 반환한다. 버퍼를 넘는 경로는 거부한다.
+    let len = unsafe { get(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err(CliError::PluginMissing);
+    }
+    Ok(OsString::from_wide(&buf[..len]).into())
+}
+
 #[cfg(windows)]
 fn check_precedence(aws: &Path, cwd: &Path, plugin: &Path) -> Result<(), CliError> {
-    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::SystemInformation::{
         GetSystemDirectoryW, GetWindowsDirectoryW,
     };
-
-    fn directory(
-        get: unsafe extern "system" fn(*mut u16, u32) -> u32,
-    ) -> Result<PathBuf, CliError> {
-        let mut buf = [0u16; 260];
-        // 두 API는 길이를 UTF-16 코드 단위로 반환한다. 버퍼를 넘는 경로는 거부한다.
-        let len = unsafe { get(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-        if len == 0 || len >= buf.len() {
-            return Err(CliError::PluginMissing);
-        }
-        Ok(OsString::from_wide(&buf[..len]).into())
-    }
 
     let windows = directory(GetWindowsDirectoryW)?;
     let system = directory(GetSystemDirectoryW)?;

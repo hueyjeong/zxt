@@ -273,10 +273,11 @@ fn profile_kinds_and_first_login_guard() {
     assert_eq!(profiles.auth("corp").unwrap().kind(), ProfileKind::Sso);
     assert_eq!(profiles.auth("console").unwrap().kind(), ProfileKind::Login);
     assert_eq!(serde_json::to_value([ProfileKind::Sso, ProfileKind::Login]).unwrap(), serde_json::json!(["sso", "login"]));
-    // 첫 로그인은 어떤 종류든 default가 이미 있으면 사용자 설정을 건드리지 않는다.
-    assert!(!profiles.known("default"));
-    assert!(Profiles::parse("", "[default]\naws_access_key_id = synthetic\n").unwrap().known("default"));
-    assert!(Profiles::parse("[default]\ncredential_process = never-run\n", "").unwrap().known("default"));
+    // 첫 로그인은 어떤 종류든 프로필이 하나라도 있으면 사용자 설정을 건드리지 않는다.
+    assert!(!profiles.is_empty());
+    assert!(Profiles::parse("", "").unwrap().is_empty());
+    assert!(!Profiles::parse("", "[default]\naws_access_key_id = synthetic\n").unwrap().is_empty());
+    assert!(!Profiles::parse("[profile web]\nweb_identity_token_file = fixture\n", "").unwrap().is_empty());
     let spec = fixture_cli().first_login_command("ap-northeast-2");
     assert_eq!(spec.args(), ["login", "--profile", "default", "--region", "ap-northeast-2", "--no-cli-pager", "--no-cli-auto-prompt"]);
 }

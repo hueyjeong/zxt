@@ -137,7 +137,7 @@ impl AwsCli {
     }
 
     /// 프로필이 하나도 없는 사용자를 위해 `aws login`으로 `default` 프로필을 만든다.
-    /// CLI가 사용자 설정 파일에 직접 쓰므로, 이미 `default`가 있으면 어떤 종류든 실행하지 않는다.
+    /// CLI가 사용자 설정 파일에 직접 쓰므로, 프로필이 하나라도 있으면 어떤 종류든 실행하지 않는다.
     pub async fn first_login(&self, region: &str, cancel: &CancellationToken) -> Result<(), CliError> {
         if !valid_region(region) {
             return Err(CliError::InvalidRegion);
@@ -145,7 +145,7 @@ impl AwsCli {
         if !self.1 {
             return Err(CliError::AwsCliUpgradeRequired { minimum: LOGIN_CLI_MINIMUM });
         }
-        if Profiles::load()?.known("default") {
+        if !Profiles::load()?.is_empty() {
             return Err(CliError::UnsupportedProfile);
         }
         let config = profile::config_path()?;

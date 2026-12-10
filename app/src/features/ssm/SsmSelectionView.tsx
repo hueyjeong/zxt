@@ -56,6 +56,7 @@ function Failure({ prefix, error, state, fields, relogin }: {
   return <>
     <p role="alert">{prefix}: {failureText[error]}</p>
     <button type="button" onClick={run}>{label}</button>
+    {label === "설치 안내 열기" && state.guideError && <p role="alert">설치 안내 열기 실패: {failureText[state.guideError]}</p>}
   </>;
 }
 
@@ -141,7 +142,10 @@ export function SsmSelectionView({ state, regions = [] }: { state: SsmSelection;
       {profiles.kind === "loading" && <p role="status">프로필 조회 중</p>}
       {profiles.kind === "ready" && profiles.values.length === 0 && <p role="status">AWS 프로필 없음</p>}
       {profiles.kind === "error" && <Failure prefix="프로필 조회" error={profiles.error} state={state} fields={fields} />}
-      {profiles.kind === "logging-in" && <p role="status">AWS 로그인 중</p>}
+      {profiles.kind === "logging-in" && <>
+        <p role="status">AWS 로그인 중</p>
+        <button type="button" onClick={state.cancelLogin}>취소</button>
+      </>}
       {profiles.kind === "login-error" && <Failure prefix="AWS 로그인" error={profiles.error} state={state} fields={fields} />}
       <RegionField state={state} input={fields.region} regions={regions} />
       {step.kind === "region-loading" && <p role="status">기본 리전 조회 중</p>}

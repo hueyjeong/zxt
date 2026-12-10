@@ -159,9 +159,9 @@ impl Profiles {
         }
     }
 
-    /// 설정이나 자격 파일 어디에든 이 이름의 프로필이 있다. 지원하지 않는 종류도 포함한다.
-    pub(super) fn known(&self, name: &str) -> bool {
-        self.known.contains(name)
+    /// 설정이나 자격 파일에 프로필이 하나도 없다. 지원하지 않는 종류도 센다.
+    pub(super) fn is_empty(&self) -> bool {
+        self.known.is_empty()
     }
 
     pub(super) fn is_login(&self, name: &str) -> bool {

@@ -66,7 +66,10 @@ export type SsmSelection = Readonly<{
   retry: () => void;
   /** 프로필이 하나도 없을 때 리전 입력값으로 `default` 프로필을 만든다. */
   firstLogin: () => void;
+  cancelLogin: () => void;
   openInstallGuide: (guide: SsmInstallGuide) => void;
+  /** 설치 안내를 열지 못한 마지막 오류. */
+  guideError: Failure | null;
 }>;
 
 export const validRegion = (value: string) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
@@ -85,6 +88,7 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
   const [step, setStep] = useState<Step>({ kind: "idle" });
   const [regionEdit, setRegionEdit] = useState<string | null>(null);
   const [profileAttempt, setProfileAttempt] = useState(0);
+  const [guideError, setGuideError] = useState<Failure | null>(null);
   const login = useRef<AbortController | null>(null);
   const nodeLookup = useRef<AbortController | null>(null);
   const loggedInProfile = useRef<string | null>(null);
@@ -110,9 +114,11 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
       if (signal.aborted) return;
       setProfiles(result.ok ? { kind: "ready", values: result.value } : { kind: "error", error: result.error });
       // 첫 로그인으로 만든 프로필을 바로 골라 노드 목록까지 이어 간다.
+      // 목록 읽기가 실패하면 다시 시도할 때도 새 프로필을 고르도록 남겨 둔다.
+      if (!result.ok) return;
       const created = loggedInProfile.current;
       loggedInProfile.current = null;
-      if (result.ok && created && result.value.some((item) => item.name === created)) {
+      if (created && result.value.some((item) => item.name === created)) {
         setRegionEdit(null);
         setStep({ kind: "region-loading", profile: created });
       }
@@ -246,8 +252,17 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
         setProfileAttempt((attempt) => attempt + 1);
       });
     },
-    openInstallGuide(guide: SsmInstallGuide) {
-      void resultOf(() => openInstallGuide(guide, new AbortController().signal));
+    cancelLogin() {
+      if (profiles.kind !== "logging-in") return;
+      login.current?.abort();
+      login.current = null;
+      setProfiles({ kind: "ready", values: [] });
     },
+    openInstallGuide(guide: SsmInstallGuide) {
+      setGuideError(null);
+      void resultOf(() => openInstallGuide(guide, new AbortController().signal))
+        .then((result) => setGuideError(result.ok ? null : result.error));
+    },
+    guideError,
   };
 }

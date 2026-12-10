@@ -23,23 +23,23 @@ impl Guide {
 /// 고정된 공식 설치 안내를 OS 기본 브라우저로 연다.
 pub(super) async fn open_guide(guide: Guide) -> Result<(), CliError> {
     #[cfg(windows)]
-    let opener = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or(CliError::ProcessIo)?).join("explorer.exe");
+    let opener = super::plugin::directory(windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW)
+        .map_err(|_| CliError::ProcessIo)?
+        .join("explorer.exe");
     #[cfg(target_os = "macos")]
     let opener = "/usr/bin/open";
     #[cfg(not(any(windows, target_os = "macos")))]
-    let opener = "xdg-open";
-    // explorer.exe는 성공해도 1로 끝날 수 있어 종료 코드는 보지 않는다.
+    let opener = "/usr/bin/xdg-open";
+    // 브라우저가 닫힐 때까지 돌아오지 않는 여는 프로그램이 있어 기다리지 않는다. 끝난 자식은 tokio가 회수한다.
+    // explorer.exe는 성공해도 1로 끝날 수 있어 종료 코드도 보지 않는다.
     tokio::process::Command::new(opener)
         .arg(guide.url())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|_| CliError::ProcessIo)?
-        .wait()
-        .await
-        .map_err(|_| CliError::ProcessIo)?;
-    Ok(())
+        .map(drop)
+        .map_err(|_| CliError::ProcessIo)
 }
 
 pub(super) fn validate(executable: &Path) -> Result<(), CliError> {
