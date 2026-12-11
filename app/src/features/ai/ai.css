@@ -48,6 +48,7 @@
 .a01-head-actions { display: flex; align-items: center; gap: 2px; margin-inline-start: auto; }
 .a01-notice { flex: none; padding: 6px var(--a01-gutter); border-bottom: 1px solid var(--border); font-size: 12px; color: var(--text-muted); }
 .a01-notice [role="alert"] { color: var(--danger); }
+.a01-skill { margin: 0; padding: 0 var(--a01-gutter); font-size: 12px; color: var(--text-muted); }
 
 /* 대화 기록 */
 .a01-scroll {

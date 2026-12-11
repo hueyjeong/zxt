@@ -25,11 +25,29 @@ export type CommandCard = Readonly<{
   shellKnown: boolean;
   /** 같은 응답의 호출 묶음이다. `index`는 0부터다. `verdict`가 `auto`면 승인 없이 실행한다. */
   batchId: string; index: number; count: number; verdict: "auto" | "ask";
+  /** **항상 허용** 제안 패턴(`run:명령 하위명령 *`)이다. 없으면 버튼을 그리지 않는다. */
+  suggestion: string | null;
 }>;
 export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string }
-  | { kind: "screenRequest"; requestId: number } | ({ kind: "command" } & CommandCard);
-export type AgentRequest = { conversationId: number; requestId: number; providerId: string | null; model: string };
-export type ChatRequest = AgentRequest & { text: string; screen?: ScreenAttachment; autoRun?: boolean };
+  | { kind: "saveFailed"; message: string }
+  | { kind: "screenRequest"; requestId: number } | ({ kind: "command" } & CommandCard)
+  /** 스킬 도구가 읽은 스킬 이름과 스킬 폴더 기준 경로다. 본문은 오지 않는다. */
+  | { kind: "skillRead"; name: string; path: string | null };
+/** `resume`은 저장한 대화의 UUID다. 슬롯의 첫 요청에서 백엔드가 그 대화를 복원한다. */
+export type AgentRequest = { conversationId: number; requestId: number; providerId: string | null; model: string; resume?: string };
+export type ChatRequest = AgentRequest & { text: string; screen?: ScreenAttachment };
+/** `~/.zxt/settings.json`의 `permissions.mode`다. 판정은 Rust가 결정 시점에 이 값을 읽어 한다. */
+export type PermissionMode = "ask" | "readAuto" | "fullAuto";
+export const PERMISSION_MODES: Record<PermissionMode, string> = { ask: "확인", readAuto: "읽기 자동", fullAuto: "전체 자동" };
+/** 저장한 대화다. `updated`는 유닉스 밀리초다. */
+export type ConversationSummary = Readonly<{ id: string; title: string; model: string; updated: number }>;
+export type SavedConversation = Readonly<{ id: string; title: string;
+  items: readonly ({ kind: "message"; role: "user" | "assistant"; content: string } | { kind: "card"; card: { kind: "command" } & CommandCard })[] }>;
+export type ConversationStore = Readonly<{
+  list: () => Promise<readonly ConversationSummary[]>;
+  open: (id: string) => Promise<SavedConversation>;
+  remove: (id: string) => Promise<void>;
+}>;
 export type ChatReply =
   | Readonly<{ kind: "reply"; content: string }>
   | Readonly<{ kind: "error"; message: string }>;
@@ -112,9 +130,14 @@ export type AiPanelProps = Readonly<{
   onCompact?: (request: AgentRequest, onEvent: (event: AgentEvent) => void) => Promise<void>;
   onCancel?: (conversationId: number, requestId: number) => Promise<void>;
   onReset?: (conversationId: number) => Promise<void>;
+  conversations?: ConversationStore;
   onDecideCommand?: (conversationId: number, callId: string, allow: boolean) => Promise<void>;
   /** 묶음에서 화면에 보이고 아직 정하지 않은 항목(`callIds`)을 한 번에 정한다. */
   onDecideAll?: (conversationId: number, batchId: string, callIds: readonly string[], allow: boolean) => Promise<void>;
+  /** 대기 중인 호출의 제안 패턴을 `permissions.allow`에 더하고 실행한다. 패턴은 Rust가 정한다. */
+  onAllowAlways?: (conversationId: number, callId: string, scope: "target" | "all") => Promise<void>;
+  permissionMode?: PermissionMode;
+  onPermissionMode?: (mode: PermissionMode) => void;
   onScreen?: (conversationId: number, requestId: number, screen: ScreenAttachment | null) => Promise<void>;
   onRequestProposal: (request: ProposalRequest, signal: AbortSignal) => Promise<Proposal>;
   onDecideProposal: (decision: ProposalDecision) => Promise<RecordedDecision>;

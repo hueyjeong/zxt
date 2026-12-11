@@ -31,7 +31,7 @@ fn main() {
         "editor_sftp_reload", "editor_sftp_save", "editor_sftp_close", "editor_sftp_detach",
         "editor_sftp_upload", "editor_sftp_copy", "editor_sftp_drag", "editor_sftp_move", "editor_sftp_delete",
         "ai_targets", "ai_models", "ai_select", "ai_propose", "ai_decide",
-        "ai_agent_send", "ai_agent_compact", "ai_agent_cancel", "ai_agent_reset", "ai_agent_decide", "ai_agent_decide_all", "ai_agent_screen",
+        "ai_agent_send", "ai_agent_compact", "ai_agent_cancel", "ai_agent_reset", "ai_agent_decide", "ai_agent_decide_all", "ai_agent_allow", "ai_agent_screen",
         "ai_cancel_proposal",
         "ai_decisions",
         "ssm_discovery",
@@ -52,6 +52,8 @@ fn main() {
         "ai_settings_load", "ai_provider_save", "ai_provider_delete", "ai_provider_key_set", "ai_provider_models",
         "ai_model_save", "ai_model_select",
         "settings_get", "settings_update", "settings_themes",
+        "ai_extensions", "ai_instructions_import", "ai_skill_import", "ai_instructions_open", "ai_skills_open",
+        "ai_conversations_list", "ai_conversation_open", "ai_conversation_delete",
     ]);
     let mut attributes = tauri_build::Attributes::new().app_manifest(app);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

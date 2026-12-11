@@ -180,7 +180,8 @@ async fn execute<T>(mut command: Command, token: &CancellationToken, started: im
     let mut pumps = Vec::new();
     if let Some(out) = child.stdout.take() { pumps.push(tokio::spawn(pump(out, capture.clone()))); }
     if let Some(err) = child.stderr.take() { pumps.push(tokio::spawn(pump(err, capture.clone()))); }
-    // 턴 취소로 이 future가 버려지면 자손까지 끝낸다. 자식을 거두기 전이라 프로세스 그룹 ID가 재사용되지 않는다.
+    // 턴 취소로 이 future가 버려지면 자손까지 끝낸다. 출력을 마저 읽는 동안에도 유지한다.
+    // 그때는 자식을 거둔 뒤지만 출력 파이프를 쥔 자손이 그룹에 남아 있어 그룹 ID가 살아 있다.
     let mut armed = KillOnDrop(Some(&tree));
     let end = tokio::select! {
         status = child.wait() => match status {
@@ -190,7 +191,6 @@ async fn execute<T>(mut command: Command, token: &CancellationToken, started: im
         () = tokio::time::sleep(TIMEOUT) => End::Failed("시간 초과(120초)".into()),
         () = token.cancelled() => End::Failed("취소됨".into()),
     };
-    armed.0 = None;
     if !matches!(end, End::Exited(_)) {
         tree.kill();
         let _ = child.wait().await;
@@ -201,6 +201,7 @@ async fn execute<T>(mut command: Command, token: &CancellationToken, started: im
         tree.kill();
         let _ = tokio::time::timeout(DRAIN, async { for pump in &mut pumps { let _ = pump.await; } }).await;
     }
+    armed.0 = None;
     let output = capture.lock().unwrap().text();
     Outcome { end, output }
 }

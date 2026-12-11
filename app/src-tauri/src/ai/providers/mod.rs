@@ -21,19 +21,22 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 300;
 const INVALID: &str = "응답 형식이 올바르지 않습니다";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// 대화 저장(`agent/store.rs`)이 프로바이더와 무관한 이 형식 그대로 파일에 쓴다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum Role {
     User,
     Assistant,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Message {
     pub(crate) role: Role,
     pub(crate) parts: Vec<Part>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum Part {
     Text(String),
     /// `<screen>` 요소로 만든 화면 텍스트다. 어댑터는 텍스트로 보낸다.

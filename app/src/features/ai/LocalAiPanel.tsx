@@ -1,8 +1,9 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { AiPanel } from "./AiPanel";
-import { executionActive, type AgentEvent, type AiPanelProps, type DecisionRecord, type ExecutionApproval, type ExecutionStatus, type ModelOption, type Proposal, type ProposalTarget, type RecordedDecision, type TargetRef } from "./contracts";
+import { executionActive, type AgentEvent, type AiPanelProps, type DecisionRecord, type ExecutionApproval, type ExecutionStatus, type ModelOption, type Proposal, type ProposalTarget, type RecordedDecision, type TargetRef, type PermissionMode } from "./contracts";
 import { settingsIpc } from "./settingsIpc";
+import { section, updateSettings, useSettings } from "../settings/settings";
 import type { SessionSelectionProps, SessionSelectionSnapshot } from "./SessionSelection";
 
 function channel(receive: (event: AgentEvent) => void) {
@@ -18,8 +19,14 @@ const sendChat: AiPanelProps["onSendChat"] = async (request, receive) => {
 const compact: NonNullable<AiPanelProps["onCompact"]> = (request, receive) => invoke("ai_agent_compact", { ...request, onEvent: channel(receive) });
 const cancel: NonNullable<AiPanelProps["onCancel"]> = (conversationId, requestId) => invoke("ai_agent_cancel", { conversationId, requestId });
 const reset: NonNullable<AiPanelProps["onReset"]> = (conversationId) => invoke("ai_agent_reset", { conversationId });
+const conversations: NonNullable<AiPanelProps["conversations"]> = {
+  list: () => invoke("ai_conversations_list"),
+  open: (id) => invoke("ai_conversation_open", { id }),
+  remove: (id) => invoke("ai_conversation_delete", { id }),
+};
 const decideCommand: NonNullable<AiPanelProps["onDecideCommand"]> = (conversationId, callId, allow) => invoke("ai_agent_decide", { conversationId, callId, allow });
 const decideAll: NonNullable<AiPanelProps["onDecideAll"]> = (conversationId, batchId, callIds, allow) => invoke("ai_agent_decide_all", { conversationId, batchId, callIds, allow });
+const allowAlways: NonNullable<AiPanelProps["onAllowAlways"]> = (conversationId, callId, scope) => invoke("ai_agent_allow", { conversationId, callId, scope });
 const screen: NonNullable<AiPanelProps["onScreen"]> = (conversationId, requestId, screen) => invoke("ai_agent_screen", { conversationId, requestId, screen });
 
 let nextRequestId = 0;
@@ -36,11 +43,15 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
   sessionCandidates?: SessionSelectionProps["candidates"];
   focused?: boolean;
 }) {
+  const permissions = section(useSettings(), "permissions");
+  const mode: PermissionMode = permissions.mode === "readAuto" || permissions.mode === "fullAuto" ? permissions.mode : "ask";
   const [models, setModels] = useState<readonly string[]>([]);
   const [options, setOptions] = useState(new Map<string, ModelOption>());
   const [defaultModel, setDefaultModel] = useState<string>();
   const [retiredConversationId, setRetiredConversationId] = useState<number>();
   const [settingsError, setSettingsError] = useState("");
+  // 저장에 실패하면 칩은 설정 값(이전 모드)을 그대로 보이고 실제 오류를 표시한다.
+  const setMode = (mode: PermissionMode) => void updateSettings({ permissions: { mode } }).then(() => setSettingsError(""), (error) => setSettingsError(String(error)));
   const [history, setHistory] = useState<readonly DecisionRecord[]>([]);
   const [policyVersion, setPolicyVersion] = useState(0);
   const historyRequest = useRef(0);
@@ -244,7 +255,7 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
   }
 
   return <AiPanel models={[...models, ...options.keys()]} modelOptions={options} defaultModel={defaultModel} readScreen={readScreen}
-    retiredConversationId={retiredConversationId}
+    retiredConversationId={retiredConversationId} conversations={conversations}
     onChooseModel={(key) => {
       const option = options.get(key);
       void settingsIpc.selectModel(option ? { providerId: option.providerId, model: option.model } : null).catch((error) => setSettingsError(String(error)));
@@ -257,5 +268,5 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
     policyStatus={policyError ? <p role="alert">{policyError}</p> : savingPolicy ? <p role="status">설정 저장 중</p> : undefined}
     modelError={[options.size ? "" : modelError, settingsError].filter(Boolean).join(" · ")} targetError={targetError} onRefresh={() => setRetry((value) => value + 1)}
     execution={execution} onExecuteProposal={executeProposal} onStopExecution={stopExecution}
-    onSendChat={sendChat} onCompact={compact} onCancel={cancel} onReset={reset} onDecideCommand={decideCommand} onDecideAll={decideAll} onScreen={screen} onRequestProposal={propose} onDecideProposal={decide} />;
+    onSendChat={sendChat} onCompact={compact} onCancel={cancel} onReset={reset} onDecideCommand={decideCommand} onDecideAll={decideAll} onAllowAlways={allowAlways} permissionMode={mode} onPermissionMode={setMode} onScreen={screen} onRequestProposal={propose} onDecideProposal={decide} />;
 }

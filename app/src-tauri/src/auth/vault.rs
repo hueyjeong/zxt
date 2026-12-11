@@ -295,9 +295,9 @@ fn candidates() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-type Secret = Zeroizing<Vec<u8>>;
+pub(super) type Secret = Zeroizing<Vec<u8>>;
 
-async fn capture(mut pipe: impl AsyncRead + Unpin, limit: usize) -> Result<Secret, Error> {
+pub(super) async fn capture(mut pipe: impl AsyncRead + Unpin, limit: usize) -> Result<Secret, Error> {
     // 읽은 조각을 재할당하며 남기지 않도록 최대 크기와 초과 확인용 한 바이트를 함께 잡는다.
     let mut output = Zeroizing::new(vec![0; limit + 1]);
     let mut len = 0;
@@ -313,6 +313,70 @@ async fn capture(mut pipe: impl AsyncRead + Unpin, limit: usize) -> Result<Secre
         len += count;
     }
     Err(Error::VaultFailed)
+}
+
+/// 가져와 저장을 지원하는 금고 종류다. 항목 ID 형식으로 구별한다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) enum Provider {
+    #[serde(rename = "bitwarden")]
+    Bitwarden,
+    #[serde(rename = "1password")]
+    OnePassword,
+}
+
+impl Provider {
+    /// 항목 ID의 금고 종류다. 어느 형식도 아니면 `None`이다.
+    pub(crate) fn of(item: &str) -> Option<Self> {
+        if valid_item(item) { Some(Self::Bitwarden) }
+        else if super::onepassword::valid_item(item) { Some(Self::OnePassword) }
+        else { None }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self { Self::Bitwarden => "Bitwarden", Self::OnePassword => "1Password" }
+    }
+}
+
+/// 금고 명령의 실패다. `detail`은 화면 문구 뒤에 붙는 짧은 사실(거부된 경로, 종료 코드)이고 비밀을 담지 않는다.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub(crate) error: Error,
+    pub(crate) detail: Option<String>,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self { error, detail: None }
+    }
+}
+
+/// 두 금고가 공유하는 동작(검색, 항목, 비밀번호)이다. 잠금 해제 방식은 금고마다 다르다.
+pub(crate) enum Vault {
+    Bitwarden(Bitwarden),
+    OnePassword(super::onepassword::OnePassword),
+}
+
+impl Vault {
+    pub(crate) fn provider(&self) -> Provider {
+        match self { Self::Bitwarden(_) => Provider::Bitwarden, Self::OnePassword(_) => Provider::OnePassword }
+    }
+
+    pub(crate) async fn search(&self, query: &str) -> Result<Vec<Item>, Failure> {
+        match self { Self::Bitwarden(vault) => Ok(vault.search(query).await?), Self::OnePassword(vault) => vault.search(query).await }
+    }
+
+    pub(crate) async fn item(&self, id: &str) -> Result<Item, Failure> {
+        match self { Self::Bitwarden(vault) => Ok(vault.item(id).await?), Self::OnePassword(vault) => vault.item(id).await }
+    }
+
+    pub(crate) async fn password(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
+        match self { Self::Bitwarden(vault) => Ok(vault.password(id).await?), Self::OnePassword(vault) => vault.password(id).await }
+    }
+
+    /// Bitwarden은 `bw lock`으로 세션 키를 무효화한다. 1Password는 ZXT가 세션을 갖지 않아 할 일이 없다.
+    pub(crate) async fn lock(&mut self) {
+        if let Self::Bitwarden(vault) = self { vault.lock().await; }
+    }
 }
 
 pub(crate) fn valid_item(item: &str) -> bool {

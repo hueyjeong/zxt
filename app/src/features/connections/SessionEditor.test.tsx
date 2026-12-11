@@ -651,7 +651,15 @@ describe("손 입력 줄이기", () => {
     const search = host.querySelector<HTMLInputElement>('input[aria-label="금고 검색"]')!;
     expect(search.value).toBe("dev.example.test");
     await press("검색");
-    expect(password.vaultSearch).toHaveBeenCalledWith("dev.example.test");
+    expect(password.vaultSearch).toHaveBeenCalledWith("dev.example.test", "bitwarden");
+    const provider = host.querySelector<HTMLSelectElement>('select[aria-label="금고"]')!;
+    await act(async () => {
+      provider.value = "1password";
+      provider.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(button("dev 서버 · deploy")).toBeUndefined();
+    await press("검색");
+    expect(password.vaultSearch).toHaveBeenLastCalledWith("dev.example.test", "1password");
     await press("dev 서버 · deploy");
     expect(password.vaultImport).toHaveBeenCalledWith(identity, ITEM, false);
     expect(vi.mocked(invoke)).toHaveBeenCalledWith("settings_update", { patch: { profiles: { server: { vaultItem: ITEM } } } });

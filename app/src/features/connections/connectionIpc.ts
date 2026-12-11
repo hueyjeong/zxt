@@ -15,6 +15,8 @@ export type ConnectionCapabilities = Readonly<{ storedAuth: boolean; savedPasswo
 /** 저장 비밀번호 항목이 묶이는 대상 ID와 접속 신원이다. 비밀번호는 Rust 네이티브 창에서만 받는다. */
 export type PasswordIdentity = Readonly<{ targetId: string; host: string; port: number; account: string }>;
 export type VaultItem = Readonly<{ id: string; name: string; username: string | null }>;
+/** Rust `vault.rs`의 `Provider`다. */
+export type VaultProvider = "bitwarden" | "1password";
 export type PasswordState = Readonly<{ passwordSaved: boolean }>;
 export type PasswordActions = Readonly<{
   passwordState(identity: PasswordIdentity): Promise<PasswordState>;
@@ -22,7 +24,7 @@ export type PasswordActions = Readonly<{
   setPassword(identity: PasswordIdentity): Promise<PasswordState>;
   deletePassword(identity: PasswordIdentity): Promise<PasswordState>;
   /** 금고 명령이다. 마스터 비밀번호와 항목 비밀번호는 Rust 네이티브 창과 OS 저장소에만 있다. */
-  vaultSearch?(query: string): Promise<readonly VaultItem[]>;
+  vaultSearch?(query: string, provider: VaultProvider): Promise<readonly VaultItem[]>;
   /** 확인 창에서 저장하면 true, 취소하면 false다. `close`면 끝난 뒤 금고를 잠근다. */
   vaultImport?(identity: PasswordIdentity, itemId: string, close: boolean): Promise<boolean>;
   vaultClose?(): Promise<null>;
@@ -76,7 +78,7 @@ export function createLocalConnectionIpc(): LocalConnectionActions & PasswordAct
     passwordState: (identity) => invoke<PasswordState>("connection_password_state", identity),
     setPassword: (identity) => invoke<PasswordState>("connection_password_set", identity),
     deletePassword: (identity) => invoke<PasswordState>("connection_password_delete", identity),
-    vaultSearch: (query) => invoke<readonly VaultItem[]>("vault_search", { query }),
+    vaultSearch: (query, provider) => invoke<readonly VaultItem[]>("vault_search", { query, provider }),
     vaultImport: (identity, itemId, close) => invoke<boolean>("vault_import", { ...identity, itemId, close }),
     vaultClose: () => invoke<null>("vault_close", {}),
     // 아래 편집 명령은 실패하면 ConnectionEditError로 거부한다.

@@ -47,6 +47,11 @@ pub(crate) struct Receipt {
 }
 
 impl Request {
+    /// 앱 안에서 정한 로컬 파일을 CLI 열기 경로로 연다. 닫힐 때까지 기다리지 않는다.
+    pub(crate) fn local(path: PathBuf) -> Self {
+        Self { path, wait: false }
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         valid_path(&self.path)
     }

@@ -14,7 +14,10 @@ fn run<T>(f: impl Future<Output = T>) -> T { tokio::runtime::Builder::new_curren
 /// 시험용 도구 실행이다. `real`이면 로컬 명령을 실제로 실행하고, 아니면 `fail`로 시작하는 명령만 실패시킨다.
 #[derive(Default)]
 struct Fake {
-    auto: bool,
+    /// 권한 모드 설정 값이다. 비면 확인 모드다.
+    mode: &'static str,
+    /// 결정을 기다리는 동안 바뀐 권한 설정이다.
+    later: Option<Permissions>,
     blocked: bool,
     allow: bool,
     real: bool,
@@ -40,7 +43,10 @@ struct Fake {
 }
 
 impl Host for Fake {
-    fn auto(&self) -> bool { self.auto }
+    /// 첫 실행 뒤에는 `later` 설정을 돌려준다(대기 중 설정 변경).
+    async fn permissions(&self) -> Permissions {
+        match &self.later { Some(later) if !self.runs.lock().unwrap().is_empty() => later.clone(), _ => modes(self.mode) }
+    }
     fn policy(&self) -> (bool, u64) { (self.blocked, 1) }
     async fn targets(&self) -> Result<Vec<Target>> {
         let revision = if self.drifting { self.reads.fetch_add(1, Ordering::SeqCst) + 1 } else { 1 };
@@ -53,25 +59,37 @@ impl Host for Fake {
     async fn screen(&self, _: &CancellationToken) -> Result<Screen> {
         self.screen.map(|text| Screen { tab: "터미널".into(), kind: "terminal".into(), text: text.into() }).ok_or_else(|| "활성 화면이 없습니다".into())
     }
-    fn open(&self, batch: &str, calls: Vec<String>) {
-        self.opened.lock().unwrap().push((batch.into(), calls.clone()));
-        let mut pending = Pending::new(batch.into(), calls);
+    fn open(&self, batch: &str, calls: Vec<Call>) {
+        self.opened.lock().unwrap().push((batch.into(), calls.iter().map(|call| call.id.clone()).collect()));
+        let mut pending = Pending::open(batch.into(), calls);
         for (call, allow) in &self.answers { pending.set(Some(call), *allow); }
         if let Some(allow) = self.all { pending.set(None, allow); }
         *self.pending.lock().unwrap() = Some(pending);
     }
-    async fn decide(&self, call: &str, _: &CancellationToken) -> bool {
+    async fn decide(&self, call: &str, _: &CancellationToken, judge: &(dyn Fn(&Permissions) -> Verdict + Sync)) -> Decision {
         let ran = self.runs.lock().unwrap().len();
         self.decisions.lock().unwrap().push((call.into(), ran));
+        let decision = |allow: bool| if allow { Decision::Run } else { Decision::Reject };
         let receiver = {
             let mut pending = self.pending.lock().unwrap();
-            let Some(pending) = pending.as_mut() else { return false };
+            let Some(pending) = pending.as_mut() else { return Decision::Reject };
             match pending.take(call) {
-                Ok(allow) => return allow,
-                Err(receiver) => { if !self.hold { pending.set(Some(call), self.allow); } receiver }
+                Ok(allow) => return decision(allow),
+                Err(receiver) => {
+                    // 앱의 다시 판정 갈래와 같다.
+                    if let Some(later) = &self.later && judge(later) != Verdict::Ask {
+                        pending.withdraw(call);
+                        return tools::settled(judge(later), None);
+                    }
+                    if !self.hold { pending.set(Some(call), self.allow); }
+                    receiver
+                }
             }
         };
-        receiver.await.unwrap_or(false)
+        decision(receiver.await.unwrap_or(false))
+    }
+    fn settle(&self, call: &str) -> Option<bool> {
+        self.pending.lock().unwrap().as_mut().and_then(|pending| pending.settle(call))
     }
     fn close(&self) {
         *self.pending.lock().unwrap() = None;
@@ -84,6 +102,8 @@ impl Host for Fake {
         Outcome { end: End::Exited(if command.starts_with("fail") { 1 } else { 0 }), output: format!("{command} 출력") }
     }
 }
+
+fn modes(mode: &str) -> Permissions { Permissions::load(json!({"permissions": {"mode": mode}}).as_object().unwrap()) }
 
 fn contents(parts: Vec<Part>) -> Vec<String> {
     parts.into_iter().map(|p| match p { Part::ToolResult { content, .. } => content, _ => panic!() }).collect()
@@ -254,7 +274,7 @@ fn a_cancelled_or_finished_turn_clears_the_decision_slot_and_late_decisions_fail
     assert_eq!(host.closed.load(Ordering::SeqCst), 1);
 
     // 실행 중에 턴이 버려지면 로컬 카드는 중단됨으로 끝나고, 뒤 항목은 대기 그대로다(프런트가 중단됨으로 바꾼다).
-    let host = Fake { auto: true, stuck: true, ..Fake::default() };
+    let host = Fake { mode: "fullAuto", stuck: true, ..Fake::default() };
     let events = Mutex::new(Vec::new());
     let emit = |e| { events.lock().unwrap().push(e); Ok(()) };
     let dropped = run(async { tokio::time::timeout(std::time::Duration::from_millis(50),
@@ -278,16 +298,76 @@ fn a_cancelled_or_finished_turn_clears_the_decision_slot_and_late_decisions_fail
 }
 
 #[test]
+fn verdicts_come_from_settings_at_decision_time_and_bulk_decisions_skip_danger() {
+    // 읽기 자동: 읽기 명령은 바로 실행하고 쓰기 명령은 묻는다. 대기 중에 전체 자동으로 바뀌면 남은 항목이 실행된다.
+    let read = if cfg!(windows) { "Get-Date" } else { "uptime" };
+    let parts = [call("run_command", "a", command("local", read)), call("run_command", "b", command("local", "touch x")),
+        call("run_command", "c", command("local", "rm x"))];
+    let host = Fake { mode: "readAuto", later: Some(modes("fullAuto")), ..Fake::default() };
+    let (texts, events) = results(&host, &parts, None, 128_000);
+    assert_eq!(*host.runs.lock().unwrap(), [read, "touch x"]);
+    assert_eq!(texts[2], "사용자가 3번째 명령부터 거부했습니다");
+    let verdicts: Vec<_> = events.iter().take(3).map(|e| match e { Event::Command { verdict, .. } => *verdict, _ => "" }).collect();
+    assert_eq!(verdicts, ["auto", "ask", "ask"]);
+    // 위험 항목은 전체 자동으로 바뀌어도 묻고, 묶음 결정에서 빠진다.
+    let card = serde_json::to_value(&events[1]).unwrap();
+    assert_eq!(card["suggestion"], "run:touch x *");
+    assert_eq!(serde_json::to_value(&events[2]).unwrap()["suggestion"], Value::Null);
+
+    let mut r = Registry::default();
+    r.select(1, 2).unwrap();
+    r.slot.decision = Some(Pending::open("1".into(), vec![
+        Call { id: "1".into(), danger: false, rule: Some(("run:touch x *".into(), "local".into())) },
+        Call { id: "2".into(), danger: true, rule: None }]));
+    r.decide_all(1, DecideAll { conversation_id: 2, batch_id: "1".into(), call_ids: vec!["1".into(), "2".into()], allow: true }).unwrap();
+    let pending = r.slot.decision.as_mut().unwrap();
+    assert_eq!(pending.take("1").ok(), Some(true));
+    assert!(pending.take("2").is_err());
+    // 항상 허용은 Rust가 가진 제안 패턴만 쓰고, 범위만 화면이 고른다.
+    r.slot.decision = Some(Pending::open("1".into(), vec![Call { id: "1".into(), danger: false, rule: Some(("run:touch x *".into(), "local".into())) },
+        Call { id: "2".into(), danger: true, rule: None }]));
+    let allow = |call: &str, scope| AllowRule { conversation_id: 2, call_id: call.into(), scope };
+    assert_eq!(r.rule(1, &allow("1", Scope::Target)).unwrap(), json!({"pattern": "run:touch x *", "target": "local"}));
+    assert_eq!(r.rule(1, &allow("1", Scope::All)).unwrap(), json!({"pattern": "run:touch x *", "target": "*"}));
+    assert!(r.rule(1, &allow("2", Scope::All)).is_err());
+    assert!(AllowRule::deserialize(json!({"conversationId": 2, "callId": "1", "scope": "all", "pattern": "run:rm *"})).is_err());
+    assert!(handles("ai_agent_allow"));
+}
+
+#[test]
+fn a_recorded_rejection_beats_a_later_allow_and_a_deny_rule_while_waiting_skips_the_call() {
+    // 2번을 미리 거부한 뒤 1번을 처리하는 사이 전체 자동으로 바뀌어도 2번은 실행하지 않는다.
+    let parts = [call("run_command", "a", command("local", "touch a")), call("run_command", "b", command("local", "touch b")),
+        call("run_command", "c", command("local", "touch c"))];
+    let host = Fake { allow: true, answers: std::collections::HashMap::from([("2", false)]), later: Some(modes("fullAuto")), ..Fake::default() };
+    let (texts, events) = results(&host, &parts, None, 128_000);
+    assert_eq!(*host.runs.lock().unwrap(), ["touch a"]);
+    assert_eq!(texts[1], "사용자가 2번째 명령부터 거부했습니다");
+    assert!(events.iter().any(|e| matches!(e, Event::Command { call_id, status: "rejected", .. } if call_id == "2")));
+    // 대기 중 거부 규칙이 생기면 그 호출은 정책 거부로 건너뛰고 나머지를 멈춘다.
+    let deny = Permissions::load(json!({"permissions": {"deny": [{"pattern": "run:touch *"}]}}).as_object().unwrap());
+    let host = Fake { later: Some(deny), hold: true, ..Fake::default() };
+    let (texts, events) = results(&host, &parts[..2], None, 128_000);
+    assert!(host.runs.lock().unwrap().is_empty());
+    assert_eq!(texts[0], "실행 안 함(정책 거부)");
+    assert!(events.iter().any(|e| matches!(e, Event::Command { call_id, status: "skipped", detail: Some(detail), .. } if call_id == "1" && detail == "정책 거부")));
+    assert_eq!(tools::settled(Verdict::Allow, Some(false)), tools::Decision::Reject);
+    assert_eq!(tools::settled(Verdict::Deny, Some(true)), tools::Decision::Deny);
+    assert_eq!(tools::settled(Verdict::Allow, None), tools::Decision::Run);
+}
+
+#[test]
 fn auto_run_skips_the_decision_and_a_failure_stops_the_rest() {
     let parts = [call("run_command", "a", command("local", "fail first")), call("run_command", "b", command("local", "echo b")),
         call("read_screen", "c", json!({}))];
-    let host = Fake { auto: true, screen: Some("S"), ..Fake::default() };
+    let host = Fake { mode: "fullAuto", screen: Some("S"), ..Fake::default() };
     let (texts, events) = results(&host, &parts, None, 128_000);
     assert!(host.decisions.lock().unwrap().is_empty());
     assert_eq!(*host.runs.lock().unwrap(), ["fail first"]);
     assert_eq!(texts[0], "종료 코드 1\nfail first 출력");
     assert_eq!(texts[1], "실행 안 함(1번째 명령 실패)");
-    assert!(host.opened.lock().unwrap().is_empty());
+    // 자동 항목도 결정 시점에 확인으로 바뀔 수 있어 칸은 열지만 결정을 기다리지 않는다.
+    assert!(host.decisions.lock().unwrap().is_empty());
     assert!(events.iter().all(|e| matches!(e, Event::Command { verdict: "auto", .. })));
     assert!(texts[2].contains(">S</screen>"));
     assert_eq!(statuses(&events), [("1".into(), "queued"), ("2".into(), "queued"), ("1".into(), "running"), ("1".into(), "exited"), ("2".into(), "skipped")]);
@@ -392,9 +472,10 @@ fn cancel_reset_navigation_and_settings_do_not_revive_old_requests() {
 fn request_does_not_accept_history_target_schema_or_endpoint_from_webview() {
     let base = json!({"conversationId":1,"requestId":2,"providerId":"p","model":"m","text":"question","onEvent":"channel"});
     assert!(Input::deserialize(&base).is_ok());
+    // 자동 실행 여부는 WebView가 정하지 않는다.
     let mut auto = base.clone();
     auto["autoRun"] = json!(true);
-    assert!(Input::deserialize(&auto).unwrap().auto_run);
+    assert!(Input::deserialize(&auto).is_err());
     for key in ["messages", "targetId", "tools", "command", "url", "window", "key"] {
         let mut v = base.clone(); v[key] = json!("injection");
         assert!(Input::deserialize(&v).is_err(), "{key}");

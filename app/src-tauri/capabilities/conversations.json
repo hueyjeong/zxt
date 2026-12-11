@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "ai-conversations",
+  "description": "Saved AI conversations for the bundled main webview",
+  "local": true,
+  "webviews": ["main"],
+  "permissions": [
+    "allow-ai-conversations-list",
+    "allow-ai-conversation-open",
+    "allow-ai-conversation-delete"
+  ]
+}

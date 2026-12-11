@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AiPanel } from "./AiPanel";
-import type { AiPanelProps, ChatReply, ExecutionStatus, Proposal } from "./contracts";
+import type { AgentEvent, AiPanelProps, ChatReply, ExecutionStatus, Proposal } from "./contracts";
 
 const alpha = { targetId: "a", generation: "1", label: "개발" };
 const beta = { targetId: "b", generation: "1", label: "개발" };
@@ -205,6 +205,22 @@ it("외부 모델 대화는 텍스트만 표시하고 사용량 링에서 확인
   expect(onCancel).toHaveBeenCalledWith(request.conversationId, request.requestId);
   await act(async () => { event({ kind: "compacted", before: 7000, after: 999 }); end.resolve(); });
   expect(button("컨텍스트 12%")?.title).toBe("999/8K");
+});
+
+it("스킬 도구 호출을 이름과 경로만으로 질문과 답 사이에 한 줄씩 표시한다", async () => {
+  const props = setup();
+  props.onSendChat.mockImplementation(async (_, event) => {
+    event({ kind: "skillRead", name: "deploy", path: null });
+    event({ kind: "skillRead", name: "deploy", path: "scripts/run.sh" });
+    return { kind: "reply", content: "배포했습니다" };
+  });
+  await render(props);
+  await type("배포해 줘"); await click("전송");
+  const log = host.querySelector<HTMLElement>("[role=log]")!;
+  expect([...log.querySelectorAll(".a01-msg-body, .a01-skill")].map((line) => line.textContent))
+    .toEqual(["배포해 줘", "스킬 읽음: deploy", "스킬 읽음: deploy/scripts/run.sh", "배포했습니다"]);
+  await click("새 대화");
+  expect(host.querySelector(".a01-skill")).toBeNull();
 });
 
 it("채팅과 제안 카드를 하나의 대화 기록에 시간 순서로 표시하고 대상 전환 중에도 초안을 유지한다", async () => {
@@ -876,7 +892,7 @@ describe("우클릭 메뉴", () => {
 describe("에이전트 명령", () => {
   const pending = { kind: "command", callId: "1", target: "웹 서버", command: "df -h\n", cwd: "/srv", status: "pending", code: null, detail: null, output: null,
     title: "디스크 확인", explanation: null, steps: [{ op: null, text: "df -h", risk: "normal" }], risk: "normal", shellKnown: true,
-    batchId: "1", index: 0, count: 1, verdict: "ask" } as const;
+    batchId: "1", index: 0, count: 1, verdict: "ask", suggestion: null } as const;
   const fold = (article: Element | null, summary: string) =>
     [...article?.querySelectorAll("details") ?? []].find((details) => details.querySelector("summary")?.textContent === summary);
 
@@ -904,7 +920,7 @@ describe("에이전트 명령", () => {
     expect(fold(article, "출력")?.querySelector("pre")?.textContent).toBe("/dev/sda1 50%");
   });
 
-  it("거부 실패는 버튼을 다시 켜고 자동 실행은 켠 다음 전송부터 보낸다", async () => {
+  it("거부 실패는 버튼을 다시 켜고 실행 모드는 설정으로만 바꾼다", async () => {
     const props = setup();
     const onDecideCommand = vi.fn<NonNullable<AiPanelProps["onDecideCommand"]>>().mockRejectedValue("승인 대기 중인 명령이 없습니다");
     const end = Promise.withResolvers<ChatReply>();
@@ -920,11 +936,65 @@ describe("에이전트 명령", () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toBe("승인 대기 중인 명령이 없습니다");
     expect(button("거부")?.disabled).toBe(false);
     await act(async () => { end.resolve({ kind: "reply", content: "대기" }); });
-    expect(button("자동 실행")?.getAttribute("aria-pressed")).toBe("false");
-    await click("자동 실행");
-    expect(button("자동 실행")?.getAttribute("aria-pressed")).toBe("true");
+    expect(chip("실행 모드")).toBeUndefined();
+    const onPermissionMode = vi.fn();
+    await render({ ...props, onDecideCommand, permissionMode: "readAuto", onPermissionMode });
+    expect(chip("실행 모드")?.textContent).toBe("읽기 자동");
+    await select("실행 모드", "전체 자동");
+    expect(onPermissionMode).toHaveBeenCalledWith("fullAuto");
     await type("다시"); await click("전송");
-    expect(props.onSendChat.mock.calls[1][0]).toMatchObject({ autoRun: true });
+    expect(props.onSendChat.mock.calls[1][0]).not.toHaveProperty("autoRun");
+  });
+
+  it("항상 허용은 제안 패턴과 범위를 보이고 호출 ID와 범위만 보낸다", async () => {
+    const props = setup();
+    const onAllowAlways = vi.fn<NonNullable<AiPanelProps["onAllowAlways"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => { event({ ...pending, suggestion: "run:df *" }); return new Promise(() => {}); });
+    await render({ ...props, onDecideCommand: vi.fn(), onAllowAlways });
+    await type("디스크"); await click("전송");
+    const article = host.querySelector('article[aria-label="명령"]');
+    expect(article?.querySelector('[data-field="suggestion"]')?.textContent).toBe("run:df *");
+    await click("모든 대상에서 항상 허용");
+    expect(onAllowAlways).toHaveBeenCalledWith(expect.any(Number), "1", "all");
+    expect(button("이 대상에서 항상 허용")).toBeUndefined();
+  });
+
+  it("모두 실행은 위험·분해 불가 항목을 빼고 보낸다", async () => {
+    const props = setup();
+    const onDecideAll = vi.fn<NonNullable<AiPanelProps["onDecideAll"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => {
+      event({ ...pending, count: 3 });
+      event({ ...pending, callId: "2", index: 1, count: 3, command: "rm -rf x", risk: "danger", steps: [{ op: null, text: "rm -rf x", risk: "danger" }] });
+      event({ ...pending, callId: "3", index: 2, count: 3, command: "a $(b)", risk: "danger", steps: null });
+      return new Promise(() => {});
+    });
+    await render({ ...props, onDecideCommand: vi.fn(), onDecideAll });
+    await type("묶음"); await click("전송");
+    await click("모두 실행");
+    expect(onDecideAll).toHaveBeenCalledWith(expect.any(Number), "1", ["1"], true);
+  });
+
+  it("제안 패턴이 없는 카드에는 항상 허용이 없다", async () => {
+    const props = setup();
+    props.onSendChat.mockImplementation(async (_, event) => { event({ ...pending, command: "python3 x.py" }); return new Promise(() => {}); });
+    await render({ ...props, onDecideCommand: vi.fn(), onAllowAlways: vi.fn() });
+    await type("실행"); await click("전송");
+    expect(button("이 대상에서 항상 허용")).toBeUndefined();
+    expect(button("모든 대상에서 항상 허용")).toBeUndefined();
+  });
+
+  it("새 턴이 먼저 시작돼도 앞 턴 카드의 마지막 상태를 반영하고 앞 턴의 새 카드는 버린다", async () => {
+    const props = setup();
+    let first: ((event: AgentEvent) => void) | undefined;
+    props.onSendChat.mockImplementationOnce(async (_, event) => { first = event; event({ ...pending, status: "running" }); return { kind: "reply", content: "끝" }; })
+      .mockImplementationOnce(async () => new Promise(() => {}));
+    await render({ ...props, onDecideCommand: vi.fn() });
+    await type("하나"); await click("전송");
+    await type("둘"); await click("전송");
+    await act(async () => { first!({ ...pending, status: "cancelled" }); first!({ ...pending, callId: "9", status: "pending" }); });
+    const articles = host.querySelectorAll('article[aria-label="명령"]');
+    expect(articles).toHaveLength(1);
+    expect(articles[0].querySelector('[role="status"]')?.textContent).toBe("중단됨");
   });
 
   it("카드는 제목, 모델 작성 설명, 연산자 단계, 위험 배지를 그리고 원문은 접는다", async () => {
