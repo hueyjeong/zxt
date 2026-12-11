@@ -10,7 +10,7 @@ const NAMES: Record<string, string> = Object.fromEntries([...PLAIN, ...ENCRYPTED
 type Exported = { file: string; files: number; secrets: number; skipped: string[] };
 type Preview = { id: number; items: { item: Item; added: number; conflicts: number }[]; allowRules: string[]; referenced: string[] };
 
-export function TransferPanel() {
+export function TransferPanel({ setBusy: lock }: { setBusy(busy: boolean): void }) {
   const [items, setItems] = useState<ReadonlySet<Item>>(new Set(PLAIN.map(([item]) => item)));
   const [encrypt, setEncrypt] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -21,12 +21,21 @@ export function TransferPanel() {
   const [backup, setBackup] = useState("");
   // 탭을 바꾸거나 창을 닫으면 남은 미리 보기를 버린다.
   const pending = useRef<number | undefined>(undefined);
-  useEffect(() => () => { if (pending.current !== undefined) void invoke("transfer_cancel", { id: pending.current }).catch(() => {}); }, []);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (pending.current !== undefined) void invoke("transfer_cancel", { id: pending.current }).catch(() => {});
+      lock(false);
+    };
+  }, [lock]);
 
   async function run(job: () => Promise<void>) {
     setBusy(true);
+    lock(true);
     setError("");
-    try { await job(); } catch (reason) { setError(String(reason)); } finally { setBusy(false); }
+    try { await job(); } catch (reason) { setError(String(reason)); } finally { setBusy(false); lock(false); }
   }
   const toggle = (item: Item, on: boolean) => setItems(current => {
     const next = new Set(current);
@@ -43,6 +52,8 @@ export function TransferPanel() {
   const importFile = () => run(async () => {
     const result = await invoke<Preview | null>("transfer_preview");
     if (!result) return;
+    // 기다리는 사이 패널이 사라졌으면 받은 미리 보기를 바로 버린다.
+    if (!alive.current) { await invoke("transfer_cancel", { id: result.id }); return; }
     setBackup("");
     setOverwrite(false);
     showPreview(result);

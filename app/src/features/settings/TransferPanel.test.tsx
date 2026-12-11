@@ -99,3 +99,52 @@ it("취소하거나 창을 닫으면 미리 보기를 버리고 오류는 받은
   await click(button("가져오기"));
   expect(host.querySelector("table")).toBeNull();
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+it("진행 중에는 닫기, Esc, 탭 전환을 막고 끝나면 푼다", async () => {
+  const onClose = vi.fn();
+  const late = deferred<unknown>();
+  replies.transfer_preview = late.promise;
+  await act(async () => root.render(<SettingsDialog initialTab="transfer" onClose={onClose} />));
+  await click(button("가져오기"));
+  expect(button("닫기").disabled).toBe(true);
+  expect(button("모양").disabled).toBe(true);
+  act(() => { host.querySelector("dialog")!.dispatchEvent(new Event("cancel", { cancelable: true })); });
+  await click(button("닫기"));
+  expect(onClose).not.toHaveBeenCalled();
+  await act(async () => late.resolve(preview));
+  expect(button("닫기").disabled).toBe(false);
+  expect(button("모양").disabled).toBe(false);
+  act(() => { host.querySelector("dialog")!.dispatchEvent(new Event("cancel", { cancelable: true })); });
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
+it("패널이 사라진 뒤 도착한 미리 보기는 바로 버린다", async () => {
+  const late = deferred<unknown>();
+  replies.transfer_preview = late.promise;
+  await open();
+  await click(button("가져오기"));
+  act(() => root.unmount());
+  expect(calls("transfer_cancel")).toEqual([]);
+  await act(async () => late.resolve(preview));
+  expect(calls("transfer_cancel")).toEqual([{ id: 7 }]);
+  root = createRoot(host);
+});
+
+it("적용이 실패하면 받은 문구를 보이고 미리 보기를 닫는다", async () => {
+  replies.transfer_apply = new Error("적용 실패: 되돌리지 못한 파일: settings.json · 백업: transfer-backup-2");
+  await open();
+  await click(button("가져오기"));
+  await click(button("적용"));
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("적용 실패: 되돌리지 못한 파일: settings.json · 백업: transfer-backup-2");
+  expect(host.querySelector("table")).toBeNull();
+  expect(button("닫기").disabled).toBe(false);
+  act(() => root.unmount());
+  expect(calls("transfer_cancel")).toEqual([]);
+  root = createRoot(host);
+});

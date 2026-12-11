@@ -11,7 +11,8 @@ import { PermissionsPanel } from "./PermissionsPanel";
 import { TransferPanel } from "./TransferPanel";
 import { appTheme, useThemes } from "./theme";
 
-type PanelProps = { save(patch: RawSettings): void; close(): void };
+/** `setBusy(true)`인 동안 창 닫기와 탭 전환을 막는다. 진행 결과를 잃지 않게 한다. */
+type PanelProps = { save(patch: RawSettings): void; close(): void; setBusy(busy: boolean): void };
 // 뒤 작업은 이 목록에 탭을 한 줄씩 더한다.
 const TABS: readonly { id: string; label: string; Panel(props: PanelProps): ReactNode }[] = [
   { id: "appearance", label: "모양", Panel: AppearancePanel },
@@ -24,6 +25,7 @@ const TABS: readonly { id: string; label: string; Panel(props: PanelProps): Reac
 export function SettingsDialog({ onClose, initialTab }: { onClose(): void; initialTab?: string }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState(initialTab ?? TABS[0].id);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const damaged = useDamagedSettings();
   const { Panel } = TABS.find(t => t.id === tab) ?? TABS[0];
@@ -39,20 +41,20 @@ export function SettingsDialog({ onClose, initialTab }: { onClose(): void; initi
     updateSettings(patch).catch(reason => setError(String(reason)));
   }
 
-  return <dialog className="ai-settings" aria-label="설정" ref={dialog} onCancel={event => { event.preventDefault(); onClose(); }}>
-    <header><h2>설정</h2><button type="button" onClick={onClose}>닫기</button></header>
+  return <dialog className="ai-settings" aria-label="설정" ref={dialog} onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
+    <header><h2>설정</h2><button type="button" disabled={busy} onClick={onClose}>닫기</button></header>
     {damaged && <p role="alert">settings.json 손상: {damaged}(으)로 옮김</p>}
     {error && <p role="alert">{error}</p>}
     <div className="ai-settings-body">
       <nav className="ai-settings-providers" aria-label="설정 분류">
         <ul>
           {TABS.map(t => <li key={t.id}>
-            <button type="button" aria-current={t.id === tab || undefined} onClick={() => setTab(t.id)}><span>{t.label}</span></button>
+            <button type="button" aria-current={t.id === tab || undefined} disabled={busy && t.id !== tab} onClick={() => setTab(t.id)}><span>{t.label}</span></button>
           </li>)}
         </ul>
       </nav>
       <section className="ai-settings-detail" aria-label={TABS.find(t => t.id === tab)?.label}>
-        <Panel save={save} close={onClose} />
+        <Panel save={save} close={onClose} setBusy={setBusy} />
       </section>
     </div>
   </dialog>;
