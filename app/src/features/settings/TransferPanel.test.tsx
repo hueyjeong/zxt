@@ -57,6 +57,11 @@ it("암호화를 끄면 세 항목이 꺼지고 잠기며, 내보내기 인자�
   await click(button("내보내기"));
   expect(calls("transfer_export")[1]).toEqual({ items: ["connections", "ai", "settings", "agent"], encrypt: false });
   expect(host.querySelector(".settings-result")?.textContent).toBe("파일zxt.age파일 수12비밀 수3");
+  replies.transfer_export = new Error("비밀번호는 12자 이상입니다");
+  await click(button("내보내기"));
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("비밀번호는 12자 이상입니다");
+  expect(host.querySelector(".settings-result")).toBeNull();
+  expect(host.querySelector('[role="status"]')).toBeNull();
 });
 
 it("가져오기 요약을 보이고 고른 충돌 처리로 적용한 뒤 백업과 다시 읽기를 한다", async () => {

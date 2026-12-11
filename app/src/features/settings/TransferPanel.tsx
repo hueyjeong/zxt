@@ -46,7 +46,8 @@ export function TransferPanel({ setBusy: lock }: { setBusy(busy: boolean): void 
 
   const exportFile = () => run(async () => {
     const order = [...PLAIN, ...ENCRYPTED].map(([item]) => item).filter(item => items.has(item));
-    const result = await invoke<Exported | null>("transfer_export", { items: order, encrypt });
+    // 실패하면 앞선 내보내기 결과를 지운다.
+    const result = await invoke<Exported | null>("transfer_export", { items: order, encrypt }).catch(reason => { setExported(undefined); throw reason; });
     if (result) setExported(result);
   });
   const importFile = () => run(async () => {
@@ -77,6 +78,7 @@ export function TransferPanel({ setBusy: lock }: { setBusy(busy: boolean): void 
 
   return <>
     {error && <p role="alert">{error}</p>}
+    {busy && <p role="status">진행 중</p>}
     <section aria-label="내보내기">
       <h3>내보내기</h3>
       <div className="settings-checks">
