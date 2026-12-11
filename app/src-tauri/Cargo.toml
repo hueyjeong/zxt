@@ -86,6 +86,7 @@ aws-smithy-types = "1"
 http = "1"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+age = { version = "0.12", default-features = false }
 rmcp = { version = "3.13", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 thiserror = "2"

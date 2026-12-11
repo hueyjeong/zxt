@@ -43,7 +43,7 @@ pub(crate) fn valid_fields(target_id: &str, host: &str, remote_port: u16, local_
     Ok(())
 }
 
-fn parse(contents: &[u8]) -> Option<Vec<Saved>> {
+pub(crate) fn parse(contents: &[u8]) -> Option<Vec<Saved>> {
     let file: File = serde_json::from_slice(contents).ok()?;
     let mut ids = HashSet::new();
     let valid = file.version == VERSION && file.tunnels.iter().all(|saved| {

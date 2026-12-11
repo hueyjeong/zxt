@@ -17,6 +17,7 @@ mod storage;
 mod terminal;
 mod tray;
 mod tunnels;
+mod transfer;
 mod vnc;
 mod workspace_window;
 
@@ -73,6 +74,7 @@ pub fn run() {
         ssm::target_login::ssm_target_relogin, ssm::target_login::ssm_target_relogin_cancel,
         settings::settings_get, settings::settings_update, settings::settings_themes,
         ai::skills::ai_extensions, ai::skills::ai_instructions_import, ai::skills::ai_skill_import, ai::skills::ai_instructions_open, ai::skills::ai_skills_open,
+        transfer::ipc::transfer_export, transfer::ipc::transfer_preview, transfer::ipc::transfer_apply, transfer::ipc::transfer_cancel,
         ai::mcp::ai_mcp_status, ai::mcp::ai_mcp_restart, ai::mcp::ai_mcp_open, ai::mcp::ai_mcp_import,
         ai::agent::store::ai_conversations_list, ai::agent::store::ai_conversation_open, ai::agent::store::ai_conversation_delete,
     ];

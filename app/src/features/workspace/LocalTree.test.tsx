@@ -415,3 +415,18 @@ it("이미 32단계인 그룹의 그룹 추가는 비활성이고 빈 곳 메뉴
     view.unmount();
   }
 });
+
+it("빈 곳 메뉴의 내보내기와 가져오기는 설정의 내보내기·가져오기 영역을 연다", () => {
+  const onTransfer = vi.fn();
+  const view = renderTree({ onTransfer });
+  try {
+    view.contextMenu(view.tree);
+    expect(view.menuItems()).toEqual(["세션 추가…", "그룹 추가…", "내보내기…", "가져오기…"]);
+    view.choose("내보내기…");
+    view.contextMenu(view.tree);
+    view.choose("가져오기…");
+    expect(onTransfer).toHaveBeenCalledTimes(2);
+  } finally {
+    view.unmount();
+  }
+});

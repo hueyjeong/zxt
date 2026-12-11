@@ -166,14 +166,21 @@ impl Store {
         };
         let mut contents = Vec::new();
         input.read_to_end(&mut contents)?;
-        let header: FileVersion = serde_json::from_slice(&contents).map_err(StoreError::Format)?;
+        ProfileFile::parse(&contents)
+    }
+}
+
+impl ProfileFile {
+    /// 파일 내용을 읽어 v2로 올리고 검증한다.
+    fn parse(contents: &[u8]) -> Result<Self, StoreError> {
+        let header: FileVersion = serde_json::from_slice(contents).map_err(StoreError::Format)?;
         // v1 그룹에는 상위 그룹이 없으므로 그대로 최상위 그룹이 된다.
         let from_v1 = match header.version {
             1 => true,
             VERSION => false,
             other => return Err(StoreError::Version(other)),
         };
-        let mut file: ProfileFile = serde_json::from_slice(&contents).map_err(StoreError::Format)?;
+        let mut file: ProfileFile = serde_json::from_slice(contents).map_err(StoreError::Format)?;
         if from_v1 && (file.groups.iter().any(|entry| entry.profile.parent_id.is_some())
             || file.targets.iter().any(|entry| entry.profile.group_id.is_none()))
         {
@@ -185,6 +192,9 @@ impl Store {
         file.validate()?;
         Ok(file)
     }
+}
+
+impl Store {
 
     #[cfg(test)]
     pub(super) fn save(&self, draft: ValidatedDraft) -> Result<SaveStatus, StoreError> {
@@ -800,5 +810,101 @@ impl<T> Entry<T> {
         self.revision = self.revision.checked_add(1).ok_or(StoreError::RevisionExhausted)?;
         self.profile = profile;
         Ok(())
+    }
+}
+
+/// 설정 내보내기·가져오기(`crate::transfer`)가 쓰는 연결 파일 진입점이다.
+pub(crate) mod transfer {
+    use super::*;
+
+    /// 가져올 연결 파일을 현재 파일에 합친 결과다. 이름과 개수만 담는다.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Merge {
+        pub(crate) added: usize,
+        pub(crate) conflicts: usize,
+        /// 이번 병합으로 원격 화면 SSH 경로가 끊기는 대상의 이름이다.
+        pub(crate) referenced: Vec<String>,
+        /// 실제로 쓰는(건너뛰지 않은) 저장 비밀번호 대상의 (대상 ID, 저장소 항목 이름)이다.
+        pub(crate) passwords: Vec<(String, String)>,
+    }
+
+    fn text(error: StoreError) -> String {
+        format!("연결 파일: {error:?}")
+    }
+
+    /// 묶음 안의 연결 파일을 기존 검증기로 검증하고, 저장 비밀번호 대상의 (대상 ID, 항목 이름)을 돌려준다.
+    pub(crate) fn passwords(contents: &[u8]) -> Result<Vec<(String, String)>, String> {
+        let file = ProfileFile::parse(contents).map_err(text)?;
+        Ok(file.targets.iter().filter_map(|entry| Some((entry.profile.id.as_str().to_owned(), password_name(&entry.profile)?))).collect())
+    }
+
+    /// 같은 ID는 `overwrite`일 때만 바꾼다. 바꾼 대상은 revision을 올려 이전 승인을 무효로 한다.
+    fn merge(file: &mut ProfileFile, incoming: ProfileFile, overwrite: bool) -> Merge {
+        let mut merge = Merge::default();
+        for mut entry in incoming.groups {
+            match file.groups.iter().position(|current| current.profile.id == entry.profile.id) {
+                Some(at) => {
+                    merge.conflicts += 1;
+                    if !overwrite { continue; }
+                    entry.revision = entry.revision.max(file.groups[at].revision).checked_add(1).unwrap_or(entry.revision);
+                    file.groups[at] = entry;
+                }
+                None => { merge.added += 1; file.groups.push(entry); }
+            }
+        }
+        for mut entry in incoming.targets {
+            // 예상 호스트 키 지문은 들여오지 않는다. 신뢰는 이 기기에서 다시 확인한다.
+            if let Method::Ssh { ssh } = &mut entry.profile.method { ssh.host_key_fingerprint = None; }
+            let name = password_name(&entry.profile).map(|name| (entry.profile.id.as_str().to_owned(), name));
+            match file.targets.iter().position(|current| current.profile.id == entry.profile.id) {
+                Some(at) => {
+                    merge.conflicts += 1;
+                    if !overwrite { continue; }
+                    entry.revision = entry.revision.max(file.targets[at].revision).checked_add(1).unwrap_or(entry.revision);
+                    file.targets[at] = entry;
+                }
+                None => { merge.added += 1; file.targets.push(entry); }
+            }
+            merge.passwords.extend(name);
+        }
+        merge
+    }
+
+    fn merged(store: &Store, contents: &[u8], overwrite: bool) -> Result<(ProfileFile, Merge), String> {
+        let incoming = ProfileFile::parse(contents).map_err(text)?;
+        let mut file = store.read_file().map_err(text)?;
+        let broken = file.broken_routes();
+        let mut merge = merge(&mut file, incoming, overwrite);
+        file.validate().map_err(text)?;
+        merge.referenced = file.broken_routes().into_iter().filter(|id| !broken.contains(id))
+            .filter_map(|id| file.targets.iter().find(|entry| entry.profile.id.as_str() == id).map(|entry| entry.profile.display_name.clone()))
+            .collect();
+        Ok((file, merge))
+    }
+
+    /// 저장소에 있는 대상 ID다.
+    pub(crate) fn ids(directory: &Path) -> Result<Vec<String>, String> {
+        let store = Store::new(directory);
+        let lock = store.open_lock().map_err(|error| text(error.into()))?;
+        lock.lock_shared().map_err(|error| text(error.into()))?;
+        Ok(store.read_file().map_err(text)?.targets.iter().map(|entry| entry.profile.id.as_str().to_owned()).collect())
+    }
+
+    /// 쓰지 않고 병합 결과만 계산한다.
+    pub(crate) fn plan(directory: &Path, contents: &[u8], overwrite: bool) -> Result<Merge, String> {
+        let store = Store::new(directory);
+        let lock = store.open_lock().map_err(|error| text(error.into()))?;
+        lock.lock_shared().map_err(|error| text(error.into()))?;
+        merged(&store, contents, overwrite).map(|(_, merge)| merge)
+    }
+
+    /// 연결 잠금 아래에서 병합해 원자적으로 교체한다.
+    pub(crate) fn write(directory: &Path, contents: &[u8], overwrite: bool) -> Result<Merge, String> {
+        let store = Store::new(directory);
+        let lock = store.open_lock().map_err(|error| text(error.into()))?;
+        lock.lock().map_err(|error| text(error.into()))?;
+        let (file, merge) = merged(&store, contents, overwrite)?;
+        store.replace(&file, |from, to| fs::rename(from, to).map_err(StoreError::Replace)).map_err(text)?;
+        Ok(merge)
     }
 }

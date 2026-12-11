@@ -224,7 +224,7 @@ fn valid(settings: &Settings) -> bool {
         && settings.selected.as_ref().is_none_or(|selected| settings.contains(selected))
 }
 
-fn parse(contents: &[u8]) -> Option<Settings> {
+pub(crate) fn parse(contents: &[u8]) -> Option<Settings> {
     let file: File = serde_json::from_slice(contents).ok()?;
     let settings = Settings { providers: file.providers, selected: file.selected, pending: file.pending };
     (file.version == VERSION && valid(&settings)).then_some(settings)
