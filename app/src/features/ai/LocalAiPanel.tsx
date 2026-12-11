@@ -98,7 +98,7 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
       setSettingsError("");
     }).catch((error) => { if (current) { setSettingsError(String(error)); setOptions(new Map()); setDefaultModel(undefined); } });
     return () => { current = false; };
-  }, [retry]);
+  }, [profilesVersion, retry]);
 
   useEffect(() => {
     let current = true;

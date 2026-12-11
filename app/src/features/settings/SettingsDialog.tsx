@@ -8,6 +8,7 @@ import {
 import { AgentPanel } from "./AgentPanel";
 import { McpPanel } from "./McpPanel";
 import { PermissionsPanel } from "./PermissionsPanel";
+import { TransferPanel } from "./TransferPanel";
 import { appTheme, useThemes } from "./theme";
 
 type PanelProps = { save(patch: RawSettings): void; close(): void };
@@ -17,11 +18,12 @@ const TABS: readonly { id: string; label: string; Panel(props: PanelProps): Reac
   { id: "agent", label: "지침·스킬", Panel: AgentPanel },
   { id: "mcp", label: "MCP", Panel: McpPanel },
   { id: "permissions", label: "권한", Panel: PermissionsPanel },
+  { id: "transfer", label: "내보내기·가져오기", Panel: TransferPanel },
 ];
 
-export function SettingsDialog({ onClose }: { onClose(): void }) {
+export function SettingsDialog({ onClose, initialTab }: { onClose(): void; initialTab?: string }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState(TABS[0].id);
+  const [tab, setTab] = useState(initialTab ?? TABS[0].id);
   const [error, setError] = useState("");
   const damaged = useDamagedSettings();
   const { Panel } = TABS.find(t => t.id === tab) ?? TABS[0];

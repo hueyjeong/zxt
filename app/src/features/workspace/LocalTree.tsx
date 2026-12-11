@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import {
-  ChevronRight, Copy, Database, Monitor, MonitorSmartphone, Folder, FolderOpen, FolderPlus, KeyRound, Pencil, Plus, ShieldAlert,
-  SquarePen, SquareTerminal, Trash2, Waypoints, type LucideIcon,
+  ChevronRight, Copy, Database, Download, Monitor, MonitorSmartphone, Folder, FolderOpen, FolderPlus, KeyRound, Pencil, Plus, ShieldAlert,
+  SquarePen, SquareTerminal, Trash2, Upload, Waypoints, type LucideIcon,
 } from "lucide-react";
 import type { SavedConnections } from "../connections/connectionIpc";
 import { groupChildren, MAX_GROUP_DEPTH } from "../connections/groupTree";
@@ -20,7 +20,7 @@ type TreeGroup = { key: string; name: string; id: string; depth: number; local?:
 
 export function LocalTree({
   profiles, openCounts, onOpen, onElevate, onLocalElevate, onRegisterSshHost, onTrustSshHost, onEdit, onDelete, onDuplicate,
-  onAddSession, onAddGroup, onEditGroup, onDeleteGroup, onOpenTunnel, onOpenStorage, focusRequest,
+  onAddSession, onAddGroup, onEditGroup, onDeleteGroup, onOpenTunnel, onOpenStorage, onTransfer, focusRequest,
 }: {
   profiles?: SavedConnections; openCounts?: ReadonlyMap<string, number>; onOpen: OpenTarget; onElevate?: ElevateTarget; onLocalElevate?: () => void;
   onRegisterSshHost: (targetId: string) => void;
@@ -36,6 +36,8 @@ export function LocalTree({
   onDeleteGroup?: (groupId: string) => void;
   onOpenTunnel: (targetId: string, name: string, method: "ssh" | "ssm") => void;
   onOpenStorage?: (targetId: string, name: string) => void;
+  /** 설정의 내보내기·가져오기 영역을 연다. */
+  onTransfer?: () => void;
   /** 값이 바뀌면 트리의 현재 행으로 포커스를 돌린다. 대화상자를 닫은 뒤 쓴다. */
   focusRequest?: number;
 }) {
@@ -148,6 +150,7 @@ export function LocalTree({
     const items: MenuItem[] = [];
     if (onAddSession) items.push({ label: "세션 추가…", icon: Plus, onSelect: () => onAddSession() });
     if (onAddGroup) items.push({ label: "그룹 추가…", icon: FolderPlus, onSelect: () => onAddGroup() });
+    if (onTransfer) items.push({ kind: "separator" }, { label: "내보내기…", icon: Upload, onSelect: onTransfer }, { label: "가져오기…", icon: Download, onSelect: onTransfer });
     return items;
   }
 

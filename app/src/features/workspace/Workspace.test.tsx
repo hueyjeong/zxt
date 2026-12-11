@@ -2857,7 +2857,16 @@ describe("연결 트리 메뉴", () => {
     .find(item => item.firstChild?.textContent?.trim() === label)?.querySelector("select")?.value;
   const inTree = () => !!document.activeElement && tree().contains(document.activeElement);
 
-  it("빈 곳 우클릭은 최상위 세션·그룹 추가만 띄우고 그룹 추가는 최상위 그룹을 저장한 뒤 트리로 포커스를 돌린다", async () => {
+  it("빈 곳 메뉴의 가져오기는 설정 창을 내보내기·가져오기 영역으로 연다", async () => {
+    await restartWorkspace();
+    await contextMenu(tree());
+    await chooseMenuItem("가져오기…");
+    const settings = document.querySelector<HTMLDialogElement>('dialog[aria-label="설정"]');
+    expect(settings?.querySelector("[aria-current]")?.textContent).toBe("내보내기·가져오기");
+    expect(settings?.querySelector('section[aria-label="가져오기"]')).not.toBeNull();
+  });
+
+  it("빈 곳 우클릭은 최상위 세션·그룹 추가와 내보내기·가져오기를 띄우고 그룹 추가는 최상위 그룹을 저장한 뒤 트리로 포커스를 돌린다", async () => {
     let store: SavedConnections = emptyStore;
     loadProfiles = async () => store;
     runConnectionCommand = async (command, args) => {
@@ -2869,7 +2878,7 @@ describe("연결 트리 메뉴", () => {
     await restartWorkspace();
     await contextMenu(tree());
     expect(openMenu().getAttribute("aria-label")).toBe("연결 메뉴");
-    expect(menuItemNames()).toEqual(["세션 추가…", "그룹 추가…"]);
+    expect(menuItemNames()).toEqual(["세션 추가…", "그룹 추가…", "내보내기…", "가져오기…"]);
     await chooseMenuItem("세션 추가…");
     expect(find("dialog[open] h2").textContent).toBe("세션 추가");
     expect(selected("그룹")).toBe("");

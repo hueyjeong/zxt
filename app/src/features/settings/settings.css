@@ -8,3 +8,8 @@
 .settings-rules { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .settings-rules > li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px; }
 .settings-rules code { overflow-wrap: anywhere; }
+.settings-checks { display: flex; flex-wrap: wrap; gap: 4px 16px; border: 0; margin: 0 0 8px; padding: 0; }
+.settings-result { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 8px 0; }
+.settings-result dd { margin: 0; overflow-wrap: anywhere; }
+.settings-table { border-collapse: collapse; margin-bottom: 8px; }
+.settings-table th, .settings-table td { padding: 2px 12px 2px 0; text-align: left; }

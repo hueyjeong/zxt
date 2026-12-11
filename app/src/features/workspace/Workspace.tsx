@@ -147,6 +147,7 @@ export function Workspace() {
   const [aiOpen, setAiOpen] = useState(true);
   const [quickOpen, setQuickOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<string>();
   const [desktopOpening, setDesktopOpening] = useState<{ id: string; label: string; controller: AbortController }>();
   // Windows Terminal과 같은 Ctrl+Shift+P로 빠른 열기를 연다. 셸이 쓰는 Ctrl+K·Ctrl+P는 가로채지 않는다.
   useEffect(() => {
@@ -989,7 +990,7 @@ export function Workspace() {
         </button>
       </TitleBar>
       {quickOpen && <QuickOpen items={quickItems} onClose={() => setQuickOpen(false)} />}
-      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && <SettingsDialog initialTab={settingsTab} onClose={() => { setSettingsOpen(false); setSettingsTab(undefined); }} />}
       <div className="workspace-body" ref={body}>
         <nav className="workspace-rail" aria-label="사이드바 보기" hidden={focused}>
           <IconButton icon={Server} label="연결" aria-pressed={sidebarOpen && sideView === "connections"} onClick={() => toggleSide("connections")} />
@@ -1029,7 +1030,8 @@ export function Workspace() {
                 setWindowError("");
                 void openTunnel(targetId, name, method).catch(error => setWindowError(String(error)));
               }}
-              onOpenStorage={(targetId, label) => openStorageTarget({ kind: "aws", targetId, label })} />
+              onOpenStorage={(targetId, label) => openStorageTarget({ kind: "aws", targetId, label })}
+              onTransfer={() => { setSettingsTab("transfer"); setSettingsOpen(true); }} />
           </div>
           <div hidden={sideView !== "files"} className="workspace-side-body">
             <div className="workspace-side-head">
