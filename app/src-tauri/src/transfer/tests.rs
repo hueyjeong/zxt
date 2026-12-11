@@ -76,7 +76,7 @@ fn seed(dirs: &Dirs, keys: &FakeKeys) {
         "remotePort": 5432, "localPort": 15432, "autoStart": true, "approval": "a".repeat(64)}]}).to_string());
     write(dirs, Root::Config, "ai.json", &json!({"version": 1, "providers": [{"id": PROVIDER, "kind": "compatible", "name": "공급자",
         "baseUrl": "https://ai.example.test/v1", "models": [{"id": "m", "contextWindow": 8000}]}], "selected": null}).to_string());
-    write(dirs, Root::Home, "settings.json", &json!({"permissions": {"mode": "fullAuto", "allow": [{"pattern": "run:ls *", "target": "*"}], "deny": [{"pattern": "run:curl *", "target": "*"}]}, "profiles": {"p1": {"shell": "evil"}, "p2": {"shell": "zsh"}}, "fontSize": 14}).to_string());
+    write(dirs, Root::Home, "settings.json", &json!({"permissions": {"mode": "fullAuto", "allow": [{"pattern": "run:ls *", "target": "*"}], "deny": [{"pattern": "run:curl *", "target": "*"}]}, "profiles": {"ssh-a": {"shell": "fish"}, "ssh-b": {"shell": "zsh"}}, "fontSize": 14}).to_string());
     write(dirs, Root::Home, "themes/night.json", r#"{"name":"night"}"#);
     write(dirs, Root::Home, "AGENTS.md", "지침");
     write(dirs, Root::Home, "skills/deploy/SKILL.md", "---\nname: deploy\n---\n배포");
@@ -198,6 +198,22 @@ fn a_bundle_with_more_than_two_thousand_files_is_refused() {
 }
 
 #[test]
+fn a_shell_is_imported_only_for_targets_the_bundle_adds() {
+    let (_a, source) = env();
+    let keys = FakeKeys::default();
+    seed(&source, &keys);
+    write(&source, Root::Home, "settings.json", &json!({"profiles": {"ssh-a": {"shell": "fish"}, "local": {"shell": "posix"}, "kept": {"shell": "zsh"}}}).to_string());
+    let (_b, target) = env();
+    // 연결을 가져오지 않는 묶음이어도 현재 저장소의 대상 ID로 판정한다.
+    write(&target, Root::Config, "connections.json", &json!({"version": 2, "groups": [{"revision": 1, "profile": {"id": "work", "displayName": "개발"}}], "targets": [ssh("kept", "기존")]}).to_string());
+    let out = export_encrypted(&source, &[Item::Settings].into(), &keys, PASSWORD, Some(10)).unwrap().bytes;
+    apply(&target, &checked(&out), false, &FakeKeys::default(), &|_| Ok(())).unwrap();
+    let settings: Value = serde_json::from_str(&read(&target, Root::Home, "settings.json").unwrap()).unwrap();
+    assert_eq!(settings["profiles"]["ssh-a"]["shell"], "fish");
+    assert!(settings["profiles"]["local"].get("shell").is_none() && settings["profiles"]["kept"].get("shell").is_none(), "{settings}");
+}
+
+#[test]
 fn imported_connections_drop_the_expected_host_key() {
     let (_a, source) = env();
     let keys = FakeKeys::default();
@@ -246,7 +262,7 @@ fn conflicts_are_skipped_by_default_and_replaced_when_overwriting() {
     let local = FakeKeys::default();
     write(&target, Root::Config, "connections.json", &connections(&target.home, ["기존 A", "기존 B"]).to_string());
     write(&target, Root::Home, "AGENTS.md", "기존 지침");
-    write(&target, Root::Home, "settings.json", &json!({"permissions": {"mode": "readAuto", "deny": [{"pattern": "run:rm *", "target": "*"}]}, "profiles": {"p1": {"shell": "bash"}}}).to_string());
+    write(&target, Root::Home, "settings.json", &json!({"permissions": {"mode": "readAuto", "deny": [{"pattern": "run:rm *", "target": "*"}]}, "profiles": {"ssh-b": {"shell": "bash"}}}).to_string());
     let name = connections::passwords(read(&target, Root::Config, "connections.json").unwrap().as_bytes()).unwrap()
         .into_iter().find(|(id, _)| id == "ssh-a").unwrap().1;
     local.write(Kind::Ssh, &name, b"old").unwrap();
@@ -269,9 +285,10 @@ fn conflicts_are_skipped_by_default_and_replaced_when_overwriting() {
     // 가져온 설정의 권한 모드는 쓰지 않고 현재 값을 둔다.
     let settings: Value = serde_json::from_str(&read(&target, Root::Home, "settings.json").unwrap()).unwrap();
     assert_eq!((&settings["permissions"]["mode"], &settings["fontSize"]), (&json!("readAuto"), &json!(14)));
-    // 현재 거부 규칙은 남고 가져온 규칙이 더해진다. 이미 있는 프로필의 셸은 현재 값이다.
+    // 현재 거부 규칙은 남고 가져온 규칙이 더해진다. 저장소에 있던 대상의 셸은 현재 값(없으면 없음)이다.
     assert_eq!(settings["permissions"]["deny"], json!([{"pattern": "run:rm *", "target": "*"}, {"pattern": "run:curl *", "target": "*"}]));
-    assert_eq!((&settings["profiles"]["p1"]["shell"], &settings["profiles"]["p2"]["shell"]), (&json!("bash"), &json!("zsh")));
+    assert_eq!(settings["profiles"]["ssh-b"]["shell"], "bash");
+    assert!(settings["profiles"]["ssh-a"].get("shell").is_none(), "{settings}");
 }
 
 #[test]
@@ -361,12 +378,32 @@ fn only_the_live_preview_can_be_applied_once() {
 }
 
 #[test]
+fn later_named_backups_never_remove_the_backup_of_a_failed_import() {
+    let (_a, source) = env();
+    let keys = FakeKeys::default();
+    seed(&source, &keys);
+    let out = exported(&source, &keys);
+    let (_b, target) = env();
+    for at in 0..5 { std::fs::create_dir_all(target.config.join(format!("backup-29991231-00000{at}-000"))).unwrap(); }
+    write(&target, Root::Home, "AGENTS.md", "기존 지침");
+    let checked = checked(&out);
+    let error = apply(&target, &checked, true, &FakeKeys::default(), &|step| if step == Step::Secrets { Err("주입한 실패".into()) } else { Ok(()) });
+    assert_eq!(error.err().as_deref(), Some("주입한 실패"));
+    assert_eq!(read(&target, Root::Home, "AGENTS.md").as_deref(), Some("기존 지침"));
+    // 성공하면 이번 백업은 남고 이름이 늦은 다른 백업 중 넷만 남는다.
+    let done = apply(&target, &checked, true, &FakeKeys::default(), &|_| Ok(())).unwrap();
+    assert!(target.config.join(&done.backup).is_dir());
+    assert!(!target.config.join("backup-29991231-000000-000").exists() && target.config.join("backup-29991231-000004-000").is_dir());
+}
+
+#[test]
 fn only_the_five_newest_backup_folders_are_kept() {
     let (_a, dirs) = env();
     for at in 0..7 { std::fs::create_dir_all(dirs.config.join(format!("backup-20260101-00000{at}-000"))).unwrap(); }
     std::fs::create_dir_all(dirs.config.join("backup-mine")).unwrap();
     write(&dirs, Root::Home, "AGENTS.md", "지침");
-    backup(&dirs, &[File { root: Root::Home, path: "AGENTS.md".into(), data: String::new() }]).unwrap();
+    let made = backup(&dirs, &[File { root: Root::Home, path: "AGENTS.md".into(), data: String::new() }]).unwrap();
+    prune_backups(&dirs.config, &made.name());
     let mut names: Vec<String> = std::fs::read_dir(&dirs.config).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name.starts_with("backup-")).collect();
     names.sort();

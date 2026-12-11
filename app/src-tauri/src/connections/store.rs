@@ -882,6 +882,14 @@ pub(crate) mod transfer {
         Ok((file, merge))
     }
 
+    /// 저장소에 있는 대상 ID다.
+    pub(crate) fn ids(directory: &Path) -> Result<Vec<String>, String> {
+        let store = Store::new(directory);
+        let lock = store.open_lock().map_err(|error| text(error.into()))?;
+        lock.lock_shared().map_err(|error| text(error.into()))?;
+        Ok(store.read_file().map_err(text)?.targets.iter().map(|entry| entry.profile.id.as_str().to_owned()).collect())
+    }
+
     /// 쓰지 않고 병합 결과만 계산한다.
     pub(crate) fn plan(directory: &Path, contents: &[u8], overwrite: bool) -> Result<Merge, String> {
         let store = Store::new(directory);

@@ -487,15 +487,16 @@ fn backup_name(name: &str) -> bool {
 }
 
 /// 오래된 백업 폴더를 지워 최근 것만 남긴다. 링크와 형식이 다른 이름은 건드리지 않는다.
-fn prune_backups(config: &Path) {
+/// 이번 실행의 백업(`current`)은 빼고 다른 백업 중 최근 것만 남긴다. 시계가 뒤로 간 기기에서도 새 백업을 지우지 않는다.
+fn prune_backups(config: &Path, current: &str) {
     let Ok(entries) = std::fs::read_dir(config) else { return };
     let mut names: Vec<String> = entries.filter_map(|entry| {
         let entry = entry.ok()?;
         let name = entry.file_name().into_string().ok()?;
-        (backup_name(&name) && std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())).then_some(name)
+        (backup_name(&name) && name != current && std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())).then_some(name)
     }).collect();
     names.sort();
-    let old = names.len().saturating_sub(KEEP_BACKUPS);
+    let old = names.len().saturating_sub(KEEP_BACKUPS - 1);
     for name in &names[..old] { let _ = std::fs::remove_dir_all(config.join(name)); }
 }
 
@@ -515,7 +516,6 @@ fn backup(dirs: &Dirs, files: &[File]) -> Result<Backup, String> {
             None => backup.absent.push((original, file.path.clone())),
         }
     }
-    prune_backups(&dirs.config);
     Ok(backup)
 }
 
@@ -543,6 +543,9 @@ pub(crate) struct Applied { pub(crate) backup: String }
 pub(crate) fn apply(dirs: &Dirs, checked: &Checked, overwrite: bool, keys: &impl Keys, before: &dyn Fn(Step) -> Result<(), String>) -> Result<Applied, String> {
     let files = &checked.bundle.files;
     let secrets = planned_secrets(dirs, checked, overwrite)?;
+    // 연결을 쓰기 전의 대상 ID다. 가져온 셸 지정은 이 목록에 없는 새 대상에만 쓴다.
+    let mut existing_targets = connections::ids(&dirs.config)?;
+    existing_targets.push("local".into()); // 내장 로컬 대상(`ai/agent/tools.rs`의 `LOCAL`)
     before(Step::Backup)?;
     let backup = backup(dirs, files)?;
     let mut created: Vec<(Kind, String)> = Vec::new();
@@ -596,7 +599,7 @@ pub(crate) fn apply(dirs: &Dirs, checked: &Checked, overwrite: bool, keys: &impl
         for file in files.iter().filter(|file| !matches!((file.root, file.path.as_str()), (Root::Config, "connections.json" | "tunnels.json" | "ai.json"))) {
             let path = destination(dirs, file)?;
             if path.exists() && !overwrite { continue; }
-            let data = if file.root == Root::Home && file.path == "settings.json" { keep_mode(&path, &file.data)? } else { file.data.clone() };
+            let data = if file.root == Root::Home && file.path == "settings.json" { keep_mode(&path, &file.data, &existing_targets)? } else { file.data.clone() };
             std::fs::create_dir_all(path.parent().expect("파일 경로")).map_err(|error| format!("{}: {error}", file.path))?;
             write_private(&path, data.as_bytes()).map_err(|error| format!("{}: {error}", file.path))?;
         }
@@ -607,7 +610,10 @@ pub(crate) fn apply(dirs: &Dirs, checked: &Checked, overwrite: bool, keys: &impl
         }
         Ok(())
     })();
-    let Err(error) = result else { return Ok(Applied { backup: backup.name() }) };
+    let Err(error) = result else {
+        prune_backups(&dirs.config, &backup.name());
+        return Ok(Applied { backup: backup.name() });
+    };
     let files = backup.restore();
     let unrestored = replaced.iter().filter(|(kind, name, original)| keys.write(*kind, name, original).is_err()).count();
     let undeleted = created.iter().filter(|(kind, name)| keys.delete(*kind, name).is_err()).count();
@@ -619,8 +625,8 @@ pub(crate) fn apply(dirs: &Dirs, checked: &Checked, overwrite: bool, keys: &impl
 }
 
 /// 가져온 `settings.json`의 권한을 현재 설정과 합친다. `permissions.mode`는 현재 값, `deny`·`ask`는 현재 규칙에 가져온 규칙을 더하고,
-/// `allow`는 가져온 값(요약에 보임), 이미 있는 `profiles.<id>.shell`은 현재 값을 둔다.
-fn keep_mode(current: &Path, incoming: &str) -> Result<String, String> {
+/// `allow`는 가져온 값(요약에 보임), 가져오기 전부터 있던 대상의 `profiles.<id>.shell`은 현재 값을 둔다.
+fn keep_mode(current: &Path, incoming: &str, existing: &[String]) -> Result<String, String> {
     let current = file_bytes(current)?.and_then(|bytes| object(&String::from_utf8_lossy(&bytes))).unwrap_or_default();
     let mut settings = object(incoming).ok_or("settings.json 형식 오류")?;
     let now = current.get("permissions").cloned().unwrap_or(Value::Null);
@@ -635,13 +641,15 @@ fn keep_mode(current: &Path, incoming: &str) -> Result<String, String> {
         }
         if rules.is_empty() { permissions.remove(key); } else { permissions.insert(key.into(), Value::Array(rules)); }
     }
-    if let (Some(known), Some(Value::Object(profiles))) = (current.get("profiles").and_then(Value::as_object), settings.get_mut("profiles")) {
+    // 가져오기 전부터 있던 대상(내장 local 포함)은 셸 지정이 바뀌면 확인이 빠지므로 현재 값을 둔다.
+    let configured = current.get("profiles").and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(Value::Object(profiles)) = settings.get_mut("profiles") {
         for (id, profile) in profiles.iter_mut() {
             let Some(profile) = profile.as_object_mut() else { continue };
-            match known.get(id).and_then(|known| known.get("shell")) {
+            if !(existing.iter().any(|known| known == id) || configured.contains_key(id)) { continue; }
+            match configured.get(id).and_then(|known| known.get("shell")) {
                 Some(shell) => { profile.insert("shell".into(), shell.clone()); }
-                None if known.contains_key(id) => { profile.remove("shell"); }
-                None => {}
+                None => { profile.remove("shell"); }
             }
         }
     }
