@@ -22,8 +22,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-// a → b → c 3단계와 별도 최상위 d, 그리고 1단계부터 8단계까지 이어진 l1 → … → l8이다.
-const chain = Array.from({ length: 8 }, (_, index) => ({
+// a → b → c 3단계와 별도 최상위 d, 그리고 1단계부터 32단계까지 이어진 l1 → … → l32다.
+const chain = Array.from({ length: 32 }, (_, index) => ({
   revision: 1, profile: { id: `l${index + 1}`, displayName: `단계 ${index + 1}`, ...(index ? { parentId: `l${index}` } : {}) },
 }));
 const groups: SavedConnections["groups"] = [
@@ -113,26 +113,26 @@ it("그룹 편집은 자기 자신과 하위를 상위 후보에서 빼고 상�
   }
 });
 
-it("8단계를 넘는 추가나 이동은 상위 그룹 아래에 오류를 보이고 저장을 막는다", async () => {
-  const add = await render({ parentId: "l8" });
+it("32단계를 넘는 추가나 이동은 상위 그룹 아래에 오류를 보이고 저장을 막는다", async () => {
+  const add = await render({ parentId: "l32" });
   try {
     await add.type("아홉");
-    expect(add.errors()).toEqual(["최대 8단계 초과"]);
+    expect(add.errors()).toEqual(["최대 32단계 초과"]);
     expect(add.parent.getAttribute("aria-invalid")).toBe("true");
     expect(add.button("저장").disabled).toBe(true);
-    await add.choose("l7");
+    await add.choose("l31");
     expect(add.errors()).toEqual([]);
     expect(add.button("저장").disabled).toBe(false);
   } finally {
     add.unmount();
   }
-  // 높이 3인 가 → 나 → 다를 6단계 아래로 옮기면 9단계가 된다.
+  // 높이 3인 가 → 나 → 다를 30단계 아래로 옮기면 33단계가 된다.
   const move = await render({ group: groups[0] });
   try {
-    await move.choose("l6");
-    expect(move.errors()).toEqual(["최대 8단계 초과"]);
+    await move.choose("l30");
+    expect(move.errors()).toEqual(["최대 32단계 초과"]);
     expect(move.button("저장").disabled).toBe(true);
-    await move.choose("l5");
+    await move.choose("l29");
     expect(move.button("저장").disabled).toBe(false);
   } finally {
     move.unmount();
@@ -197,9 +197,16 @@ it("취소와 Escape는 저장하지 않고 닫는다", async () => {
   }
 });
 
+it("상위 그룹 선택지는 8단계까지만 들여 쓰고 그 아래는 단계 숫자를 붙인다", () => {
+  const labels = groupOptions(groups).map(({ id, label }) => [id, label] as const);
+  const label = (id: string) => labels.find(([key]) => key === id)![1];
+  expect(label("l8")).toBe("\u00a0".repeat(21) + "단계 8");
+  expect(label("l32")).toBe("\u00a0".repeat(24) + "32단계 단계 32");
+});
+
 it("그룹 깊이와 하위 높이, 하위 포함 삭제 집합을 계산한다", () => {
   expect(groupDepth(groups, "c")).toBe(3);
-  expect(groupDepth(groups, "l8")).toBe(8);
+  expect(groupDepth(groups, "l32")).toBe(32);
   expect(subtreeHeight(groups, "a")).toBe(3);
   expect(subtreeHeight(groups, "d")).toBe(1);
   const target = (id: string, groupId?: string) => ({

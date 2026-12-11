@@ -1,6 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { ChevronDown, Maximize2, Minimize2, Minus, PanelLeft, PanelRight, Plus, Square, SquareTerminal, X } from "lucide-react";
+import { ChevronDown, Maximize2, Minimize2, Minus, PanelLeft, PanelRight, Plus, Settings, Square, SquareTerminal, X } from "lucide-react";
 import { IconButton, Menu, type MenuItem } from "../ui/controls";
 
 const native = isTauri();
@@ -12,7 +12,7 @@ const windowControls = [
 ] as const;
 type WindowAction = (typeof windowControls)[number]["action"] | "drag";
 
-export function TitleBar({ focused, sidebar, aiPanel, newTabItems, onNewTerminal, onToggle, onToggleSidebar, onToggleAi, onWindowError, children }: {
+export function TitleBar({ focused, sidebar, aiPanel, newTabItems, onNewTerminal, onToggle, onToggleSidebar, onToggleAi, onSettings, onWindowError, children }: {
   focused: boolean;
   sidebar: boolean;
   aiPanel: boolean;
@@ -21,6 +21,7 @@ export function TitleBar({ focused, sidebar, aiPanel, newTabItems, onNewTerminal
   onToggle: () => void;
   onToggleSidebar: () => void;
   onToggleAi: () => void;
+  onSettings: () => void;
   onWindowError: (message: string) => void;
   children?: ReactNode;
 }) {
@@ -70,6 +71,7 @@ export function TitleBar({ focused, sidebar, aiPanel, newTabItems, onNewTerminal
           <IconButton icon={PanelLeft} label="사이드바" aria-pressed={sidebar} onMouseDown={keepFocus} onClick={onToggleSidebar} />
           <IconButton icon={PanelRight} label="AI 패널" aria-pressed={aiPanel} onMouseDown={keepFocus} onClick={onToggleAi} />
         </>}
+        <IconButton icon={Settings} label="설정" onMouseDown={keepFocus} onClick={onSettings} />
         <IconButton icon={focused ? Minimize2 : Maximize2} label={focused ? "기본 보기" : "집중 보기"} className="workspace-mode"
           onMouseDown={keepFocus} onClick={onToggle} />
       </div>

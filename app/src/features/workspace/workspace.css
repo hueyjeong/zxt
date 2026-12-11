@@ -148,7 +148,7 @@
   margin-inline: 4px;
 }
 /* aria-level과 같은 --tree-level만큼 들여 쓴다. 하위 행은 상위 그룹의 폴더 아이콘 아래에서 시작한다. */
-.local-tree .tree-row { padding-inline-start: calc(8px + (var(--tree-level, 1) - 1) * 22px); }
+.local-tree .tree-row { padding-inline-start: calc(8px + (var(--tree-level, 1) - 1) * 14px); box-sizing: border-box; min-width: calc(8px + (var(--tree-level, 1) - 1) * 14px + 160px); }
 .tree-row > span:not([aria-hidden]):not(.tree-open) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-row > small { flex: none; color: var(--text-faint); font: 11px var(--font-mono); }
 .tree-chevron { flex: none; width: 14px; height: 14px; color: var(--text-faint); transition: transform .12s; }

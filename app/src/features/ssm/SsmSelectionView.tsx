@@ -1,38 +1,124 @@
-import type { SsmSelection } from "./ssm";
+import { useId, useRef, useState, type RefObject } from "react";
+import { score } from "../workspace/QuickOpen";
+import { reloginCause, type SsmFailure, type SsmOnlineNode, type SsmSelection } from "./ssm";
+import "./ssm.css";
 
-const failureText = {
-  SsoLoginRequired: "AWS 로그인 만료",
-  AccessDenied: "IAM 권한 거부",
+export const failureText: Record<SsmFailure, string> = {
+  InvalidRequest: "요청 형식 오류",
+  RequestLimit: "동시 요청 한도 초과",
+  Cancelled: "조회 취소",
+  AwsCliMissing: "AWS CLI 없음",
+  AwsCliNotV2: "AWS CLI v2 필요",
+  AwsCliUpgradeRequired: "AWS CLI 업그레이드 필요",
   PluginMissing: "Session Manager 플러그인 없음",
+  CallerChanged: "AWS 프로필의 신원이 바뀌었습니다",
+  InvalidProfile: "AWS 프로필 이름 오류",
+  ProfileNotFound: "선택한 AWS 프로필을 찾을 수 없음",
+  UnsupportedProfile: "지원하지 않는 AWS 프로필",
+  InvalidRegion: "리전 오류",
   InvalidConfiguration: "AWS 구성 또는 설치 오류. Linux에서는 AWS CLI v2와 Session Manager 플러그인의 관리자 관리 시스템 설치가 필요합니다.",
+  CredentialsUnavailable: "AWS 자격 증명 없음",
+  CredentialsExpired: "AWS 자격 증명 만료",
+  SsoLoginRequired: "AWS 로그인 만료",
+  SsoLoginNotApplicable: "재로그인 대상 아님",
+  AccessDenied: "IAM 권한 거부",
+  EndpointUnavailable: "AWS 엔드포인트 연결 불가",
+  TimedOut: "시간 초과",
   Unknown: "분류되지 않은 오류",
 };
 
-function RegionField({ profile, region, regionInput, regionPending, editRegion, chooseRegion }: SsmSelection) {
+/** 리전 입력 후보. 상업 리전만 둔다. */
+const knownRegions = [
+  "us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "ca-west-1", "mx-central-1", "sa-east-1",
+  "eu-central-1", "eu-central-2", "eu-west-1", "eu-west-2", "eu-west-3", "eu-south-1", "eu-south-2", "eu-north-1",
+  "af-south-1", "il-central-1", "me-south-1", "me-central-1",
+  "ap-east-1", "ap-east-2", "ap-south-1", "ap-south-2", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3",
+  "ap-southeast-1", "ap-southeast-2", "ap-southeast-3", "ap-southeast-4", "ap-southeast-5", "ap-southeast-6", "ap-southeast-7",
+];
+
+type Fields = Readonly<{ profile: RefObject<HTMLSelectElement | null>; region: RefObject<HTMLInputElement | null> }>;
+
+function Failure({ prefix, error, state, fields, relogin }: {
+  prefix: string; error: SsmFailure; state: SsmSelection; fields: Fields; relogin?: boolean;
+}) {
+  const [label, run] = relogin && reloginCause(error) ? ["다시 로그인", state.requestRelogin]
+    : error === "InvalidRegion" ? ["리전 입력", () => fields.region.current?.focus()]
+      : error === "CallerChanged" ? ["프로필 다시 선택", () => fields.profile.current?.focus()]
+        : ["다시 시도", state.retry];
+  return <>
+    <p role="alert">{prefix}: {failureText[error]}</p>
+    <button type="button" onClick={run}>{label}</button>
+  </>;
+}
+
+function RegionField({ state, input, regions }: { state: SsmSelection; input: Fields["region"]; regions: readonly string[] }) {
+  const { profile, region, regionInput, regionPending, editRegion, chooseRegion } = state;
+  const list = useId();
   const candidate = regionInput.trim();
   const valid = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(candidate);
   const canApply = !!profile && valid && candidate !== region;
   return <div>
-    <label>리전{" "}<input value={regionInput} disabled={!profile} spellCheck={false}
+    <label>리전{" "}<input ref={input} value={regionInput} disabled={!profile} spellCheck={false} list={list}
       onChange={(event) => editRegion(event.currentTarget.value)} onKeyDown={(event) => {
         if (event.key !== "Enter") return;
         event.preventDefault();
         if (canApply) chooseRegion(candidate);
       }} /></label>
+    <datalist id={list}>
+      {[...new Set([region, ...regions, ...knownRegions])].filter(Boolean).map((value) => <option key={value} value={value} />)}
+    </datalist>
     <button type="button" disabled={!canApply} onClick={() => chooseRegion(candidate)}>리전 적용</button>
     {regionPending && <div role="status">리전 변경 미적용</div>}
   </div>;
 }
 
-export function SsmSelectionView({ state }: { state: SsmSelection }) {
-  const { profiles, step, profile, regionPending, chooseProfile, chooseNode, requestRelogin } = state;
+const nodeName = (node: SsmOnlineNode) => node.name ?? node.instanceId;
+
+/** 이름순으로 두고, 검색어가 있으면 빠른 열기와 같은 점수로 다시 줄 세운다. 고른 노드는 검색어와 맞지 않아도 남긴다. */
+export function rankNodes(nodes: readonly SsmOnlineNode[], query: string, selectedId?: string | null) {
+  return nodes
+    .map((node) => ({ node, score: score([node.name, node.instanceId, node.ip, node.platform].filter(Boolean).join(" "), query) }))
+    .filter((result) => result.score > 0 || result.node.instanceId === selectedId)
+    .sort((a, b) => b.score - a.score || nodeName(a.node).localeCompare(nodeName(b.node))
+      || a.node.instanceId.localeCompare(b.node.instanceId))
+    .map((result) => result.node);
+}
+
+function NodeList({ state }: { state: SsmSelection }) {
+  const { step, regionPending, chooseNode } = state;
+  const [query, setQuery] = useState("");
+  const group = useId();
+  const nodes = step.kind === "nodes-ready" ? step.nodes : [];
+  const disabled = regionPending || nodes.length === 0;
+  const selectedId = step.kind === "nodes-ready" ? step.selectedId : null;
+  return <div>
+    <label>노드 검색{" "}<input type="search" value={query} disabled={disabled} spellCheck={false}
+      onChange={(event) => setQuery(event.currentTarget.value)} /></label>
+    <div role="radiogroup" aria-label="온라인 노드" className="ssm-node-list">
+      {rankNodes(nodes, query, selectedId).map((node) => (
+        <label key={node.instanceId}>
+          <input type="radio" name={group} value={node.instanceId} disabled={disabled}
+            checked={selectedId === node.instanceId} onChange={() => chooseNode(node.instanceId)} />
+          {node.name && <span>{node.name}</span>}
+          <span>{node.instanceId}</span>
+          {node.ip && <span>{node.ip}</span>}
+          {node.platform && <span>{node.platform}</span>}
+        </label>
+      ))}
+    </div>
+  </div>;
+}
+
+export function SsmSelectionView({ state, regions = [] }: { state: SsmSelection; regions?: readonly string[] }) {
+  const { profiles, step, profile, chooseProfile } = state;
+  const fields: Fields = { profile: useRef<HTMLSelectElement>(null), region: useRef<HTMLInputElement>(null) };
   return (
     <fieldset>
       <legend>AWS Systems Manager</legend>
       <div>
         <label>
           프로필{" "}
-          <select value={profile} disabled={profiles.kind !== "ready" || profiles.values.length === 0}
+          <select ref={fields.profile} value={profile} disabled={profiles.kind !== "ready" || profiles.values.length === 0}
             onChange={(event) => chooseProfile(event.currentTarget.value)}>
             <option value="">프로필 선택</option>
             {profiles.kind === "ready" && profiles.values.map((value) => <option key={value} value={value}>{value}</option>)}
@@ -41,33 +127,16 @@ export function SsmSelectionView({ state }: { state: SsmSelection }) {
       </div>
       {profiles.kind === "loading" && <p role="status">프로필 조회 중</p>}
       {profiles.kind === "ready" && profiles.values.length === 0 && <p role="status">AWS 프로필 없음</p>}
-      {profiles.kind === "error" && <p role="alert">프로필 조회: {failureText[profiles.error]}</p>}
-      <RegionField {...state} />
+      {profiles.kind === "error" && <Failure prefix="프로필 조회" error={profiles.error} state={state} fields={fields} />}
+      <RegionField state={state} input={fields.region} regions={regions} />
       {step.kind === "region-loading" && <p role="status">기본 리전 조회 중</p>}
       {step.kind === "region-required" && <p role="status">선택된 리전 없음</p>}
-      {step.kind === "region-error" && <p role="alert">기본 리전 조회: {failureText[step.error]}</p>}
-      <div>
-        <label>
-          온라인 노드{" "}
-          <select value={step.kind === "nodes-ready" ? step.selectedId ?? "" : ""}
-            disabled={regionPending || step.kind !== "nodes-ready" || step.nodes.length === 0}
-            onChange={(event) => chooseNode(event.currentTarget.value)}>
-            <option value="">노드 선택</option>
-            {step.kind === "nodes-ready" && step.nodes.map(({ instanceId, name }) => (
-              <option key={instanceId} value={instanceId}>{name ? `${name} (${instanceId})` : instanceId}</option>
-            ))}
-          </select>
-        </label>
-      </div>
+      {step.kind === "region-error" && <Failure prefix="기본 리전 조회" error={step.error} state={state} fields={fields} />}
+      <NodeList state={state} />
       {step.kind === "nodes-loading" && <p role="status">온라인 노드 조회 중</p>}
       {step.kind === "nodes-ready" && step.nodes.length === 0 && <p role="status">온라인 노드 없음</p>}
       {step.kind === "logging-in" && <p role="status">{profile}: AWS 재로그인 중</p>}
-      {step.kind === "nodes-error" && (
-        <>
-          <p role="alert">{profile}: {failureText[step.error]}</p>
-          {step.error === "SsoLoginRequired" && <button type="button" onClick={requestRelogin}>AWS 재로그인</button>}
-        </>
-      )}
+      {step.kind === "nodes-error" && <Failure prefix={profile} error={step.error} state={state} fields={fields} relogin />}
     </fieldset>
   );
 }

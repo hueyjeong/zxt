@@ -3,9 +3,10 @@ import type { ExpectedEntry, SavedConnections, SavedGroup } from "./connectionIp
 type Groups = SavedConnections["groups"];
 
 /** 최상위를 1단계로 센 그룹 중첩 최대 깊이다. Rust `MAX_GROUP_DEPTH`와 같다. */
-export const MAX_GROUP_DEPTH = 8;
+export const MAX_GROUP_DEPTH = 32;
 // select의 option은 일반 공백을 접으므로 NBSP로 들여 쓴다.
 const INDENT = " ".repeat(3);
+const MAX_INDENT_DEPTH = 8;
 
 /** 부모 ID별 하위 그룹이다. 없는 부모를 가리키는 그룹은 최상위(undefined)에 둔다. */
 export function groupChildren(groups: Groups) {
@@ -35,7 +36,7 @@ export function groupOptions(groups: Groups, exclude?: string) {
       if (seen.has(group.id) || group.id === exclude) continue;
       seen.add(group.id);
       const suffix = (names.get(group.displayName) ?? 0) > 1 ? ` ${group.id.slice(0, 8)}` : "";
-      options.push({ id: group.id, label: INDENT.repeat(depth) + group.displayName + suffix });
+      options.push({ id: group.id, label: INDENT.repeat(Math.min(depth, MAX_INDENT_DEPTH)) + (depth > MAX_INDENT_DEPTH ? `${depth + 1}단계 ` : "") + group.displayName + suffix });
       walk(group.id, depth + 1);
     }
   };

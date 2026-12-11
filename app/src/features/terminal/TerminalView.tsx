@@ -7,8 +7,10 @@ import { rightClick, type TerminalClipboard } from "./rightClick";
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type { ElevationRequest } from "../elevation/elevation";
 import { SsoLoginAction, ssoExpired, useSsoLogin, type SsoLoginIpc } from "../ssm/ssoLogin";
+import { useTerminalSettings, type TerminalSettings } from "../settings/settings";
 import { IconButton } from "../ui/controls";
-import { connectLocalTerminal, type LocalTerminal, type LocalTerminalIpc, type TerminalStatus } from "./session";
+import { connectLocalTerminal, tauriIpc, type LocalTerminal, type LocalTerminalIpc, type TerminalStatus } from "./session";
+import { watchAiRun } from "./aiRun";
 import "./terminal.css";
 
 export interface TerminalViewProps {
@@ -56,7 +58,12 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     },
   }), []);
   const refresh = useRef<((visible: boolean, ready: boolean, requested: boolean) => void) | null>(null);
+  const appearance = useTerminalSettings();
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
+  const applyAppearance = useRef<((next: TerminalSettings) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus>({ kind: "opening" });
+  const [aiRunning, setAiRunning] = useState(false);
   const statusListener = useRef(onStatus);
   useLayoutEffect(() => { statusListener.current = onStatus; }, [onStatus]);
   // 세대를 올리면 기존 세션을 닫고 같은 대상으로 새 세션을 연다.
@@ -79,9 +86,7 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     if (!element) return;
     const term = new Terminal({
       allowProposedApi: false,
-      fontFamily: '"Cascadia Mono", "D2Coding", "DejaVu Sans Mono", "Malgun Gothic", monospace',
-      fontSize: 14,
-      lineHeight: 1.15,
+      ...appearanceRef.current,
       // ui/tokens.css의 --bg-app·--text·--accent와 같은 색이다.
       theme: {
         background: "#0f1417", foreground: "#dbe4e0", cursor: "#5fd1a8", cursorAccent: "#0f1417",
@@ -136,6 +141,29 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     };
     element.addEventListener("contextmenu", onContextMenu, { capture: true });
     const subscription = term.onData((data) => session.current?.input(data, "terminal"));
+    // AI 명령은 Rust가 이 탭의 세션 ID로 입력한다. 여기서는 입력 지점 표지를 걸고 종료 표지를 보고한다.
+    const terminalIpc = ipc ?? tauriIpc;
+    let sessionId: string | undefined;
+    let aiRun: { readonly nonce: string; dispose(): void } | undefined;
+    const endAiRun = () => {
+      aiRun?.dispose();
+      aiRun = undefined;
+      setAiRunning(false);
+    };
+    const stopAiRuns = terminalIpc.aiRuns?.((event) => {
+      if (disposed || event.id !== sessionId) return;
+      if (!event.active) {
+        // 감시는 남겨 시간 초과 뒤 늦게 온 종료 표지도 보고한다. Rust는 그 보고로 미종료 상태를 푼다.
+        if (aiRun?.nonce === event.nonce) setAiRunning(false);
+        return;
+      }
+      endAiRun();
+      setAiRunning(true);
+      const watch = watchAiRun(term, event, (report) => {
+        void terminalIpc.aiReport?.(event.id, event.nonce, report).catch(() => {});
+      });
+      aiRun = { nonce: event.nonce, dispose: () => watch.dispose() };
+    });
     const layout = () => {
       if (!element.clientWidth || !element.clientHeight) return;
       fit.fit();
@@ -143,6 +171,7 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
       if (!session.current) {
         if (stopRequested.current) return;
         session.current = connectLocalTerminal(dimensions, (bytes, parsed) => term.write(bytes, parsed), (next, id) => {
+          if (id !== undefined) sessionId = id;
           setStatus(next);
           statusListener.current?.(next, id);
         }, ipc, targetId, remote, !!(remote || ssh), remoteEditor, elevation);
@@ -158,11 +187,22 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
       if (!visible || !ready) term.blur();
       else if (requested) term.focus();
     };
+    let applied = appearanceRef.current;
+    // 설정이 바뀌면 열린 세션을 유지한 채 글꼴을 바꾸고 행·열을 다시 맞춘다.
+    applyAppearance.current = (next) => {
+      if (next === applied) return;
+      applied = next;
+      Object.assign(term.options, next);
+      layout();
+    };
     return () => {
       unregister();
       refresh.current = null;
+      applyAppearance.current = null;
       observer.disconnect();
       subscription.dispose();
+      stopAiRuns?.();
+      endAiRun();
       if (remote) for (const type of inputEvents) element.removeEventListener(type, blockUserInput, true);
       disposed = true;
       window.removeEventListener("mousedown", onPress, true);
@@ -172,6 +212,8 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
       term.dispose();
     };
   }, [targetId, ipc, remote, ssh, remoteEditor, elevation, generation]);
+
+  useLayoutEffect(() => { applyAppearance.current?.(appearance); }, [appearance]);
 
   useLayoutEffect(() => {
     refresh.current?.(active, !closing && status.kind === "running", focusRequested);
@@ -183,8 +225,9 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
   return (
     <section className="terminal-view" aria-label={label} hidden={!active}>
       <div className="terminal-screen" ref={host} data-screen-source="" inert={closing || status.kind !== "running"} />
-      {(message || expired || (failed && reconnect)) && <div className="terminal-status">
+      {(message || aiRunning || expired || (failed && reconnect)) && <div className="terminal-status">
         {message && <span role="status">{message}</span>}
+        {aiRunning && <span role="status">AI 실행 중</span>}
         {expired ? <SsoLoginAction login={ssoLogin} />
           : failed && reconnect && <IconButton icon={RotateCcw} label="다시 연결" small onClick={reopen} />}
       </div>}

@@ -190,6 +190,11 @@ code.a01-card-command { font: 600 13px var(--font-mono); color: var(--text); }
 .a01-card[data-kind="command"] .a01-tag { align-items: flex-start; height: auto; min-height: 20px; padding-block: 2px; }
 .a01-card[data-kind="command"] .a01-tag svg { margin-block-start: 2px; }
 .a01-card[data-kind="command"] .a01-tag > span { white-space: normal; overflow-wrap: anywhere; }
+.a01-command-explanation { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.a01-command-steps { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.a01-command-steps > li { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.a01-step-op { flex: none; color: var(--text-muted); font-size: 11.5px; }
+.a01-command-steps > li[data-risk="danger"] > code { color: var(--danger); }
 .a01-card-text { color: var(--text); overflow-wrap: anywhere; }
 .a01-card-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-block-start: 2px; }
 

@@ -10,7 +10,7 @@ import { EditorTab, type EditorTabActions } from "./EditorTab";
 import { localEditorTransport } from "./localEditorIpc";
 import { createFileModel } from "./monaco";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: () => false }));
 
 function file(id: string): ApprovedEditorFile {
   return { handle: id as EditorFileHandle, label: "한글.txt", text: "\uFEFF처음\r\n" };

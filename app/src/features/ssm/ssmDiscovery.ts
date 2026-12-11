@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { SsmDiscovery, SsmOnlineNode, SsmResult, SsmScope } from "./ssm";
+import { reloginCause, ssmFailures, type SsmDiscovery, type SsmFailure, type SsmOnlineNode, type SsmResult, type SsmScope } from "./ssm";
 
 const documentEvent = "zxt:ssm-document";
 
@@ -21,14 +21,12 @@ type ExpiredLookup = { document: string; requestId: string; detach: () => void }
 
 const unknown = { ok: false, error: "Unknown" } as const;
 
-function failure(error: unknown, allowsRelogin: boolean): SsmResult<never> {
+function failure(error: unknown): SsmResult<never> {
   const code = error && typeof error === "object" && "code" in error ? error.code : null;
-  if (code === "AccessDenied" || code === "PluginMissing" || code === "InvalidConfiguration" ||
-    (allowsRelogin && code === "SsoLoginRequired")) {
-    return { ok: false, error: code };
-  }
-  return unknown;
+  return ssmFailures.includes(code as SsmFailure) ? { ok: false, error: code as SsmFailure } : unknown;
 }
+
+const optionalText = (node: object, key: string) => !(key in node) || typeof (node as Record<string, unknown>)[key] === "string";
 
 function waitForDocument(signal: AbortSignal): Promise<string | undefined> {
   if (signal.aborted || typeof window === "undefined") return Promise.resolve(undefined);
@@ -80,8 +78,8 @@ export function createSsmDiscovery(): SsmDiscovery {
         const value = await send(document, { action: "run", requestId, operation });
         return !signal.aborted && isValue(value) ? { ok: true, value } : unknown;
       } catch (error) {
-        const result = failure(error, scope !== undefined && !signal.aborted);
-        if (scope && !result.ok && result.error === "SsoLoginRequired") {
+        const result = failure(error);
+        if (scope && !signal.aborted && !result.ok && reloginCause(result.error)) {
           const detachCancel = detach;
           const forget = () => {
             if (expired.get(scope)?.requestId === requestId) expired.delete(scope);
@@ -98,7 +96,7 @@ export function createSsmDiscovery(): SsmDiscovery {
         return signal.aborted ? unknown : result;
       }
     } catch (error) {
-      return signal.aborted ? unknown : failure(error, false);
+      return signal.aborted ? unknown : failure(error);
     } finally {
       detach?.();
     }
@@ -112,10 +110,10 @@ export function createSsmDiscovery(): SsmDiscovery {
     listOnlineNodes: (scope, signal) => run({ kind: "listOnlineNodes", profile: scope.profile, region: scope.region }, signal,
       (value): value is SsmOnlineNode[] => Array.isArray(value) && value.every((node: unknown) =>
         !!node && typeof node === "object" && "instanceId" in node && typeof node.instanceId === "string"
-        && node.instanceId.length > 0 && (!("name" in node) || typeof node.name === "string")), scope),
+        && node.instanceId.length > 0 && ["name", "ip", "platform"].every((key) => optionalText(node, key))), scope),
     async relogin(scope, cause, signal) {
       const lookup = expired.get(scope);
-      if (cause !== "SsoLoginRequired" || !lookup || signal.aborted) return unknown;
+      if (!reloginCause(cause) || !lookup || signal.aborted) return unknown;
       expired.delete(scope);
       lookup.detach();
       const { document, requestId } = lookup;
@@ -124,7 +122,7 @@ export function createSsmDiscovery(): SsmDiscovery {
         const value = await send(document, { action: "relogin", requestId });
         return !signal.aborted && value === null ? { ok: true, value: undefined } : unknown;
       } catch (error) {
-        return signal.aborted ? unknown : failure(error, false);
+        return signal.aborted ? unknown : failure(error);
       } finally {
         detach();
       }

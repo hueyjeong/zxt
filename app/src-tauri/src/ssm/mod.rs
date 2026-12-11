@@ -301,6 +301,88 @@ impl AwsCli {
     fn nodes_command(&self, scope: &Scope) -> CommandSpec {
         scope.command(&self.0, "ssm", "describe-instance-information", &[])
     }
+
+    /// `--instance-ids`와 달리 필터는 종료돼 없어진 ID가 섞여도 묶음 전체를 거부하지 않는다.
+    fn instances_command(&self, scope: &Scope, ids: &[String]) -> CommandSpec {
+        let filter = format!("Name=instance-id,Values={}", ids.join(","));
+        scope.command(&self.0, "ec2", "describe-instances", &["--filters", &filter])
+    }
+
+    /// EC2 노드 이름을 Name 태그로 바꾼다. 태그 조회가 실패하면 SSM 응답의 호스트 이름을 그대로 둔다.
+    pub async fn apply_name_tags(&self, nodes: &mut [OnlineNode], cancel: &CancellationToken) -> Result<(), CliError> {
+        self.apply_name_tags_with(nodes, |spec| async move { spec.capture_with_timeout(cancel, TAG_LOOKUP_TIMEOUT).await })
+            .await
+    }
+
+    async fn apply_name_tags_with<F>(
+        &self,
+        nodes: &mut [OnlineNode],
+        mut capture: impl FnMut(CommandSpec) -> F + Send,
+    ) -> Result<(), CliError>
+    where
+        F: Future<Output = Result<Captured, CliError>> + Send,
+    {
+        let ids: Vec<String> = nodes.iter().map(|node| node.instance_id.clone()).filter(|id| id.starts_with("i-")).collect();
+        for chunk in ids.chunks(TAG_LOOKUP_BATCH) {
+            let spec = self.instances_command(&nodes[0].scope, chunk).with_credentials(&nodes[0].scope, &nodes[0].credentials);
+            match capture(spec).await {
+                Err(CliError::Cancelled) => return Err(CliError::Cancelled),
+                result => {
+                    if let Err(error) = merge_name_tags(nodes, result) {
+                        // 오류 분류만 남긴다. CLI 원문과 자격 정보는 남기지 않는다.
+                        eprintln!("SSM 이름 태그 조회 실패, 호스트 이름 사용: {error:?}");
+                        // 한 묶음이 실패하면 남은 묶음도 같은 이유로 한도까지 기다리므로 그만둔다.
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+const TAG_LOOKUP_BATCH: usize = 100;
+/// EC2 엔드포인트가 막힌 망에서 이미 받은 노드 목록을 오래 붙잡지 않도록 일반 조회 한도보다 짧게 둔다.
+const TAG_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Reservations {
+    reservations: Vec<Reservation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Reservation {
+    instances: Vec<Ec2Instance>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Ec2Instance {
+    instance_id: String,
+    #[serde(default)]
+    tags: Vec<Tag>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Tag {
+    key: String,
+    value: String,
+}
+
+fn merge_name_tags(nodes: &mut [OnlineNode], result: Result<Captured, CliError>) -> Result<(), CliError> {
+    let response = decode::<Reservations>(&result?.success()?)?;
+    for instance in response.reservations.into_iter().flat_map(|reservation| reservation.instances) {
+        let Some(name) = instance.tags.into_iter().find(|tag| tag.key == "Name").map(|tag| tag.value).filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        if let Some(node) = nodes.iter_mut().find(|node| node.instance_id == instance.instance_id) {
+            node.name = Some(name);
+        }
+    }
+    Ok(())
 }
 
 fn filter_profiles(profiles: &Profiles, output: &[u8], login: bool) -> Result<Vec<String>, CliError> {
@@ -388,6 +470,9 @@ fn parse_region(captured: Captured) -> Result<Option<String>, CliError> {
 pub struct OnlineNode {
     scope: Scope,
     instance_id: String,
+    name: Option<String>,
+    ip: Option<String>,
+    platform: Option<String>,
     owner: Arc<str>,
     role: Option<Arc<AssumedRole>>,
     credentials: Arc<Credentials>,
@@ -397,6 +482,18 @@ pub struct OnlineNode {
 impl OnlineNode {
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn ip(&self) -> Option<&str> {
+        self.ip.as_deref()
+    }
+
+    pub fn platform(&self) -> Option<&str> {
+        self.platform.as_deref()
     }
 }
 
@@ -412,6 +509,12 @@ struct InstanceInformation {
 struct InstanceRecord {
     instance_id: String,
     ping_status: PingStatus,
+    computer_name: Option<String>,
+    #[serde(rename = "IPAddress")]
+    ip_address: Option<String>,
+    platform_name: Option<String>,
+    /// 하이브리드 활성화(`mi-`) 노드에만 있는 이름이다.
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -440,8 +543,13 @@ impl AwsCli {
                 return Err(CliError::InvalidResponse);
             }
             if matches!(node.ping_status, PingStatus::Online) {
+                let present = |value: Option<String>| value.filter(|value| !value.is_empty());
+                let ssm_name = present(node.name).filter(|_| node.instance_id.starts_with("mi-"));
                 nodes.push(OnlineNode {
                     scope: scope.clone(),
+                    name: ssm_name.or(present(node.computer_name)),
+                    ip: present(node.ip_address),
+                    platform: present(node.platform_name),
                     instance_id: node.instance_id,
                     owner: owner.clone(),
                     role: role.clone(),

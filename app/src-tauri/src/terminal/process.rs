@@ -47,6 +47,11 @@ struct Flow {
     acked: u64,
     ack_deadline: Option<std::time::Instant>,
     write_deadline: Option<Instant>,
+    // 마지막 Enter·Ctrl-C·Ctrl-U 이후 사용자 입력이 있다. AI 입력은 이 값과 시각을 바꾸지 않는다.
+    typed: bool,
+    typed_at: Option<Instant>,
+    // 종료를 확인하지 못한 AI 명령의 nonce다. 사용자 CR·Ctrl-C나 같은 nonce의 늦은 표지까지 다음 AI 입력을 막는다.
+    ai_unfinished: Option<String>,
 }
 
 struct SftpOwner {
@@ -131,6 +136,9 @@ pub(crate) struct Session {
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     flow: Mutex<Flow>,
     wake: Condvar,
+    pub(super) ai_run: Mutex<Option<super::ai_run::Pending>>,
+    // 사용자 입력과 AI 입력의 "마지막 확인 + 쓰기"를 한 순서로 묶는다.
+    input_gate: Mutex<()>,
 }
 
 struct OwnedSsh {
@@ -167,6 +175,8 @@ impl Session {
             writer: Mutex::new(None),
             flow: Mutex::new(Flow::default()),
             wake: Condvar::new(),
+            ai_run: Mutex::new(None),
+            input_gate: Mutex::new(()),
         }
     }
 
@@ -1042,7 +1052,62 @@ impl Session {
 
     pub(super) fn input(&self, bytes: &[u8]) -> Result<(), String> {
         if self.control { return Err(CLOSED.into()); }
+        let _gate = self.input_gate.lock().unwrap();
+        if let Some(typed) = typing(bytes) {
+            let mut flow = self.flow.lock().unwrap();
+            flow.typed = typed;
+            flow.typed_at = Some(Instant::now());
+            if !typed { flow.ai_unfinished = None; }
+        }
         self.write_input(bytes, None)
+    }
+
+    pub(super) fn live(&self) -> Result<(), String> {
+        self.flow.lock().unwrap().live()
+    }
+
+    /// AI 명령 입력이다. 사용자 입력 플래그와 시각을 바꾸지 않는다.
+    pub(super) fn ai_input(&self, bytes: &[u8]) -> Result<(), String> {
+        if self.control { return Err(CLOSED.into()); }
+        self.write_input(bytes, None)
+    }
+
+    /// 입력 중인 줄과 미종료 AI 명령이 없고 마지막 사용자 입력 뒤 `settle`이 지나면 `before_write` 뒤 AI 입력을 쓴다.
+    /// 대기는 잠금 밖에서 하고, 마지막 확인과 쓰기만 사용자 입력과 같은 잠금 안에서 한다. `limit` 안에 조용해지지 않으면 실패한다.
+    pub(super) fn ai_input_when_idle(&self, bytes: &[u8], settle: Duration, limit: Duration, before_write: impl FnOnce()) -> Result<(), String> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let quiet = {
+                let _gate = self.input_gate.lock().unwrap();
+                let quiet = {
+                    let flow = self.flow.lock().unwrap();
+                    flow.live()?;
+                    if flow.ai_unfinished.is_some() { return Err(AI_UNFINISHED.into()); }
+                    if flow.typed { return Err(TYPED_LINE.into()); }
+                    flow.typed_at.map(|at| at + settle).filter(|quiet| *quiet > Instant::now())
+                };
+                let Some(quiet) = quiet else {
+                    before_write();
+                    return self.ai_input(bytes);
+                };
+                quiet
+            };
+            let now = Instant::now();
+            if now >= deadline { return Err(TYPING.into()); }
+            drop(self.wake.wait_timeout(self.flow.lock().unwrap(), quiet.min(deadline) - now).unwrap());
+        }
+    }
+
+    pub(super) fn set_ai_unfinished(&self, nonce: &str) {
+        self.flow.lock().unwrap().ai_unfinished = Some(nonce.into());
+    }
+
+    /// 미종료로 남긴 AI 명령의 늦은 종료 표지면 미종료 상태를 지운다.
+    pub(super) fn finish_ai_unfinished(&self, nonce: &str) -> bool {
+        let mut flow = self.flow.lock().unwrap();
+        let matched = flow.ai_unfinished.as_deref() == Some(nonce);
+        if matched { flow.ai_unfinished = None; }
+        matched
     }
 
     fn write_input(&self, mut bytes: &[u8], control: Option<&ControlBinding>) -> Result<(), String> {
@@ -1115,6 +1180,82 @@ impl Session {
 
     pub(crate) fn wait_finished(&self) {
         drop(self.wake.wait_while(self.flow.lock().unwrap(), |flow| !flow.finished).unwrap());
+    }
+}
+
+pub(super) const TYPED_LINE: &str = "터미널에 입력 중인 줄이 있음";
+pub(super) const TYPING: &str = "터미널 입력 중";
+pub(super) const AI_UNFINISHED: &str = "이전 AI 명령의 종료를 확인하지 못함";
+
+/// 사용자 입력이 미입력 줄 플래그를 켜면 `Some(true)`, 끄면 `Some(false)`, 상관없으면 `None`이다.
+/// CR과 Ctrl-C만 끈다. 단말 응답(DSR·DA 응답, 포커스·마우스 보고, OSC·DCS 응답)은 무시하고, 그 밖의 키 입력은 모두 켠다.
+/// Ctrl-U는 셸마다 동작이 달라(PSReadLine 기본은 묶이지 않음, bash는 커서 왼쪽만 지움) 줄 비움으로 보지 않는다.
+pub(super) fn typing(mut bytes: &[u8]) -> Option<bool> {
+    let mut typed = None;
+    let mut paste = false;
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = rest;
+        match byte {
+            0x1b => {
+                let (key, rest) = escape(bytes);
+                bytes = rest;
+                match key {
+                    Escape::Key => typed = Some(true),
+                    Escape::Paste(start) => { paste = start; typed = Some(true); }
+                    Escape::Reply => {}
+                }
+            }
+            // 괄호 붙여 넣기 안의 CR은 셸이 실행하지 않고 줄에 넣는다.
+            _ if paste => typed = Some(true),
+            b'\r' | 0x03 => typed = Some(false),
+            _ => typed = Some(true),
+        }
+    }
+    typed
+}
+
+enum Escape { Key, Paste(bool), Reply }
+
+/// ESC 뒤의 열 하나를 읽고 나머지를 돌려준다.
+fn escape(bytes: &[u8]) -> (Escape, &[u8]) {
+    let Some((&kind, rest)) = bytes.split_first() else { return (Escape::Key, bytes) };
+    match kind {
+        b'[' => {
+            let Some(end) = rest.iter().position(|byte| (0x40..=0x7e).contains(byte)) else { return (Escape::Key, rest) };
+            let (params, final_byte, rest) = (&rest[..end], rest[end], &rest[end + 1..]);
+            let reply = match final_byte {
+                // CPR·DECXCPR(`ESC[12;40R`), DSR(`ESC[0n`), DA1·DA2(`ESC[?1;2c`, `ESC[>0;276;0c`), 창 보고(`ESC[8;24;80t`)
+                b'R' => params.contains(&b';'),
+                b'n' | b'c' | b't' => true,
+                // DECRPM(`ESC[?2004;1$y`)
+                b'y' => params.ends_with(b"$"),
+                // 포커스 보고
+                b'I' | b'O' => params.is_empty(),
+                // SGR 마우스 보고
+                b'M' | b'm' if params.starts_with(b"<") => true,
+                // X10 마우스 보고는 최종 바이트 뒤에 좌표 바이트 3개가 온다.
+                b'M' if params.is_empty() => return (Escape::Reply, rest.get(3..).unwrap_or_default()),
+                b'~' if params == b"200" => return (Escape::Paste(true), rest),
+                b'~' if params == b"201" => return (Escape::Paste(false), rest),
+                _ => false,
+            };
+            (if reply { Escape::Reply } else { Escape::Key }, rest)
+        }
+        // OSC·DCS·APC·PM·SOS 응답은 BEL 또는 ST(ESC \)에서 끝난다. 끝이 없으면 Alt-키다.
+        b']' | b'P' | b'_' | b'^' | b'X' => {
+            let end = rest.iter().enumerate().find_map(|(index, byte)| match byte {
+                0x07 => Some(index + 1),
+                0x1b if rest.get(index + 1) == Some(&b'\\') => Some(index + 2),
+                _ => None,
+            });
+            match end {
+                Some(end) => (Escape::Reply, &rest[end..]),
+                None => (Escape::Key, rest),
+            }
+        }
+        // SS3 키(`ESC O A` 등)와 Alt-키
+        b'O' => (Escape::Key, rest.get(1..).unwrap_or_default()),
+        _ => (Escape::Key, rest),
     }
 }
 
@@ -1213,6 +1354,17 @@ impl super::Sessions {
             role,
         };
         LiveSsmFixture { sessions: self, id, identity }
+    }
+
+    /// 출력 없이 입력 바이트만 기록하는 열린 탭 세션이다.
+    pub(crate) fn insert_writer_fixture(&self, owner: &str, writer: impl Write + Send + 'static) -> String {
+        let mut session = Session::new(owner, false);
+        session.document = Some(self.document(owner));
+        *session.writer.get_mut().unwrap() = Some(Box::new(writer));
+        *session.flow.get_mut().unwrap() = Flow { started: true, finished: true, ..Flow::default() };
+        let id = self.next_id();
+        self.registry.lock().unwrap().sessions.insert(id.clone(), Arc::new(session));
+        id
     }
 }
 

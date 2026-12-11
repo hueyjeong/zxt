@@ -384,21 +384,21 @@ it("세션 행 메뉴의 편집…과 삭제는 세션 ID를 넘기고 내 PC에
   }
 });
 
-it("이미 8단계인 그룹의 그룹 추가는 비활성이고 빈 곳 메뉴를 Escape로 닫으면 트리의 현재 행으로 포커스를 돌린다", () => {
+it("이미 32단계인 그룹의 그룹 추가는 비활성이고 빈 곳 메뉴를 Escape로 닫으면 트리의 현재 행으로 포커스를 돌린다", () => {
   const deep: SavedConnections = {
     version: 2, targets: [],
-    groups: Array.from({ length: 8 }, (_, index) => ({
+    groups: Array.from({ length: 32 }, (_, index) => ({
       revision: 1, profile: { id: `l${index + 1}`, displayName: `단계 ${index + 1}`, ...(index ? { parentId: `l${index}` } : {}) },
     })),
   };
   const view = renderTree({ profiles: deep });
   try {
     const addGroup = () => [...view.host.querySelectorAll<HTMLButtonElement>("button[role=menuitem]")].find(item => item.textContent === "그룹 추가…")!;
-    view.contextMenu(view.row("단계 7"));
+    view.contextMenu(view.row("단계 31"));
     expect(addGroup().disabled).toBe(false);
     view.press(view.menu()!, "Escape");
-    view.contextMenu(view.row("단계 8"));
-    expect(view.row("단계 8").getAttribute("aria-level")).toBe("8");
+    view.contextMenu(view.row("단계 32"));
+    expect(view.row("단계 32").getAttribute("aria-level")).toBe("32");
     expect(addGroup().disabled).toBe(true);
     expect(view.menuItems()).toEqual(["세션 추가…", "그룹 추가…", "편집…", "삭제"]);
     view.press(view.menu()!, "Escape");
@@ -408,7 +408,7 @@ it("이미 8단계인 그룹의 그룹 추가는 비활성이고 빈 곳 메뉴�
     view.contextMenu(view.tree);
     view.press(view.menu()!, "Escape");
     expect(view.menu()).toBeNull();
-    expect(document.activeElement).toBe(view.row("단계 8"));
+    expect(document.activeElement).toBe(view.row("단계 32"));
   } finally {
     view.unmount();
   }

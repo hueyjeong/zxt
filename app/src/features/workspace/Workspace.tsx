@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent, type SyntheticEvent } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowLeftRight, ChevronsDownUp, Columns2, Database, FileText, FolderTree, Maximize2, Monitor, MonitorSmartphone, PanelLeft, PanelRight, Plus, RefreshCw, Search, Server, SquareTerminal } from "lucide-react";
+import { ArrowLeftRight, ChevronsDownUp, Columns2, Database, FileText, FolderTree, Maximize2, Monitor, MonitorSmartphone, PanelLeft, PanelRight, Plus, RefreshCw, Search, Server, Settings, SquareTerminal } from "lucide-react";
 import { LocalAiPanel } from "../ai/LocalAiPanel";
 import { captureScreen } from "../ai/screen";
 import { createLocalConnectionIpc, type SavedConnections } from "../connections/connectionIpc";
@@ -20,6 +20,7 @@ import { closeLocalFile, localEditorError, localEditorTransport, openLocalFile }
 import { subscribeRemoteNanoOpen, type RemoteNanoFile } from "../editor/nanoOpen";
 import { RdpTab, type RdpTabActions } from "../rdp/RdpTab";
 import { DesktopRouteError, openDesktopProfile, type DesktopPreset, type DesktopProfile } from "../remoteDesktop/desktopProfile";
+import { SettingsDialog } from "../settings/SettingsDialog";
 import { SftpPanel, type SftpPanelActions } from "../sftp/SftpPanel";
 import { sftpError } from "../sftp/sftpIpc";
 import type { SsmTarget } from "../ssm/ssm";
@@ -144,6 +145,7 @@ export function Workspace() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [aiOpen, setAiOpen] = useState(true);
   const [quickOpen, setQuickOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [desktopOpening, setDesktopOpening] = useState<{ id: string; label: string; controller: AbortController }>();
   // Windows Terminal과 같은 Ctrl+Shift+P로 빠른 열기를 연다. 셸이 쓰는 Ctrl+K·Ctrl+P는 가로채지 않는다.
   useEffect(() => {
@@ -961,6 +963,7 @@ export function Workspace() {
     }]),
     { id: "command:sidebar", section: "명령", label: sidebarOpen ? "사이드바 숨기기" : "사이드바 보이기", icon: <PanelLeft className="proto-icon" aria-hidden="true" />, run: () => setSidebarOpen(!sidebarOpen) },
     { id: "command:ai", section: "명령", label: aiOpen ? "AI 패널 숨기기" : "AI 패널 보이기", icon: <PanelRight className="proto-icon" aria-hidden="true" />, run: () => setAiOpen(!aiOpen) },
+    { id: "command:settings", section: "명령", label: "설정", icon: <Settings className="proto-icon" aria-hidden="true" />, run: () => setSettingsOpen(true) },
     { id: "command:focus", section: "명령", label: focused ? "기본 보기" : "집중 보기", icon: <Maximize2 className="proto-icon" aria-hidden="true" />, run: () => setFocused(!focused) },
     ...(layout.groups.length > 1 ? [{ id: "command:merge", section: "명령", label: "모든 그룹 합치기", icon: <Columns2 className="proto-icon" aria-hidden="true" />, run: () => updateLayout(L.mergeGroups) }] : []),
   ];
@@ -972,7 +975,7 @@ export function Workspace() {
       onFocusCapture={(event) => { if (!event.target.closest(".terminal-screen, .monaco-editor")) setFocusTab(null); }}>
       <TitleBar focused={focused} sidebar={sidebarOpen} aiPanel={aiOpen} newTabItems={newTabItems}
         onNewTerminal={() => openTab()} onToggle={() => setFocused(!focused)}
-        onToggleSidebar={() => setSidebarOpen(!sidebarOpen)} onToggleAi={() => setAiOpen(!aiOpen)} onWindowError={setWindowError}>
+        onToggleSidebar={() => setSidebarOpen(!sidebarOpen)} onToggleAi={() => setAiOpen(!aiOpen)} onSettings={() => setSettingsOpen(true)} onWindowError={setWindowError}>
         <button type="button" className="workspace-search" aria-label="빠른 열기" title="빠른 열기 (Ctrl+Shift+P)"
           onMouseDown={event => { if (document.activeElement?.closest(".terminal-screen")) event.preventDefault(); }}
           onClick={() => setQuickOpen(true)}>
@@ -980,6 +983,7 @@ export function Workspace() {
         </button>
       </TitleBar>
       {quickOpen && <QuickOpen items={quickItems} onClose={() => setQuickOpen(false)} />}
+      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       <div className="workspace-body" ref={body}>
         <nav className="workspace-rail" aria-label="사이드바 보기" hidden={focused}>
           <IconButton icon={Server} label="연결" aria-pressed={sidebarOpen && sideView === "connections"} onClick={() => toggleSide("connections")} />

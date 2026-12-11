@@ -4,6 +4,7 @@ import type { ApprovedEditorFile, ConfirmEditorDiscard, EditorFileHandle, Editor
 import { connectEditor, type EditorCloseState, type EditorConnection, type EditorState } from "./editor";
 import { createFileModel, defineEditorTheme, editor, EDITOR_THEME } from "./monaco";
 import { FileCode2, GitCompare, RotateCcw, Save, X } from "lucide-react";
+import { useTerminalSettings } from "../settings/settings";
 import { IconButton } from "../ui/controls";
 import "./editor.css";
 
@@ -47,8 +48,6 @@ function statusText({ busy, dirty, status }: EditorState) {
 const options = {
   automaticLayout: true,
   minimap: { enabled: false },
-  fontFamily: '"Cascadia Mono", "DejaVu Sans Mono", monospace',
-  fontSize: 14,
   scrollBeyondLastLine: false,
   theme: EDITOR_THEME,
 };
@@ -68,6 +67,8 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
   const [state, setState] = useState<EditorState>({ dirty: false, saving: false, busy: null, status: { kind: "ready" }, comparison: undefined, needsReload: false });
   const comparison = state.comparison;
   const showingDiff = comparison != null;
+  // 글꼴과 크기는 터미널 설정을 따른다.
+  const { fontFamily, fontSize } = useTerminalSettings();
 
   useImperativeHandle(ref, () => ({
     setActive(value) { connection.current?.setActive(value); },
@@ -79,7 +80,7 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
     if (!host.current) return;
     const model = createFileModel(binding.file);
     defineEditorTheme();
-    const view = editor.create(host.current, { ...options, model, ariaLabel: binding.file.label });
+    const view = editor.create(host.current, { ...options, fontFamily, fontSize, model, ariaLabel: binding.file.label });
     const unregister = registerScreen(host.current, () => editorLines(view, binding.file.label));
     const buffer = connectEditor(binding.file, model, binding.transport, setState, false);
     mono.current = view;
@@ -104,7 +105,7 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
     if (comparison == null || !diffHost.current || !modified) return;
     const original = editor.createModel(comparison, "plaintext");
     const view = editor.createDiffEditor(diffHost.current, {
-      ...options, originalEditable: false, readOnly: true,
+      ...options, fontFamily, fontSize, originalEditable: false, readOnly: true,
       renderSideBySide: true, useInlineViewWhenSpaceIsLimited: false, enableSplitViewResizing: false,
       originalAriaLabel: "현재 원본", modifiedAriaLabel: "내 편집본",
     });
@@ -121,6 +122,11 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
       original.dispose();
     };
   }, [comparison]);
+
+  useLayoutEffect(() => {
+    mono.current?.updateOptions({ fontFamily, fontSize });
+    diff.current?.updateOptions({ fontFamily, fontSize });
+  }, [fontFamily, fontSize]);
 
   useLayoutEffect(() => {
     connection.current?.setActive(active);

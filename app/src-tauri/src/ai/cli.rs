@@ -467,7 +467,7 @@ pub fn run() -> std::process::ExitCode {
         }
         let output = match parse(command.to_str().ok_or(Error::Usage)?, io::stdin().lock())? {
             Command::Register(draft) => {
-                let directory = dirs::config_dir().ok_or(Error::StoreUnavailable)?.join(env!("ZXT_APP_IDENTIFIER"));
+                let directory = crate::home::app_config_dir().ok_or(Error::StoreUnavailable)?;
                 register(&directory, draft)?
             }
             Command::Request(request) => {

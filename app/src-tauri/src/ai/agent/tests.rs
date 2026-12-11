@@ -134,6 +134,31 @@ fn manual_mode_runs_nothing_before_the_card_decision_and_rejection_runs_nothing(
 }
 
 #[test]
+fn command_cards_carry_title_explanation_steps_and_risk() {
+    let parts = [
+        call("run_command", "a", json!({"targetId": "web", "command": "df -h && rm -rf /tmp/x | wc -l; uptime", "title": " 디스크 정리 ", "explanation": "여유 공간을 확인한다"})),
+        call("run_command", "b", command("web", "echo 'a; b' && ls")),
+        call("run_command", "c", json!({"targetId": "web", "command": "echo $(id)", "title": "가".repeat(41)})),
+        call("run_command", "d", command("ssm", "ls")),
+    ];
+    let (_, events) = results(&Fake::default(), &parts, None, 128_000);
+    let cards: Vec<Value> = events.iter().filter(|e| matches!(e, Event::Command { status: "pending" | "skipped", .. })).map(|e| serde_json::to_value(e).unwrap()).collect();
+    assert_eq!((&cards[0]["title"], &cards[0]["explanation"], &cards[0]["risk"]), (&json!("디스크 정리"), &json!("여유 공간을 확인한다"), &json!("danger")));
+    assert_eq!(cards[0]["steps"], json!([{"op": null, "text": "df -h", "risk": "normal"}, {"op": "and", "text": "rm -rf /tmp/x", "risk": "danger"},
+        {"op": "pipe", "text": "wc -l", "risk": "normal"}, {"op": "then", "text": "uptime", "risk": "normal"}]));
+    // 제목이 없으면 첫 단계 원문이 제목이다.
+    assert_eq!((&cards[1]["title"], &cards[1]["explanation"], &cards[1]["risk"]), (&json!("echo 'a; b'"), &Value::Null, &json!("normal")));
+    assert_eq!(cards[1]["steps"].as_array().unwrap().len(), 2);
+    // 40자를 넘는 제목은 자르고, 분해 불가면 단계가 없고 위험이다.
+    assert_eq!((&cards[2]["title"], &cards[2]["steps"], &cards[2]["risk"]), (&json!("가".repeat(40)), &Value::Null, &json!("danger")));
+    assert_eq!(cards[0]["shellKnown"], true);
+    // 셸을 모르는 대상은 POSIX 추정 판정을 그대로 쓴다.
+    assert_eq!((&cards[3]["shellKnown"], &cards[3]["risk"], &cards[3]["steps"][0]["risk"]), (&json!(false), &json!("normal"), &json!("normal")));
+    let schema = tools::definitions(false).into_iter().find(|t| t.name == "run_command").unwrap().parameters;
+    assert_eq!(schema["required"], json!(["targetId", "command", "title", "explanation"]));
+}
+
+#[test]
 fn auto_run_skips_the_decision_and_a_failure_stops_the_rest() {
     let parts = [call("run_command", "a", command("local", "fail first")), call("run_command", "b", command("local", "echo b")),
         call("read_screen", "c", json!({}))];

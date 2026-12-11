@@ -1264,6 +1264,13 @@ describe("C01 저장된 로컬 연결", () => {
 
 describe("C02 SSM 연결", () => {
   async function select(label: string, value: string) {
+    if (label === "온라인 노드") {
+      const radio = find("dialog").querySelector<HTMLInputElement>(`[role="radiogroup"] input[value="${value}"]`);
+      if (!radio) throw new Error(label);
+      expect(radio.disabled).toBe(false);
+      await act(async () => radio.click());
+      return radio;
+    }
     const control = [...find("dialog").querySelectorAll("label")]
       .find((item) => item.firstChild?.textContent?.trim() === label)?.querySelector("select");
     if (!control) throw new Error(label);
@@ -1342,7 +1349,8 @@ describe("C02 SSM 연결", () => {
       target: { id: expect.any(String), displayName: "관리 노드", defaultMethod: "ssm", ssm: node },
     });
     expect(find("dialog .editor-status [role=alert]").textContent).toBe("SSM 연결 시험을 사용할 수 없습니다");
-    expect([...find("dialog .editor-method").querySelectorAll("select")].map((control) => control.value)).toEqual([node.profile, node.instanceId]);
+    expect([...find("dialog .editor-method").querySelectorAll("select")].map((control) => control.value)).toEqual([node.profile]);
+    expect(find<HTMLInputElement>('dialog [role="radiogroup"] input:checked').value).toBe(node.instanceId);
     expect(find<HTMLInputElement>("dialog .editor-method input").value).toBe(node.region);
     // 시험이 실패해도 입력 검증 저장은 켜진다.
     expect(button("저장")?.disabled).toBe(false);

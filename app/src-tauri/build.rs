@@ -10,7 +10,7 @@ fn main() {
 
     let app = tauri_build::AppManifest::new().commands(&[
         "terminal_open", "terminal_start", "terminal_input", "terminal_resize", "terminal_ack",
-        "terminal_close", "elevation_open", "elevation_open_remote", "workspace_window",
+        "terminal_close", "terminal_ai_report", "elevation_open", "elevation_open_remote", "workspace_window",
         "connection_test_start", "connection_test_wait", "connection_test_cancel", "connection_save",
         "connection_capabilities", "connection_password_state", "connection_password_set", "connection_password_delete",
         "connection_ssh_test_attach",
@@ -50,6 +50,7 @@ fn main() {
         "ai_session_selection", "ai_session_select", "ai_session_confirm", "ai_session_clear",
         "ai_settings_load", "ai_provider_save", "ai_provider_delete", "ai_provider_key_set", "ai_provider_models",
         "ai_model_save", "ai_model_select",
+        "settings_get", "settings_update",
     ]);
     let mut attributes = tauri_build::Attributes::new().app_manifest(app);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

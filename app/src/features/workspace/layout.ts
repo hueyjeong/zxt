@@ -41,7 +41,10 @@ function withoutTab(group: Group, tab: number): Group {
 /** 빈 그룹을 없애고 포커스를 이웃 그룹으로 옮긴다. 마지막 그룹은 빈 채로 남긴다. */
 function prune(layout: Layout): Layout {
   const index = layout.groups.findIndex(group => group.id === layout.focused);
-  const groups = layout.groups.filter(group => group.tabs.length > 0);
+  const kept = layout.groups.filter(group => group.tabs.length > 0);
+  // 닫은 그룹의 몫을 남은 그룹이 비율대로 나눠 가져 `fr` 합이 1이 되게 한다.
+  const total = kept.reduce((sum, group) => sum + group.size, 0);
+  const groups = kept.map(group => ({ ...group, size: group.size / total }));
   if (!groups.length) {
     const first = layout.groups[0];
     return { groups: [{ ...first, tabs: [], active: null, size: 1 }], focused: first.id };

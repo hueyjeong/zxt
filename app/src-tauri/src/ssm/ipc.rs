@@ -21,6 +21,9 @@ enum Code {
     Cancelled,
     AwsCliMissing,
     AwsCliNotV2,
+    AwsCliUpgradeRequired,
+    PluginMissing,
+    CallerChanged,
     InvalidProfile,
     ProfileNotFound,
     UnsupportedProfile,
@@ -42,6 +45,9 @@ impl From<CliError> for Code {
             CliError::Cancelled => Self::Cancelled,
             CliError::AwsCliMissing => Self::AwsCliMissing,
             CliError::AwsCliNotV2 => Self::AwsCliNotV2,
+            CliError::AwsCliUpgradeRequired { .. } => Self::AwsCliUpgradeRequired,
+            CliError::PluginMissing => Self::PluginMissing,
+            CliError::CallerChanged => Self::CallerChanged,
             CliError::InvalidProfile => Self::InvalidProfile,
             CliError::ProfileNotFound => Self::ProfileNotFound,
             CliError::UnsupportedProfile => Self::UnsupportedProfile,
@@ -114,6 +120,12 @@ enum Value {
 #[serde(rename_all = "camelCase")]
 struct Node {
     instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -247,15 +259,19 @@ async fn execute(
             };
             match cli.online_nodes(&scope, cancel).await {
                 // 재로그인 권한은 호출자의 오류 인자가 아니라 이 조회 결과에서 발급한다.
-                Err(CliError::SsoLoginRequired) => {
-                    return (Err(CliError::SsoLoginRequired), Some(scope));
+                Err(error @ (CliError::SsoLoginRequired | CliError::CredentialsExpired)) => {
+                    return (Err(error), Some(scope));
                 }
-                result => result.map(|nodes| {
+                Err(error) => Err(error),
+                Ok(mut nodes) => cli.apply_name_tags(&mut nodes, cancel).await.map(|()| {
                     Value::Nodes(
                         nodes
-                            .into_iter()
+                            .iter()
                             .map(|node| Node {
-                                instance_id: node.instance_id,
+                                instance_id: node.instance_id().to_owned(),
+                                name: node.name().map(str::to_owned),
+                                ip: node.ip().map(str::to_owned),
+                                platform: node.platform().map(str::to_owned),
                             })
                             .collect(),
                     )

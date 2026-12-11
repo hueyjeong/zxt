@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod ai_run;
 pub(crate) mod ipc;
 pub(crate) mod process;
 pub(crate) mod probe;

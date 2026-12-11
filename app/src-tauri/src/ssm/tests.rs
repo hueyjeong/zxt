@@ -258,3 +258,96 @@ async fn aws_login_refresh_lock_is_per_session_and_cancellable() {
     drop(held);
     assert!(tokio::time::timeout(std::time::Duration::from_secs(5), export_home(&first, &cancel)).await.unwrap().is_ok());
 }
+
+fn named_nodes(stdout: &str) -> Vec<OnlineNode> {
+    let scope = Scope::new("team".into(), "us-west-2".into()).unwrap();
+    fixture_cli()
+        .parse_online_nodes(&scope, Arc::from("fixture-owner"), None, fixture_credentials(), response(0, stdout, ""))
+        .unwrap()
+}
+
+fn labels(nodes: &[OnlineNode]) -> Vec<(&str, Option<&str>, Option<&str>, Option<&str>)> {
+    nodes.iter().map(|node| (node.instance_id(), node.name(), node.ip(), node.platform())).collect()
+}
+
+const NAMED_INVENTORY: &str = r#"{"InstanceInformationList":[
+    {"InstanceId":"i-0123456789abcdef0","PingStatus":"Online","ComputerName":"ip-10-0-0-5.ec2.internal","IPAddress":"10.0.0.5","PlatformName":"Amazon Linux"},
+    {"InstanceId":"i-34567890","PingStatus":"Online","ComputerName":"WIN-FIXTURE","IPAddress":"10.0.0.6","PlatformName":"Microsoft Windows Server 2022 Datacenter","Name":""}
+]}"#;
+
+#[test]
+fn online_list_reads_host_name_address_and_platform() {
+    assert_eq!(labels(&named_nodes(NAMED_INVENTORY)), [
+        ("i-0123456789abcdef0", Some("ip-10-0-0-5.ec2.internal"), Some("10.0.0.5"), Some("Amazon Linux")),
+        ("i-34567890", Some("WIN-FIXTURE"), Some("10.0.0.6"), Some("Microsoft Windows Server 2022 Datacenter")),
+    ]);
+}
+
+#[test]
+fn ec2_name_tags_replace_host_names_in_batches() {
+    let mut nodes = named_nodes(NAMED_INVENTORY);
+    let tags = r#"{"Reservations":[{"Instances":[
+        {"InstanceId":"i-0123456789abcdef0","Tags":[{"Key":"env","Value":"prod"},{"Key":"Name","Value":"web"}]},
+        {"InstanceId":"i-34567890","Tags":[{"Key":"Name","Value":""}]}
+    ]}]}"#;
+    assert_eq!(merge_name_tags(&mut nodes, Ok(response(0, tags, ""))), Ok(()));
+    assert_eq!(nodes[0].name(), Some("web"));
+    assert_eq!(nodes[1].name(), Some("WIN-FIXTURE"));
+    let ids: Vec<String> = (0..2).map(|index| format!("i-{index:08}")).collect();
+    let spec = fixture_cli().instances_command(&nodes[0].scope, &ids);
+    assert_eq!(spec.args(), [
+        "ec2", "describe-instances", "--region", "us-west-2", "--output", "json",
+        "--filters", "Name=instance-id,Values=i-00000000,i-00000001", "--no-cli-pager", "--no-cli-auto-prompt",
+    ]);
+    assert_eq!(TAG_LOOKUP_BATCH, 100);
+}
+
+#[test]
+fn ec2_lookup_failure_keeps_host_names() {
+    let mut nodes = named_nodes(NAMED_INVENTORY);
+    let denied = "An error occurred (UnauthorizedOperation) when calling the DescribeInstances operation: denied";
+    assert_eq!(merge_name_tags(&mut nodes, Ok(response(254, "", denied))), Err(CliError::AccessDenied));
+    assert_eq!(merge_name_tags(&mut nodes, Err(CliError::TimedOut)), Err(CliError::TimedOut));
+    assert_eq!(merge_name_tags(&mut nodes, Ok(response(0, "not json", ""))), Err(CliError::InvalidResponse));
+    assert_eq!(nodes.iter().map(OnlineNode::name).collect::<Vec<_>>(), [Some("ip-10-0-0-5.ec2.internal"), Some("WIN-FIXTURE")]);
+}
+
+#[tokio::test]
+async fn tag_lookup_uses_short_limit_and_keeps_names_when_ids_are_missing() {
+    assert_eq!(TAG_LOOKUP_TIMEOUT, std::time::Duration::from_secs(10));
+    // 세 번째 노드는 종료돼 EC2 응답에서 빠진다. 필터 조회는 이 경우에도 나머지 태그를 돌려준다.
+    let mut nodes = named_nodes(r#"{"InstanceInformationList":[
+        {"InstanceId":"i-0123456789abcdef0","PingStatus":"Online","ComputerName":"host-a"},
+        {"InstanceId":"i-34567890","PingStatus":"Online","ComputerName":"host-b"},
+        {"InstanceId":"i-0123456789abcdef9","PingStatus":"Online","ComputerName":"host-c"}
+    ]}"#);
+    let tags = r#"{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","Tags":[{"Key":"Name","Value":"web"}]}]},
+        {"Instances":[{"InstanceId":"i-34567890","Tags":[{"Key":"Name","Value":"batch"}]}]}]}"#;
+    let mut calls = Vec::new();
+    let result = fixture_cli().apply_name_tags_with(&mut nodes, |spec| {
+        calls.push(spec.args()[6..8].to_vec());
+        async move { Ok(response(0, tags, "")) }
+    }).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, [["--filters", "Name=instance-id,Values=i-0123456789abcdef0,i-34567890,i-0123456789abcdef9"]]);
+    assert_eq!(nodes.iter().map(OnlineNode::name).collect::<Vec<_>>(), [Some("web"), Some("batch"), Some("host-c")]);
+    // 짧은 한도를 넘긴 조회는 목록을 실패시키지 않고 호스트 이름을 남긴다. 취소만 그대로 전달한다.
+    let mut nodes = named_nodes(NAMED_INVENTORY);
+    let timed_out = fixture_cli().apply_name_tags_with(&mut nodes, |_| async { Err(CliError::TimedOut) }).await;
+    assert_eq!(timed_out, Ok(()));
+    assert_eq!(nodes[0].name(), Some("ip-10-0-0-5.ec2.internal"));
+    let cancelled = fixture_cli().apply_name_tags_with(&mut nodes, |_| async { Err(CliError::Cancelled) }).await;
+    assert_eq!(cancelled, Err(CliError::Cancelled));
+}
+
+#[test]
+fn hybrid_nodes_use_activation_name() {
+    let nodes = named_nodes(r#"{"InstanceInformationList":[
+        {"InstanceId":"mi-0123456789abcdef0","PingStatus":"Online","Name":"rack-a","ComputerName":"host-a","IPAddress":"192.168.0.10","PlatformName":"Ubuntu"},
+        {"InstanceId":"mi-0123456789abcdef1","PingStatus":"Online","ComputerName":"host-b"}
+    ]}"#);
+    assert_eq!(labels(&nodes), [
+        ("mi-0123456789abcdef0", Some("rack-a"), Some("192.168.0.10"), Some("Ubuntu")),
+        ("mi-0123456789abcdef1", Some("host-b"), None, None),
+    ]);
+}

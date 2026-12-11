@@ -14,7 +14,7 @@ beforeEach(() => {
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
   act(() => root.render(<TitleBar focused={false} sidebar aiPanel newTabItems={[]} onNewTerminal={vi.fn()} onToggle={vi.fn()}
-    onToggleSidebar={vi.fn()} onToggleAi={vi.fn()} onWindowError={vi.fn()} />));
+    onToggleSidebar={vi.fn()} onToggleAi={vi.fn()} onSettings={vi.fn()} onWindowError={vi.fn()} />));
 });
 
 afterEach(() => {

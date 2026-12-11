@@ -416,7 +416,21 @@ pub(crate) fn start_error(error: CliError) -> String {
         CliError::CredentialsExpired => "자격 증명 만료",
         CliError::Cancelled => "시작 취소",
         CliError::CallerChanged => "AWS 프로필의 신원이 바뀌었습니다",
-        _ => return format!("SSM: {error:?}"),
+        CliError::InvalidProfile => "AWS 프로필 이름 오류",
+        CliError::ProfileNotFound => "AWS 프로필 없음",
+        CliError::UnsupportedProfile => "지원하지 않는 AWS 프로필",
+        CliError::InvalidRegion => "리전 오류",
+        CliError::InvalidTarget => "대상 설정 오류",
+        CliError::CredentialsUnavailable => "AWS 자격 증명 없음",
+        CliError::SsoLoginNotApplicable => "재로그인 대상 아님",
+        CliError::EndpointUnavailable => "AWS 엔드포인트 연결 불가",
+        CliError::InvalidResponse => "AWS 응답 형식 오류",
+        CliError::OutputLimit => "AWS CLI 출력 한도 초과",
+        CliError::TimedOut => "시간 초과",
+        CliError::ProcessIo => "AWS CLI 실행 오류",
+        CliError::RandomUnavailable => "난수 생성 실패",
+        CliError::CommandFailed { exit_code: Some(code) } => return format!("SSM: AWS CLI 실패 (종료 코드 {code})"),
+        CliError::CommandFailed { exit_code: None } => "AWS CLI 실패",
     };
     format!("SSM: {status}")
 }

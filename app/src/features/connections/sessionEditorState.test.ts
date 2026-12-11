@@ -256,6 +256,15 @@ describe("세션 편집 창 RDP·VNC", () => {
     expect(actions.saveTarget.mock.calls[0][0].target).toMatchObject({ vnc: { host: "", port: 5901, route: { kind: "ssm", ...node } } });
   });
 
+  it("SSM 노드를 고르면 빈 이름 칸만 노드 이름으로 채운다", () => {
+    const { editor } = open({});
+    editor.selectMethod("ssm");
+    editor.selectSsm(node, "web");
+    expect(editor.getSnapshot().draft).toMatchObject({ displayName: "web", ssm: node });
+    editor.selectSsm({ ...node, instanceId: "i-34567890" }, "batch");
+    expect(editor.getSnapshot().draft).toMatchObject({ displayName: "web", ssm: { instanceId: "i-34567890" } });
+  });
+
   it("RDP는 모든 경로에서 IP 주소와 DNS 이름을 받고 숫자 꼬리 이름은 거부한다", () => {
     const { editor } = open({ target: { id: "rdp", displayName: "윈도", defaultMethod: "rdp",
       rdp: { host: "", port: 3390, tlsOnly: false, route: { kind: "ssm", ...node } } }, revision: 2 });

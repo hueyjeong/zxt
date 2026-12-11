@@ -87,10 +87,12 @@ async function blur(name: string) {
 const method = (label: string) => act(async () => {
   [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(item => item.textContent === label)!.click();
 });
+const nodeRadio = (instanceId: string) => host.querySelector<HTMLInputElement>(`[role="radiogroup"] input[value="${instanceId}"]`);
+const checkedNode = () => host.querySelector<HTMLInputElement>('[role="radiogroup"] input:checked')?.value;
 async function chooseNode(instanceId = node.instanceId) {
   await type("프로필", node.profile);
-  await vi.waitFor(() => expect(options("온라인 노드")).toContain(`web (${node.instanceId})`));
-  await type("온라인 노드", instanceId);
+  await vi.waitFor(() => expect(nodeRadio(instanceId)).not.toBeNull());
+  await act(async () => { nodeRadio(instanceId)!.click(); });
 }
 const saved = () => (actions.saveTarget.mock.calls as unknown[][])[0][0] as { targetRevision: number | null; target: SavedTarget };
 
@@ -416,9 +418,17 @@ describe("SSM 노드 선택", () => {
     await type("연결 경로", "ssm");
     await chooseNode(secondNode);
     await method("RDP");
-    expect(control("온라인 노드")!.value).toBe(secondNode);
+    expect(checkedNode()).toBe(secondNode);
     await press("저장");
     expect(saved().target).toMatchObject({ rdp: { route: { kind: "ssm", ...node, instanceId: secondNode } } });
+  });
+
+  it("이름 칸이 비어 있으면 고른 노드의 이름으로 채우고 저장 연결의 리전을 후보로 둔다", async () => {
+    await render({ targets: [sshTarget("old", "기존", { kind: "manualPassword" }, { kind: "ssm", ...node, region: "eu-west-3" })] });
+    await method("AWS SSM");
+    await chooseNode(node.instanceId);
+    expect((control("이름") as HTMLInputElement).value).toBe("web");
+    expect(host.querySelector('datalist option[value="eu-west-3"]')).not.toBeNull();
   });
 
   it("RDP의 SSM 경로에서 AWS SSM 방식으로 바꾸면 현재 선택을 초안에 넣는다", async () => {
@@ -428,7 +438,7 @@ describe("SSM 노드 선택", () => {
     await type("연결 경로", "ssm");
     await chooseNode(secondNode);
     await method("AWS SSM");
-    expect(control("온라인 노드")!.value).toBe(secondNode);
+    expect(checkedNode()).toBe(secondNode);
     expect(host.querySelector(".field-error")).toBeNull();
     await press("저장");
     expect(saved().target).toMatchObject({ defaultMethod: "ssm", ssm: { ...node, instanceId: secondNode } });
