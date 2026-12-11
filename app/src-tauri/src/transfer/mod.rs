@@ -19,8 +19,12 @@ pub(crate) const VERSION: u32 = 1;
 pub(crate) fn now() -> chrono::DateTime<chrono::Utc> {
     std::time::SystemTime::now().into()
 }
-/// 비밀을 포함하는 묶음의 비밀번호 최소 길이(문자)다.
-pub(crate) const MIN_SECRET_PASSWORD: usize = 12;
+/// 암호화 내보내기의 비밀번호 최소 길이(문자)다.
+pub(crate) const MIN_PASSWORD: usize = 12;
+/// 내보내기 scrypt 작업 계수(N = 2^18)와 가져오기에서 받는 상한이다.
+const WORK_FACTOR: u8 = 18;
+const MAX_WORK_FACTOR: u8 = 20;
+const MAX_FILES: usize = 2000;
 const MAX_FILE: u64 = 16 << 20;
 pub(crate) const MAX_BUNDLE: u64 = 64 << 20;
 const AGE_MAGIC: &[u8] = b"age-encryption.org/v1";
@@ -43,6 +47,10 @@ pub(crate) enum Root { Config, Home }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct File { pub(crate) root: Root, pub(crate) path: String, pub(crate) data: String }
+
+impl Drop for File {
+    fn drop(&mut self) { self.data.zeroize(); }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -122,8 +130,7 @@ impl Keys for OsKeys {
 /// 묶음 안의 경로가 허용 목록에 있으면 그 항목이다. `/`로 나눈 상대 경로만 받는다.
 pub(crate) fn allowed(root: Root, path: &str) -> Option<Item> {
     let parts: Vec<&str> = path.split('/').collect();
-    let clean = parts.iter().all(|part| !part.is_empty() && *part != "." && *part != ".."
-        && !part.contains(['\\', ':', '\0']) && !part.chars().any(char::is_control));
+    let clean = parts.iter().all(|part| portable(part));
     if !clean || path.len() > 512 { return None; }
     match (root, parts.as_slice()) {
         (Root::Config, ["connections.json"]) => Some(Item::Connections),
@@ -137,6 +144,15 @@ pub(crate) fn allowed(root: Root, path: &str) -> Option<Item> {
         (Root::Home, ["mcp.json"]) => Some(Item::Mcp),
         _ => None,
     }
+}
+
+/// 어느 OS에서도 같은 파일을 가리키는 경로 조각인지 본다. 점·공백으로 끝나는 이름과 Windows 예약 이름을 막는다.
+fn portable(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    !part.is_empty() && part != "." && part != ".." && !part.ends_with(['.', ' ']) && !reserved
+        && !part.contains(['\\', ':', '<', '>', '"', '|', '?', '*']) && !part.chars().any(char::is_control)
 }
 
 /// 항목이 쓰는 파일 위치다. 폴더는 끝이 `/`다.
@@ -228,9 +244,7 @@ impl Exported {
 /// 비밀번호를 건 내보내기다. 저장된 비밀은 연결·AI 항목을 함께 고른 경우에 그 대상의 것만 읽는다.
 pub(crate) fn export_encrypted(dirs: &Dirs, items: &BTreeSet<Item>, keys: &impl Keys, password: &str, work_factor: Option<u8>) -> Result<Exported, String> {
     let with_secrets = items.contains(&Item::Secrets);
-    if password.chars().count() < if with_secrets { MIN_SECRET_PASSWORD } else { 1 } {
-        return Err(format!("비밀을 포함하면 비밀번호는 {MIN_SECRET_PASSWORD}자 이상입니다"));
-    }
+    if password.chars().count() < MIN_PASSWORD { return Err(format!("비밀번호는 {MIN_PASSWORD}자 이상입니다")); }
     let (files, skipped) = collect(dirs, items)?;
     let secrets = if with_secrets { Some(read_secrets(&files, keys)?) } else { None };
     let count = secrets.as_ref().map_or(0, Vec::len);
@@ -268,7 +282,7 @@ fn secret_names(files: &[File]) -> Result<Vec<(Kind, String, String)>, String> {
 
 pub(crate) fn encrypt(plain: &[u8], password: &str, work_factor: Option<u8>) -> Result<Vec<u8>, String> {
     let mut recipient = age::scrypt::Recipient::new(age::secrecy::SecretString::from(password.to_owned()));
-    if let Some(log_n) = work_factor { recipient.set_work_factor(log_n); }
+    recipient.set_work_factor(work_factor.unwrap_or(WORK_FACTOR));
     let encryptor = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient)).map_err(|error| format!("암호화: {error}"))?;
     let mut out = Vec::new();
     let mut writer = encryptor.wrap_output(&mut out).map_err(|error| format!("암호화: {error}"))?;
@@ -282,7 +296,8 @@ pub(crate) fn encrypted(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn decrypt(bytes: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-    let identity = age::scrypt::Identity::new(age::secrecy::SecretString::from(password.to_owned()));
+    let mut identity = age::scrypt::Identity::new(age::secrecy::SecretString::from(password.to_owned()));
+    identity.set_max_work_factor(MAX_WORK_FACTOR);
     let decryptor = age::Decryptor::new_buffered(bytes).map_err(|_| "암호화 파일 형식 오류".to_string())?;
     let mut reader = decryptor.decrypt(std::iter::once(&identity as &dyn age::Identity)).map_err(|error| match error {
         age::DecryptError::DecryptionFailed | age::DecryptError::NoMatchingKeys => "비밀번호가 틀렸거나 파일이 손상됨".to_string(),
@@ -301,6 +316,7 @@ pub(crate) fn check(plain: &[u8], encrypted: bool) -> Result<Checked, String> {
     if plain.len() as u64 > MAX_BUNDLE { return Err("파일이 너무 큼".into()); }
     let bundle: Bundle = serde_json::from_slice(plain).map_err(|_| "내보내기 파일 형식이 아님".to_string())?;
     if bundle.version != VERSION { return Err(format!("지원하지 않는 버전: {}", bundle.version)); }
+    if bundle.files.len() > MAX_FILES { return Err(format!("파일이 {MAX_FILES}개를 넘음")); }
     let mut seen = BTreeSet::new();
     for file in &bundle.files {
         let item = allowed(file.root, &file.path).ok_or_else(|| format!("허용되지 않은 경로: {}", file.path))?;
@@ -440,18 +456,52 @@ fn planned_secrets(dirs: &Dirs, checked: &Checked, overwrite: bool) -> Result<Ve
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step { Backup, NewSecrets, Connections, Tunnels, Ai, Files, Secrets }
 
-/// 백업 폴더에 쓴 파일과 원래 없던 파일이다.
-struct Backup { folder: PathBuf, saved: Vec<(PathBuf, PathBuf)>, absent: Vec<PathBuf> }
+/// 백업 폴더에 쓴 파일과 원래 없던 파일이다. 경로마다 묶음 안의 상대 경로를 함께 둔다.
+struct Backup { folder: PathBuf, saved: Vec<(PathBuf, PathBuf, String)>, absent: Vec<(PathBuf, String)> }
 
 impl Backup {
-    fn restore(&self) {
-        for (original, copy) in &self.saved { let _ = std::fs::copy(copy, original); }
-        for path in &self.absent { let _ = std::fs::remove_file(path); }
+    /// 되돌리지 못한 파일의 상대 경로다.
+    fn restore(&self) -> Vec<String> {
+        let mut failed = Vec::new();
+        for (original, copy, path) in &self.saved {
+            if std::fs::read(copy).and_then(|bytes| write_private(original, &bytes)).is_err() { failed.push(path.clone()); }
+        }
+        for (original, path) in &self.absent {
+            if std::fs::remove_file(original).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound) { failed.push(path.clone()); }
+        }
+        failed
     }
+
+    fn name(&self) -> String {
+        self.folder.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned()
+    }
+}
+
+/// 남겨 두는 백업 폴더 수다.
+const KEEP_BACKUPS: usize = 5;
+
+/// 앱이 만든 백업 폴더 이름(`backup-YYYYMMDD-HHMMSS-mmm`)인지 본다.
+fn backup_name(name: &str) -> bool {
+    name.len() == 26 && name.starts_with("backup-")
+        && name.bytes().skip(7).enumerate().all(|(at, byte)| if at == 8 || at == 15 { byte == b'-' } else { byte.is_ascii_digit() })
+}
+
+/// 오래된 백업 폴더를 지워 최근 것만 남긴다. 링크와 형식이 다른 이름은 건드리지 않는다.
+fn prune_backups(config: &Path) {
+    let Ok(entries) = std::fs::read_dir(config) else { return };
+    let mut names: Vec<String> = entries.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        (backup_name(&name) && std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())).then_some(name)
+    }).collect();
+    names.sort();
+    let old = names.len().saturating_sub(KEEP_BACKUPS);
+    for name in &names[..old] { let _ = std::fs::remove_dir_all(config.join(name)); }
 }
 
 fn backup(dirs: &Dirs, files: &[File]) -> Result<Backup, String> {
     let folder = dirs.config.join(format!("backup-{}", now().format("%Y%m%d-%H%M%S-%3f")));
+    std::fs::create_dir_all(&folder).map_err(|error| format!("백업: {error}"))?;
     let mut backup = Backup { folder: folder.clone(), saved: Vec::new(), absent: Vec::new() };
     for file in files {
         let original = destination(dirs, file)?;
@@ -460,11 +510,12 @@ fn backup(dirs: &Dirs, files: &[File]) -> Result<Backup, String> {
                 let copy = folder.join(match file.root { Root::Config => "config", Root::Home => "home" }).join(&file.path);
                 std::fs::create_dir_all(copy.parent().expect("파일 경로")).map_err(|error| format!("백업: {error}"))?;
                 write_private(&copy, &bytes).map_err(|error| format!("백업: {error}"))?;
-                backup.saved.push((original, copy));
+                backup.saved.push((original, copy, file.path.clone()));
             }
-            None => backup.absent.push(original),
+            None => backup.absent.push((original, file.path.clone())),
         }
     }
+    prune_backups(&dirs.config);
     Ok(backup)
 }
 
@@ -495,6 +546,8 @@ pub(crate) fn apply(dirs: &Dirs, checked: &Checked, overwrite: bool, keys: &impl
     before(Step::Backup)?;
     let backup = backup(dirs, files)?;
     let mut created: Vec<(Kind, String)> = Vec::new();
+    // 덮어쓰기 전에 읽어 둔 기존 비밀이다. 실패하면 이 값으로 되돌린다.
+    let mut replaced: Vec<(Kind, String, Zeroizing<Vec<u8>>)> = Vec::new();
     let result = (|| -> Result<(), String> {
         let values = checked.bundle.secrets.as_deref().unwrap_or_default();
         let mut existing = Vec::new();
@@ -548,27 +601,49 @@ pub(crate) fn apply(dirs: &Dirs, checked: &Checked, overwrite: bool, keys: &impl
             write_private(&path, data.as_bytes()).map_err(|error| format!("{}: {error}", file.path))?;
         }
         before(Step::Secrets)?;
-        for (kind, at, name) in existing { keys.write(kind, &name, values[at].value.as_bytes())?; }
+        for (kind, at, name) in existing {
+            if let Some(original) = keys.read(kind, &name)? { replaced.push((kind, name.clone(), original)); }
+            keys.write(kind, &name, values[at].value.as_bytes())?;
+        }
         Ok(())
     })();
-    match result {
-        Ok(()) => Ok(Applied { backup: backup.folder.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned() }),
-        Err(error) => {
-            backup.restore();
-            for (kind, name) in created { let _ = keys.delete(kind, &name); }
-            Err(error)
-        }
-    }
+    let Err(error) = result else { return Ok(Applied { backup: backup.name() }) };
+    let files = backup.restore();
+    let unrestored = replaced.iter().filter(|(kind, name, original)| keys.write(*kind, name, original).is_err()).count();
+    let undeleted = created.iter().filter(|(kind, name)| keys.delete(*kind, name).is_err()).count();
+    let mut message = error;
+    if !files.is_empty() { message.push_str(&format!(" · 되돌리지 못한 파일: {} · 백업: {}", files.join(", "), backup.name())); }
+    if unrestored > 0 { message.push_str(&format!(" · 되돌리지 못한 비밀 {unrestored}개")); }
+    if undeleted > 0 { message.push_str(&format!(" · 지우지 못한 새 비밀 {undeleted}개")); }
+    Err(message)
 }
 
-/// 가져온 `settings.json`의 `permissions.mode`는 현재 값으로 둔다(없으면 지운다).
+/// 가져온 `settings.json`의 권한을 현재 설정과 합친다. `permissions.mode`는 현재 값, `deny`·`ask`는 현재 규칙에 가져온 규칙을 더하고,
+/// `allow`는 가져온 값(요약에 보임), 이미 있는 `profiles.<id>.shell`은 현재 값을 둔다.
 fn keep_mode(current: &Path, incoming: &str) -> Result<String, String> {
-    let mode = file_bytes(current)?.and_then(|bytes| object(&String::from_utf8_lossy(&bytes)))
-        .and_then(|settings| settings.get("permissions")?.get("mode").cloned());
+    let current = file_bytes(current)?.and_then(|bytes| object(&String::from_utf8_lossy(&bytes))).unwrap_or_default();
     let mut settings = object(incoming).ok_or("settings.json 형식 오류")?;
+    let now = current.get("permissions").cloned().unwrap_or(Value::Null);
     let permissions = settings.entry("permissions").or_insert_with(|| Value::Object(Map::new()));
-    if let Some(permissions) = permissions.as_object_mut() {
-        match mode { Some(mode) => { permissions.insert("mode".into(), mode); } None => { permissions.remove("mode"); } }
+    if !permissions.is_object() { *permissions = Value::Object(Map::new()); }
+    let permissions = permissions.as_object_mut().expect("객체로 맞췄다");
+    match now.get("mode") { Some(mode) => { permissions.insert("mode".into(), mode.clone()); } None => { permissions.remove("mode"); } }
+    for key in ["deny", "ask"] {
+        let mut rules: Vec<Value> = now.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        for rule in permissions.get(key).and_then(Value::as_array).cloned().unwrap_or_default() {
+            if !rules.contains(&rule) { rules.push(rule); }
+        }
+        if rules.is_empty() { permissions.remove(key); } else { permissions.insert(key.into(), Value::Array(rules)); }
+    }
+    if let (Some(known), Some(Value::Object(profiles))) = (current.get("profiles").and_then(Value::as_object), settings.get_mut("profiles")) {
+        for (id, profile) in profiles.iter_mut() {
+            let Some(profile) = profile.as_object_mut() else { continue };
+            match known.get(id).and_then(|known| known.get("shell")) {
+                Some(shell) => { profile.insert("shell".into(), shell.clone()); }
+                None if known.contains_key(id) => { profile.remove("shell"); }
+                None => {}
+            }
+        }
     }
     serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())
 }

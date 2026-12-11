@@ -841,13 +841,20 @@ pub(crate) mod transfer {
     /// 같은 ID는 `overwrite`일 때만 바꾼다. 바꾼 대상은 revision을 올려 이전 승인을 무효로 한다.
     fn merge(file: &mut ProfileFile, incoming: ProfileFile, overwrite: bool) -> Merge {
         let mut merge = Merge::default();
-        for entry in incoming.groups {
+        for mut entry in incoming.groups {
             match file.groups.iter().position(|current| current.profile.id == entry.profile.id) {
-                Some(at) => { merge.conflicts += 1; if overwrite { file.groups[at] = entry; } }
+                Some(at) => {
+                    merge.conflicts += 1;
+                    if !overwrite { continue; }
+                    entry.revision = entry.revision.max(file.groups[at].revision).checked_add(1).unwrap_or(entry.revision);
+                    file.groups[at] = entry;
+                }
                 None => { merge.added += 1; file.groups.push(entry); }
             }
         }
         for mut entry in incoming.targets {
+            // 예상 호스트 키 지문은 들여오지 않는다. 신뢰는 이 기기에서 다시 확인한다.
+            if let Method::Ssh { ssh } = &mut entry.profile.method { ssh.host_key_fingerprint = None; }
             let name = password_name(&entry.profile).map(|name| (entry.profile.id.as_str().to_owned(), name));
             match file.targets.iter().position(|current| current.profile.id == entry.profile.id) {
                 Some(at) => {

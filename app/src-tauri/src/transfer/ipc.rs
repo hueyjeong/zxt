@@ -8,8 +8,26 @@ use zeroize::Zeroizing;
 
 use super::{Applied, Checked, Dirs, Item, OsKeys, Summary};
 
-/// 미리 본 묶음이다. 적용하거나 버리면 비운다.
-static PENDING: Mutex<Option<(u64, Checked)>> = Mutex::new(None);
+/// 미리 본 묶음이다. 적용하거나 버리거나 만료되면 비운다.
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+/// 미리 보기가 유효한 시간이다.
+const EXPIRY: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub(super) struct Pending { pub(super) id: u64, pub(super) at: std::time::Instant, pub(super) checked: Checked }
+
+/// 만료된 미리 보기를 버린다.
+pub(super) fn expire(slot: &mut Option<Pending>, now: std::time::Instant) {
+    if slot.as_ref().is_some_and(|pending| now.duration_since(pending.at) > EXPIRY) { *slot = None; }
+}
+
+/// `id`의 미리 보기를 꺼낸다. 다른 `id`면 그대로 두고 오류다.
+pub(super) fn take(slot: &mut Option<Pending>, id: u64, now: std::time::Instant) -> Result<Checked, String> {
+    expire(slot, now);
+    match slot.take() {
+        Some(pending) if pending.id == id => Ok(pending.checked),
+        other => { *slot = other; Err("미리 보기가 끝났습니다".into()) }
+    }
+}
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -52,7 +70,7 @@ pub(crate) async fn transfer_export(webview: tauri::Webview, window: tauri::Wind
     if !encrypt && items.iter().any(|item| item.encrypted_only()) { return Err("MCP 설정·대화·저장된 비밀은 비밀번호를 걸어야 내보낼 수 있습니다".into()); }
     let dirs = dirs(&webview)?;
     let password = if encrypt {
-        let rule = if items.contains(&Item::Secrets) { format!("{}자 이상", super::MIN_SECRET_PASSWORD) } else { "1자 이상".into() };
+        let rule = format!("{}자 이상", super::MIN_PASSWORD);
         let Some(answer) = prompt(&webview, &EXPORT_PROMPT, rule).await? else { return Ok(None) };
         let (first, second) = answer.split_once('\n').ok_or("비밀번호 확인을 입력하세요")?;
         if first != second { return Err("비밀번호가 서로 다릅니다".into()); }
@@ -77,6 +95,7 @@ pub(crate) struct Preview { id: u64, #[serde(flatten)] summary: Summary }
 /// 파일을 고르고 검증한 뒤 요약을 돌려준다. 취소하면 `None`이다.
 #[tauri::command]
 pub(crate) async fn transfer_preview(webview: tauri::Webview, window: tauri::Window) -> Result<Option<Preview>, String> {
+    expire(&mut PENDING.lock().unwrap(), std::time::Instant::now());
     let Some(file) = rfd::AsyncFileDialog::new().set_parent(&window).set_title("설정 가져오기").add_filter("ZXT 설정", &["json", "age"]).pick_file().await else { return Ok(None) };
     let path = file.path().to_owned();
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
@@ -96,23 +115,20 @@ pub(crate) async fn transfer_preview(webview: tauri::Webview, window: tauri::Win
         Ok((checked, summary))
     }).await.map_err(|error| error.to_string())??;
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    *PENDING.lock().unwrap() = Some((id, checked));
+    *PENDING.lock().unwrap() = Some(Pending { id, at: std::time::Instant::now(), checked });
     Ok(Some(Preview { id, summary }))
 }
 
 /// 미리 본 묶음을 적용한다. `overwrite`가 거짓이면 같은 ID·경로는 건너뛴다.
 #[tauri::command]
 pub(crate) async fn transfer_apply(webview: tauri::Webview, id: u64, overwrite: bool) -> Result<Applied, String> {
-    let checked = match PENDING.lock().unwrap().take() {
-        Some((pending, checked)) if pending == id => checked,
-        other => { *PENDING.lock().unwrap() = other; return Err("미리 보기가 끝났습니다".into()); }
-    };
     let dirs = dirs(&webview)?;
+    let checked = take(&mut PENDING.lock().unwrap(), id, std::time::Instant::now())?;
     tokio::task::spawn_blocking(move || super::apply(&dirs, &checked, overwrite, &OsKeys, &|_| Ok(()))).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub(crate) fn transfer_cancel(id: u64) {
     let mut pending = PENDING.lock().unwrap();
-    if pending.as_ref().is_some_and(|(pending, _)| *pending == id) { *pending = None; }
+    pending.take_if(|pending| pending.id == id);
 }

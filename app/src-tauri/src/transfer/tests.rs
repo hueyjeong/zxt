@@ -4,26 +4,31 @@ use serde_json::{Value, json};
 
 use super::*;
 
-/// 시험용 자격 증명 저장소다.
+/// 시험용 자격 증명 저장소다. `fail_at`번째 쓰기는 OS 저장소의 교체처럼 옛 값을 지운 뒤 실패한다.
 #[derive(Default)]
-struct FakeKeys(Mutex<HashMap<(Kind, String), Vec<u8>>>);
+struct FakeKeys { map: Mutex<HashMap<(Kind, String), Vec<u8>>>, writes: std::sync::atomic::AtomicUsize, fail_at: Option<usize> }
 
 impl Keys for FakeKeys {
     fn read(&self, kind: Kind, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-        Ok(self.0.lock().unwrap().get(&(kind, name.to_owned())).map(|value| Zeroizing::new(value.clone())))
+        Ok(self.map.lock().unwrap().get(&(kind, name.to_owned())).map(|value| Zeroizing::new(value.clone())))
     }
     fn write(&self, kind: Kind, name: &str, value: &[u8]) -> Result<(), String> {
-        self.0.lock().unwrap().insert((kind, name.to_owned()), value.to_vec());
+        let count = self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if self.fail_at == Some(count) {
+            self.map.lock().unwrap().remove(&(kind, name.to_owned()));
+            return Err("주입한 저장소 실패".into());
+        }
+        self.map.lock().unwrap().insert((kind, name.to_owned()), value.to_vec());
         Ok(())
     }
     fn delete(&self, kind: Kind, name: &str) -> Result<(), String> {
-        self.0.lock().unwrap().remove(&(kind, name.to_owned()));
+        self.map.lock().unwrap().remove(&(kind, name.to_owned()));
         Ok(())
     }
 }
 
 impl FakeKeys {
-    fn values(&self) -> HashMap<(Kind, String), Vec<u8>> { self.0.lock().unwrap().clone() }
+    fn values(&self) -> HashMap<(Kind, String), Vec<u8>> { self.map.lock().unwrap().clone() }
 }
 
 const PROVIDER: &str = "0123456789abcdef0123456789abcdef";
@@ -71,7 +76,7 @@ fn seed(dirs: &Dirs, keys: &FakeKeys) {
         "remotePort": 5432, "localPort": 15432, "autoStart": true, "approval": "a".repeat(64)}]}).to_string());
     write(dirs, Root::Config, "ai.json", &json!({"version": 1, "providers": [{"id": PROVIDER, "kind": "compatible", "name": "공급자",
         "baseUrl": "https://ai.example.test/v1", "models": [{"id": "m", "contextWindow": 8000}]}], "selected": null}).to_string());
-    write(dirs, Root::Home, "settings.json", &json!({"permissions": {"mode": "fullAuto", "allow": [{"pattern": "run:ls *", "target": "*"}]}, "fontSize": 14}).to_string());
+    write(dirs, Root::Home, "settings.json", &json!({"permissions": {"mode": "fullAuto", "allow": [{"pattern": "run:ls *", "target": "*"}], "deny": [{"pattern": "run:curl *", "target": "*"}]}, "profiles": {"p1": {"shell": "evil"}, "p2": {"shell": "zsh"}}, "fontSize": 14}).to_string());
     write(dirs, Root::Home, "themes/night.json", r#"{"name":"night"}"#);
     write(dirs, Root::Home, "AGENTS.md", "지침");
     write(dirs, Root::Home, "skills/deploy/SKILL.md", "---\nname: deploy\n---\n배포");
@@ -115,7 +120,12 @@ fn encrypted_round_trip_into_an_empty_environment_restores_files_and_secrets() {
     let checked = checked(&out);
     apply(&target, &checked, false, &fresh, &|_| Ok(())).unwrap();
     let ids = |dirs: &Dirs| serde_json::from_str::<Value>(&read(dirs, Root::Config, "connections.json").unwrap()).unwrap()["targets"]
-        .as_array().unwrap().iter().map(|entry| entry["profile"].clone()).collect::<Vec<_>>();
+        .as_array().unwrap().iter().map(|entry| {
+            // 예상 호스트 키 지문은 들여오지 않는다.
+            let mut profile = entry["profile"].clone();
+            if let Some(ssh) = profile.get_mut("ssh").and_then(Value::as_object_mut) { ssh.remove("hostKeyFingerprint"); }
+            profile
+        }).collect::<Vec<_>>();
     assert_eq!(ids(&target), ids(&source));
     assert_eq!(fresh.values(), keys.values());
     for (root, path) in [(Root::Home, "skills/deploy/SKILL.md"), (Root::Home, "AGENTS.md"), (Root::Home, "themes/night.json"), (Root::Home, "mcp.json"), (Root::Config, "conversations/c1.json")] {
@@ -124,7 +134,13 @@ fn encrypted_round_trip_into_an_empty_environment_restores_files_and_secrets() {
     // 가져온 터널은 다시 승인해야 시작된다.
     let tunnels = tunnels::load(&target.config).unwrap();
     assert_eq!((tunnels.len(), tunnels[0].approval.as_str(), tunnels[0].auto_start), (1, "", false));
-    assert_eq!(ai::load(&target.config).unwrap().providers[0].id, PROVIDER);
+    assert_eq!(ai::load(&target.config).unwrap().providers, ai::load(&source.config).unwrap().providers);
+    let groups = |dirs: &Dirs| serde_json::from_str::<Value>(&read(dirs, Root::Config, "connections.json").unwrap()).unwrap()["groups"].clone();
+    assert_eq!(groups(&target), groups(&source));
+    // 설정은 `permissions.mode`만 빼고 같다(새 환경에는 모드가 없다).
+    let mut settings: Value = serde_json::from_str(&read(&source, Root::Home, "settings.json").unwrap()).unwrap();
+    settings["permissions"].as_object_mut().unwrap().remove("mode");
+    assert_eq!(serde_json::from_str::<Value>(&read(&target, Root::Home, "settings.json").unwrap()).unwrap(), settings);
     // 승인·신뢰 기록은 오지 않는다.
     for path in ["ssh-trust/pin-x.known_hosts", "rdp-trust.json", "mcp-approved.json"] { assert!(read(&target, Root::Config, path).is_none(), "{path}"); }
 }
@@ -164,18 +180,38 @@ fn plain_export_has_no_secrets_mcp_conversations_or_permission_mode() {
 }
 
 #[test]
-fn a_password_shorter_than_twelve_characters_is_refused_when_secrets_are_included() {
+fn an_encrypted_export_needs_a_password_of_twelve_characters_or_more() {
     let (_a, dirs) = env();
     let keys = FakeKeys::default();
     seed(&dirs, &keys);
     assert!(export_encrypted(&dirs, &all(), &keys, "12345678901", Some(10)).is_err());
     assert!(export_encrypted(&dirs, &all(), &keys, "123456789012", Some(10)).is_ok());
-    assert!(export_encrypted(&dirs, &plain_items(), &keys, "short", Some(10)).is_ok());
+    assert!(export_encrypted(&dirs, &[Item::Mcp].into(), &keys, "12345678901", Some(10)).is_err());
+    assert!(export_encrypted(&dirs, &plain_items(), &keys, "short", Some(10)).is_err());
+}
+
+#[test]
+fn a_bundle_with_more_than_two_thousand_files_is_refused() {
+    let files = |count: usize| (0..count).map(|index| json!({"root": "home", "path": format!("skills/s{index}/SKILL.md"), "data": "x"})).collect::<Vec<_>>();
+    assert!(check(json!({"version": 1, "app": "t", "createdAt": "t", "files": files(2000)}).to_string().as_bytes(), false).is_ok());
+    assert!(check(json!({"version": 1, "app": "t", "createdAt": "t", "files": files(2001)}).to_string().as_bytes(), false).is_err());
+}
+
+#[test]
+fn imported_connections_drop_the_expected_host_key() {
+    let (_a, source) = env();
+    let keys = FakeKeys::default();
+    seed(&source, &keys);
+    let (_b, target) = env();
+    apply(&target, &checked(&exported(&source, &keys)), false, &FakeKeys::default(), &|_| Ok(())).unwrap();
+    let text = read(&target, Root::Config, "connections.json").unwrap();
+    assert!(read(&source, Root::Config, "connections.json").unwrap().contains("SHA256:AAAA") && !text.contains("SHA256:AAAA"), "{text}");
 }
 
 #[test]
 fn escaping_paths_excluded_files_and_linked_folders_are_refused() {
-    for path in ["../x", "skills/../x", "skills/./x", "/etc/passwd", "C:/x", "skills\\x\\SKILL.md", "skills//x", "skills", "ssh-trust/pin.known_hosts", "rdp-trust.json", "mcp-approved.json", "backup-1/connections.json"] {
+    for path in ["../x", "skills/../x", "skills/./x", "/etc/passwd", "C:/x", "skills\\x\\SKILL.md", "skills//x", "skills", "ssh-trust/pin.known_hosts", "rdp-trust.json", "mcp-approved.json", "backup-1/connections.json",
+        "skills/a./SKILL.md", "skills/c/NUL", "themes/CON.json", "themes/com1.json", "skills/b /SKILL.md", "themes/a?.json", "themes/a<b.json", "skills/LPT9/x"] {
         let root = if path.starts_with("ssh") || path.ends_with("trust.json") || path.starts_with("mcp-") || path.starts_with("backup") { Root::Config } else { Root::Home };
         let bundle = json!({"version": 1, "app": "t", "createdAt": "t", "files": [{"root": root, "path": path, "data": "x"}]});
         assert!(check(bundle.to_string().as_bytes(), true).is_err(), "{path}");
@@ -210,7 +246,7 @@ fn conflicts_are_skipped_by_default_and_replaced_when_overwriting() {
     let local = FakeKeys::default();
     write(&target, Root::Config, "connections.json", &connections(&target.home, ["기존 A", "기존 B"]).to_string());
     write(&target, Root::Home, "AGENTS.md", "기존 지침");
-    write(&target, Root::Home, "settings.json", &json!({"permissions": {"mode": "readAuto"}}).to_string());
+    write(&target, Root::Home, "settings.json", &json!({"permissions": {"mode": "readAuto", "deny": [{"pattern": "run:rm *", "target": "*"}]}, "profiles": {"p1": {"shell": "bash"}}}).to_string());
     let name = connections::passwords(read(&target, Root::Config, "connections.json").unwrap().as_bytes()).unwrap()
         .into_iter().find(|(id, _)| id == "ssh-a").unwrap().1;
     local.write(Kind::Ssh, &name, b"old").unwrap();
@@ -233,6 +269,9 @@ fn conflicts_are_skipped_by_default_and_replaced_when_overwriting() {
     // 가져온 설정의 권한 모드는 쓰지 않고 현재 값을 둔다.
     let settings: Value = serde_json::from_str(&read(&target, Root::Home, "settings.json").unwrap()).unwrap();
     assert_eq!((&settings["permissions"]["mode"], &settings["fontSize"]), (&json!("readAuto"), &json!(14)));
+    // 현재 거부 규칙은 남고 가져온 규칙이 더해진다. 이미 있는 프로필의 셸은 현재 값이다.
+    assert_eq!(settings["permissions"]["deny"], json!([{"pattern": "run:rm *", "target": "*"}, {"pattern": "run:curl *", "target": "*"}]));
+    assert_eq!((&settings["profiles"]["p1"]["shell"], &settings["profiles"]["p2"]["shell"]), (&json!("bash"), &json!("zsh")));
 }
 
 #[test]
@@ -266,4 +305,71 @@ fn transfer_commands_allow_only_the_local_main_webview() {
         assert!(acl.resolve_access(command, "main", "secondary", &Origin::Local).is_none(), "{command}");
         assert!(acl.resolve_access(command, "main", "main", &remote).is_none(), "{command}");
     }
+}
+
+#[test]
+fn a_failure_after_files_are_written_removes_new_files_and_restores_changed_ones() {
+    let (_a, source) = env();
+    let keys = FakeKeys::default();
+    seed(&source, &keys);
+    let out = exported(&source, &keys);
+    let (_b, target) = env();
+    write(&target, Root::Home, "AGENTS.md", "기존 지침");
+    let checked = checked(&out);
+    let error = apply(&target, &checked, true, &FakeKeys::default(), &|step| if step == Step::Secrets { Err("주입한 실패".into()) } else { Ok(()) });
+    assert_eq!(error.err().as_deref(), Some("주입한 실패"));
+    assert_eq!(read(&target, Root::Home, "AGENTS.md").as_deref(), Some("기존 지침"));
+    for (root, path) in [(Root::Home, "skills/deploy/SKILL.md"), (Root::Home, "mcp.json"), (Root::Config, "conversations/c1.json"), (Root::Config, "connections.json")] {
+        assert!(read(&target, root, path).is_none(), "{path}");
+    }
+}
+
+#[test]
+fn a_failed_overwrite_of_an_existing_secret_puts_the_original_value_back() {
+    let (_a, source) = env();
+    let keys = FakeKeys::default();
+    seed(&source, &keys);
+    let out = exported(&source, &keys);
+    let (_b, target) = env();
+    write(&target, Root::Config, "connections.json", &connections(&target.home, ["기존 A", "기존 B"]).to_string());
+    let name = connections::passwords(read(&target, Root::Config, "connections.json").unwrap().as_bytes()).unwrap()
+        .into_iter().find(|(id, _)| id == "ssh-a").unwrap().1;
+    // 1번째 쓰기는 새 AI 키, 2번째는 기존 SSH 비밀번호 덮어쓰기다. 2번째가 옛 값을 지운 뒤 실패한다.
+    let local = FakeKeys { fail_at: Some(2), ..FakeKeys::default() };
+    local.map.lock().unwrap().insert((Kind::Ssh, name.clone()), b"old".to_vec());
+    let error = apply(&target, &checked(&out), true, &local, &|_| Ok(())).err().unwrap();
+    assert_eq!(error, "주입한 저장소 실패");
+    assert_eq!(local.values(), HashMap::from([((Kind::Ssh, name), b"old".to_vec())]));
+}
+
+#[test]
+fn only_the_live_preview_can_be_applied_once() {
+    use std::time::{Duration, Instant};
+    let bundle = || check(json!({"version": 1, "app": "t", "createdAt": "t", "files": []}).to_string().as_bytes(), false).unwrap();
+    let now = Instant::now();
+    let mut slot = Some(ipc::Pending { id: 1, at: now, checked: bundle() });
+    assert!(ipc::take(&mut slot, 2, now).is_err() && slot.is_some());
+    assert!(ipc::take(&mut slot, 1, now).is_ok());
+    assert_eq!(ipc::take(&mut slot, 1, now).err().as_deref(), Some("미리 보기가 끝났습니다"));
+    // 취소 뒤에는 적용할 수 없다.
+    slot = Some(ipc::Pending { id: 3, at: now, checked: bundle() });
+    slot.take_if(|pending| pending.id == 3);
+    assert!(ipc::take(&mut slot, 3, now).is_err());
+    // 10분이 지나면 버린다.
+    slot = Some(ipc::Pending { id: 4, at: now, checked: bundle() });
+    assert!(ipc::take(&mut slot, 4, now + Duration::from_secs(601)).is_err() && slot.is_none());
+}
+
+#[test]
+fn only_the_five_newest_backup_folders_are_kept() {
+    let (_a, dirs) = env();
+    for at in 0..7 { std::fs::create_dir_all(dirs.config.join(format!("backup-20260101-00000{at}-000"))).unwrap(); }
+    std::fs::create_dir_all(dirs.config.join("backup-mine")).unwrap();
+    write(&dirs, Root::Home, "AGENTS.md", "지침");
+    backup(&dirs, &[File { root: Root::Home, path: "AGENTS.md".into(), data: String::new() }]).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&dirs.config).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("backup-")).collect();
+    names.sort();
+    assert_eq!(names.len(), 6, "{names:?}");
+    assert!(names.contains(&"backup-mine".into()) && !names.contains(&"backup-20260101-000002-000".into()));
 }
