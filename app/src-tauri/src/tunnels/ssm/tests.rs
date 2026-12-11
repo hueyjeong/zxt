@@ -14,7 +14,7 @@ mod live;
 pub(super) const SESSION: &str = "fixture-0123456789abcdef0";
 const NODE: &str = "i-0123456789abcdef0";
 
-pub(super) fn fixture_program() -> &'static Path {
+pub(in crate::tunnels) fn fixture_program() -> &'static Path {
     static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
     PROGRAM.get_or_init(|| {
         let root = tempfile::tempdir().unwrap().keep();
@@ -324,7 +324,8 @@ fn listener_outside_the_tree_is_not_ready_and_streams_are_refused() {
         }
     }).expect("시험 수신 bind 실패");
     let accepted = std::thread::spawn(move || impostor.accept().map(|(stream, _)| stream));
-    assert_eq!(wait(&mut child).err(), Some(format!("{LISTENER_OWNERSHIP}: {listen}")));
+    let error = wait(&mut child).err().unwrap();
+    assert!(error.starts_with(&format!("{LISTENER_OWNERSHIP}: {listen} · 수신 소켓 단계 · ")) && error.ends_with("초 경과"), "{error}");
     assert!(child.open_stream(listen).is_err());
     // 준비 판정을 우회해도 받아들인 소켓의 소유 프로세스 확인이 연결을 거부한다.
     child.ready = true;
@@ -384,4 +385,32 @@ fn real_cli_forward() {
     // 원격 terminate-session 확인은 별도 작업자에서 이어진다.
     std::thread::sleep(Duration::from_secs(8));
     println!("로컬 정리 완료: {listen}");
+}
+
+#[test]
+fn stalled_preparation_names_the_stage_and_elapsed_seconds() {
+    // 플러그인 출력이 없으면 첫 단계에서 멈춘 것으로 보인다.
+    let listen = free_port();
+    let mut child = fixture_child("silent", listen, None, Ok(SESSION), None).unwrap();
+    child.deadline = Instant::now();
+    assert_eq!(wait(&mut child).err().as_deref(), Some("SSM 포트 전달 확인 시간 초과 · 플러그인 출력 단계 · 60초 경과"));
+    child.close().unwrap();
+    // 준비 출력 뒤 세션 확인이 끝나지 않으면 세션 소유 확인 단계다.
+    let listen = free_port();
+    let (held, waiting) = std::sync::mpsc::channel();
+    let mut child = fixture_verified("impostor", listen, None, Box::new(move |_: &str, closed: &CancellationToken| {
+        let _ = held.send(());
+        tauri::async_runtime::block_on(closed.cancelled());
+        Err("SSM 세션 연결 확인 불가".into())
+    }), None).unwrap();
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    child.deadline = Instant::now();
+    assert_eq!(wait(&mut child).err().as_deref(), Some("SSM 포트 전달 확인 시간 초과 · 세션 소유 확인 단계 · 60초 경과"));
+    child.close().unwrap();
+}
+
+#[test]
+fn describe_sessions_denial_ends_verification_with_the_iam_action() {
+    assert_eq!(verified(Err(VerificationError::AccessDenied), SESSION), Some(Err("IAM 권한 거부: ssm:DescribeSessions".into())));
+    assert_eq!(verified(Err(VerificationError::Unconfirmed), SESSION), None);
 }

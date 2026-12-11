@@ -7,11 +7,13 @@ import type { ElevationRequest } from "../elevation/elevation";
 export type TerminalStatus =
   | { kind: "opening" | "connecting" | "running"; notice?: string }
   | { kind: "exited"; value: number }
-  | { kind: "disconnected" | "failed"; value: string };
+  | { kind: "disconnected" | "failed"; value: string; code?: "authRejected" };
 
-type End = Extract<TerminalStatus, { kind: "exited" }> | { kind: "disconnected"; value: string };
+type End = Extract<TerminalStatus, { kind: "exited" }> | { kind: "disconnected"; value: string; code?: "authRejected" };
 export type Dimensions = { rows: number; cols: number };
-type Message = ArrayBuffer | End | { kind: "connecting" | "ready" } | { kind: "notice"; value: string };
+type Message = ArrayBuffer | End | { kind: "connecting" | "ready" | "auth_rejected" } | { kind: "notice"; value: string };
+/** Rust `terminal::AUTH_REJECTED`와 같은 문구다. */
+export const AUTH_REJECTED = "저장 비밀번호 인증 실패";
 
 export interface LocalTerminalIpc {
   open(size: Dimensions, receive: (message: Message) => void, targetId?: string, remoteEditor?: true, elevation?: ElevationRequest): Promise<string>;
@@ -151,11 +153,14 @@ export function connectLocalTerminal(
       status({ kind: ready ? "running" : "connecting", notice }, id);
       return;
     }
-    if (message.kind !== "exited" && message.kind !== "disconnected") return;
+    // 저장 비밀번호 인증 실패는 구조화된 코드가 붙은 단절로 보인다.
+    const end: End | undefined = message.kind === "auth_rejected" ? { kind: "disconnected", value: AUTH_REJECTED, code: "authRejected" }
+      : message.kind === "exited" || message.kind === "disconnected" ? message : undefined;
+    if (!end) return;
     const sessionId = id;
     stopped = true;
     if (!confirmExit) id = undefined;
-    status(message, sessionId);
+    status(end, sessionId);
   };
 
   const flushSize = (size: Dimensions) => {

@@ -28,8 +28,8 @@ type Stage = "profile" | "identity" | "listBuckets" | "headBucket" | "listObject
   "getObject" | "downloadBody" | "downloadWrite" | "downloadCommit";
 type Failure =
   | Readonly<{
-    kind: "invalidSsoProfile" | "ssoProfileRequired" | "retestRequired" | "accountMismatch" | "invalidRegion" | "invalidBucket" | "invalidResponse" |
-    "credentials" | "ssoLoginRequired" | "loginFailed" | "request" | "timedOut" | "bodyRead" | "checksum" | "destination" | "tls" |
+    kind: "invalidSsoProfile" | "loginProfileUnsupported" | "retestRequired" | "accountMismatch" | "invalidRegion" | "invalidBucket" | "invalidResponse" |
+    "credentials" | "ssoLoginRequired" | "interactiveRequired" | "loginFailed" | "request" | "timedOut" | "bodyRead" | "checksum" | "destination" | "tls" |
     "preconditionFailed" | "alreadyExists"
   }>
   | Readonly<{ kind: "bucketRegionMismatch"; region: string }>

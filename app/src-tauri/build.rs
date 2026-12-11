@@ -13,6 +13,7 @@ fn main() {
         "terminal_close", "terminal_ai_report", "elevation_open", "elevation_open_remote", "workspace_window",
         "connection_test_start", "connection_test_wait", "connection_test_cancel", "connection_save",
         "connection_capabilities", "connection_password_state", "connection_password_set", "connection_password_delete",
+        "vault_search", "vault_import", "vault_reimport", "vault_close",
         "connection_ssh_test_attach",
         "connections_load",
         "register_saved_ssh_host", "trust_saved_ssh_host", "connection_pick_key_file",
@@ -30,7 +31,7 @@ fn main() {
         "editor_sftp_reload", "editor_sftp_save", "editor_sftp_close", "editor_sftp_detach",
         "editor_sftp_upload", "editor_sftp_copy", "editor_sftp_drag", "editor_sftp_move", "editor_sftp_delete",
         "ai_targets", "ai_models", "ai_select", "ai_propose", "ai_decide",
-        "ai_agent_send", "ai_agent_compact", "ai_agent_cancel", "ai_agent_reset", "ai_agent_decide", "ai_agent_screen",
+        "ai_agent_send", "ai_agent_compact", "ai_agent_cancel", "ai_agent_reset", "ai_agent_decide", "ai_agent_decide_all", "ai_agent_screen",
         "ai_cancel_proposal",
         "ai_decisions",
         "ssm_discovery",
@@ -50,7 +51,7 @@ fn main() {
         "ai_session_selection", "ai_session_select", "ai_session_confirm", "ai_session_clear",
         "ai_settings_load", "ai_provider_save", "ai_provider_delete", "ai_provider_key_set", "ai_provider_models",
         "ai_model_save", "ai_model_select",
-        "settings_get", "settings_update",
+        "settings_get", "settings_update", "settings_themes",
     ]);
     let mut attributes = tauri_build::Attributes::new().app_manifest(app);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

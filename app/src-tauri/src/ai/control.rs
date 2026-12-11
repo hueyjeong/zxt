@@ -138,6 +138,7 @@ impl ControlTransport {
                     return Ok(Output::CliExited(code));
                 }
                 Event::Disconnected(error) => return Err(error),
+                Event::AuthRejected => return Err(crate::terminal::AUTH_REJECTED.into()),
                 Event::Notice(_) => continue,
             }
         }

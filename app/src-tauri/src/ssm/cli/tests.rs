@@ -138,14 +138,14 @@ async fn missing_tool_is_attributed_and_pre_cancel_wins() {
     ] {
         let cmd = Command::new(".zxt-no-such-test-executable/nonexistent");
         assert_eq!(
-            capture(cmd, tool, LOOKUP_TIMEOUT, &cancel).await.err(),
+            capture(cmd, tool, LOOKUP_TIMEOUT, &cancel, false).await.err(),
             Some(expected)
         );
     }
     cancel.cancel();
     let cmd = Command::new(".zxt-no-such-test-executable/nonexistent");
     assert_eq!(
-        capture(cmd, Tool::Aws, LOOKUP_TIMEOUT, &cancel).await.err(),
+        capture(cmd, Tool::Aws, LOOKUP_TIMEOUT, &cancel, false).await.err(),
         Some(CliError::Cancelled)
     );
 }
@@ -224,6 +224,31 @@ fn process_fixture() {
             let _ = io::stderr().write_all(&[b'b'; STDERR_LIMIT + 1]);
         }
         Ok("wait") => std::thread::sleep(Duration::from_secs(15)),
+        // `credential_process`처럼 손자를 띄우고 기다린다. 손자는 늦게 표지 파일을 쓴다.
+        Ok(mode @ ("grandchild" | "grandchild-exit")) => {
+            // 손자가 출력 파이프를 물려받으면 캡처가 손자 종료까지 기다리므로 상속을 끊는다.
+            #[cfg(windows)]
+            // SAFETY: 이 프로세스의 표준 핸들에 상속 표시만 지운다.
+            unsafe {
+                use windows_sys::Win32::{Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+                    System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE}};
+                for id in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                    SetHandleInformation(GetStdHandle(id), HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+            let _grandchild = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ssm::cli::tests::process_fixture"])
+                .env("ZXT_SSM_TEST_FIXTURE", "late-mark")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            if mode == "grandchild" { std::thread::sleep(Duration::from_secs(15)); }
+        }
+        Ok("late-mark") => {
+            std::thread::sleep(Duration::from_millis(1500));
+            std::fs::write(std::env::var_os("ZXT_SSM_TEST_MARK").unwrap(), b"alive").unwrap();
+        }
         Ok("bound-credentials") => {
             assert_eq!(
                 std::env::var("AWS_ACCESS_KEY_ID").as_deref(),
@@ -272,7 +297,7 @@ async fn isolated_cli_child_receives_only_bound_credentials() {
     spec.args = vec!["--exact".into(), "ssm::cli::tests::process_fixture".into()];
     let mut cmd = spec.command();
     cmd.env("ZXT_SSM_TEST_FIXTURE", "bound-credentials");
-    let result = capture(cmd, Tool::Aws, LOOKUP_TIMEOUT, &CancellationToken::new()).await;
+    let result = capture(cmd, Tool::Aws, LOOKUP_TIMEOUT, &CancellationToken::new(), false).await;
     assert_eq!(result.unwrap().exit_code, Some(0));
 }
 
@@ -293,7 +318,7 @@ async fn reap_waits_for_the_owned_process_to_exit() {
 #[tokio::test]
 async fn child_pipes_limits_deadline_and_in_flight_cancellation() {
     let cancel = CancellationToken::new();
-    let result = capture(fixture("both"), Tool::Aws, LOOKUP_TIMEOUT, &cancel)
+    let result = capture(fixture("both"), Tool::Aws, LOOKUP_TIMEOUT, &cancel, false)
         .await
         .ok()
         .unwrap();
@@ -306,7 +331,7 @@ async fn child_pipes_limits_deadline_and_in_flight_cancellation() {
     );
     assert_eq!(result.stderr, [b'b'; 48 * 1024]);
     assert_eq!(
-        capture(fixture("excess"), Tool::Aws, LOOKUP_TIMEOUT, &cancel)
+        capture(fixture("excess"), Tool::Aws, LOOKUP_TIMEOUT, &cancel, false)
             .await
             .err(),
         Some(CliError::OutputLimit)
@@ -316,18 +341,49 @@ async fn child_pipes_limits_deadline_and_in_flight_cancellation() {
             fixture("wait"),
             Tool::Aws,
             Duration::from_millis(150),
-            &cancel
+            &cancel,
+            false
         )
         .await
         .err(),
         Some(CliError::TimedOut)
     );
     let (result, ()) = tokio::join!(
-        capture(fixture("wait"), Tool::Aws, LOOKUP_TIMEOUT, &cancel),
+        capture(fixture("wait"), Tool::Aws, LOOKUP_TIMEOUT, &cancel, false),
         async {
             tokio::time::sleep(Duration::from_millis(150)).await;
             cancel.cancel()
         },
     );
     assert_eq!(result.err(), Some(CliError::Cancelled));
+}
+
+#[tokio::test]
+async fn timed_out_user_export_ends_grandchildren_too() {
+    let marks = tempfile::tempdir().unwrap();
+    let mark = marks.path().join("mark");
+    let mut cmd = fixture("grandchild");
+    cmd.env("ZXT_SSM_TEST_MARK", &mark);
+    assert_eq!(
+        capture(cmd, Tool::Aws, Duration::from_millis(500), &CancellationToken::new(), true).await.err(),
+        Some(CliError::TimedOut)
+    );
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert!(!mark.exists());
+}
+
+#[tokio::test]
+async fn successful_user_export_leaves_grandchildren_running() {
+    let marks = tempfile::tempdir().unwrap();
+    let mark = marks.path().join("mark");
+    let mut cmd = fixture("grandchild-exit");
+    cmd.env("ZXT_SSM_TEST_MARK", &mark);
+    // 브라우저 로그인 창이나 자격 캐시 데몬처럼 내보내기 뒤에도 남아야 한다.
+    let captured = capture(cmd, Tool::Aws, LOOKUP_TIMEOUT, &CancellationToken::new(), true).await.unwrap();
+    assert_eq!(captured.exit_code, Some(0));
+    for _ in 0..40 {
+        if mark.exists() { return; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("손자 프로세스가 끝났다");
 }

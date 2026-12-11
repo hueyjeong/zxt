@@ -7,7 +7,11 @@ export type ModelOption = {
   /** 모델 선택에서 묶는 프로바이더 이름과 카탈로그 정보다. */
   provider?: string; info?: ModelInfo | null;
 };
-export type CommandStatus = "pending" | "queued" | "running" | "exited" | "failed" | "rejected" | "skipped";
+/**
+ * `cancelled`는 실행 전 카드가 턴 종료로 실행되지 않았거나(프런트), 실행 중 로컬 명령을 턴 취소로 끝낸 경우(백엔드)다.
+ * `unconfirmed`는 실행 중 SSH 명령의 원격 종료를 확인할 수 없는 경우다.
+ */
+export type CommandStatus = "pending" | "queued" | "running" | "exited" | "failed" | "rejected" | "skipped" | "cancelled" | "unconfirmed";
 export type CommandRisk = "normal" | "danger";
 /** 앞 단계와 잇는 연산자다. `&&`, `||`, `;`·개행, `|`, `&` 순이다. */
 export type CommandOp = "and" | "or" | "then" | "pipe" | "background";
@@ -19,6 +23,8 @@ export type CommandCard = Readonly<{
   title: string; explanation: string | null; steps: readonly CommandStep[] | null; risk: CommandRisk;
   /** 거짓이면 원격 셸 종류를 몰라 POSIX로 추정해 나눈 것이다. */
   shellKnown: boolean;
+  /** 같은 응답의 호출 묶음이다. `index`는 0부터다. `verdict`가 `auto`면 승인 없이 실행한다. */
+  batchId: string; index: number; count: number; verdict: "auto" | "ask";
 }>;
 export type AgentEvent = { kind: "usage"; used: number; window: number } | { kind: "compacted"; before: number; after: number } | { kind: "compactFailed"; message: string }
   | { kind: "screenRequest"; requestId: number } | ({ kind: "command" } & CommandCard);
@@ -107,6 +113,8 @@ export type AiPanelProps = Readonly<{
   onCancel?: (conversationId: number, requestId: number) => Promise<void>;
   onReset?: (conversationId: number) => Promise<void>;
   onDecideCommand?: (conversationId: number, callId: string, allow: boolean) => Promise<void>;
+  /** 묶음에서 화면에 보이고 아직 정하지 않은 항목(`callIds`)을 한 번에 정한다. */
+  onDecideAll?: (conversationId: number, batchId: string, callIds: readonly string[], allow: boolean) => Promise<void>;
   onScreen?: (conversationId: number, requestId: number, screen: ScreenAttachment | null) => Promise<void>;
   onRequestProposal: (request: ProposalRequest, signal: AbortSignal) => Promise<Proposal>;
   onDecideProposal: (decision: ProposalDecision) => Promise<RecordedDecision>;

@@ -96,8 +96,12 @@ pub(super) trait Host {
     async fn targets(&self) -> Result<Vec<Target>>;
     /// 오류는 도구 결과 문구다.
     async fn screen(&self, token: &CancellationToken) -> Result<Screen>;
-    /// 카드의 `실행`이면 참이다. 거부·취소·대화 종료면 거짓이다.
-    async fn decide(&self, calls: Vec<String>, token: &CancellationToken) -> bool;
+    /// 확인 항목의 결정을 받기 시작한다. 이전 묶음의 결정은 버린다.
+    fn open(&self, batch: &str, calls: Vec<String>);
+    /// 항목의 `실행`이면 참이다. 거부·취소·대화 종료면 거짓이다. 미리 받은 결정이 있으면 바로 돌려준다.
+    async fn decide(&self, call: &str, token: &CancellationToken) -> bool;
+    /// 남은 결정을 버린다.
+    fn close(&self);
     async fn run(&self, target: &Target, command: &str, cwd: Option<&str>, token: &CancellationToken) -> Outcome;
 }
 
@@ -115,6 +119,10 @@ pub(super) async fn run_target(config: PathBuf, target: &Target, command: &str, 
 
 struct Item {
     index: usize,
+    batch_id: String,
+    position: usize,
+    count: usize,
+    verdict: &'static str,
     call_id: String,
     target_id: String,
     target: String,
@@ -136,6 +144,7 @@ impl Item {
             call_id: self.call_id.clone(), target: self.target.clone(), command: self.command.clone(), cwd: self.cwd.clone(),
             status, code, detail, output, title: self.title.clone(), explanation: self.explanation.clone(),
             steps: self.steps.clone(), risk: self.risk, shell_known: self.shell_known,
+            batch_id: self.batch_id.clone(), index: self.position, count: self.count, verdict: self.verdict,
         }
     }
 }
@@ -165,8 +174,11 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
     emit: &impl Fn(Event) -> Result<()>, token: &CancellationToken) -> Result<Vec<(usize, String)>> {
     let (blocked, policy) = host.policy();
     let targets = if blocked { Ok(Vec::new()) } else { host.targets().await };
-    let mut items = Vec::with_capacity(calls.len());
-    for (index, args) in calls {
+    let count = calls.len();
+    let batch_id = (*next + 1).to_string();
+    let verdict = if host.auto() { "auto" } else { "ask" };
+    let mut items = Vec::with_capacity(count);
+    for (position, (index, args)) in calls.into_iter().enumerate() {
         *next += 1;
         let target_id = text(args, "targetId").unwrap_or_default();
         let command = text(args, "command").unwrap_or_default();
@@ -181,56 +193,86 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
             else { None };
         let (title, steps, risk, shell_known) = describe(&command, text(args, "title"), found);
         items.push(Item {
-            index, call_id: next.to_string(), target: found.map_or_else(|| target_id.clone(), |target| target.name.clone()), target_id,
+            index, batch_id: batch_id.clone(), position, count, verdict, call_id: next.to_string(), target: found.map_or_else(|| target_id.clone(), |target| target.name.clone()), target_id,
             revision: found.map_or(0, |target| target.revision), command, cwd, skip,
             title, explanation: text(args, "explanation").filter(|text| !text.trim().is_empty()), steps, risk, shell_known,
         });
     }
-    let auto = host.auto();
-    for item in &items {
+    let auto = verdict == "auto";
+    let approvable: Vec<_> = items.iter().filter(|item| item.skip.is_none()).map(|item| item.call_id.clone()).collect();
+    // 카드가 보이기 전에 결정 칸을 열어 둬야 먼저 누른 결정을 잃지 않는다.
+    let asking = !auto && !approvable.is_empty();
+    if asking { host.open(&batch_id, approvable); }
+    // 취소되면 이 future가 버려지므로 결정 칸은 drop에서 닫는다.
+    let _close = asking.then_some(Close(host));
+    run_items(host, &items, policy, emit, token).await
+}
+
+/// 실행 중에 턴이 취소돼 future가 버려지면 카드의 마지막 상태를 보낸다.
+/// 로컬은 자식 트리를 끝내므로 `cancelled`, SSH는 원격 명령이 멈췄는지 알 수 없어 `unconfirmed`다.
+struct Running<'a, F: Fn(Event) -> Result<()>> { item: &'a Item, emit: &'a F, remote: bool, done: bool }
+
+impl<F: Fn(Event) -> Result<()>> Drop for Running<'_, F> {
+    fn drop(&mut self) {
+        if !self.done { let _ = (self.emit)(self.item.card(if self.remote { "unconfirmed" } else { "cancelled" }, None, None, None)); }
+    }
+}
+
+struct Close<'a, H: Host>(&'a H);
+
+impl<H: Host> Drop for Close<'_, H> {
+    fn drop(&mut self) { self.0.close(); }
+}
+
+/// 항목을 순서대로 결정받아 실행한다. 거부·실패·취소 뒤 항목은 기다리지 않고 끝낸다.
+async fn run_items(host: &impl Host, items: &[Item], policy: u64, emit: &impl Fn(Event) -> Result<()>,
+    token: &CancellationToken) -> Result<Vec<(usize, String)>> {
+    for item in items {
         emit(match item.skip {
             Some(reason) => item.card("skipped", None, Some(reason.into()), None),
-            None => item.card(if auto { "queued" } else { "pending" }, None, None, None),
+            None => item.card(if item.verdict == "auto" { "queued" } else { "pending" }, None, None, None),
         })?;
     }
-    let approvable: Vec<_> = items.iter().filter(|item| item.skip.is_none()).map(|item| item.call_id.clone()).collect();
-    if !auto && !approvable.is_empty() && !host.decide(approvable, token).await {
-        let cancelled = token.is_cancelled();
-        let mut results = Vec::with_capacity(items.len());
-        for item in &items {
-            results.push((item.index, match item.skip {
-                Some(reason) => format!("실행 안 함({reason})"),
-                None if cancelled => "취소됨".into(),
-                None => {
-                    emit(item.card("rejected", None, None, None))?;
-                    "사용자가 실행을 거부했습니다".into()
-                }
-            }));
-        }
-        return Ok(results);
-    }
-    // 승인 뒤에 정책이나 대상 설정이 바뀌었으면 실행하지 않는다.
-    let fresh = if approvable_any(&items) { host.targets().await.ok() } else { None };
-    let mut failed = false;
+    let mut stop: Option<String> = None;
     let mut results = Vec::with_capacity(items.len());
-    for item in &items {
-        let reason = if let Some(reason) = item.skip { Some(reason) }
-            else if failed { Some("앞 명령 실패") }
-            else if host.policy() != (false, policy) { Some("정책 변경") }
-            else if !fresh.as_ref().and_then(|targets| targets.iter().find(|target| target.id == item.target_id))
-                .is_some_and(|target| target.revision == item.revision && target.runnable()) { Some("대상 설정 변경") }
-            else { None };
-        if let Some(reason) = reason {
-            if item.skip.is_none() { emit(item.card("skipped", None, Some(reason.into()), None))?; }
-            failed = true;
+    for item in items {
+        let n = item.position + 1;
+        if let Some(reason) = item.skip {
+            stop.get_or_insert_with(|| format!("{n}번째 명령 건너뜀"));
             results.push((item.index, format!("실행 안 함({reason})")));
             continue;
         }
-        let target = fresh.as_ref().and_then(|targets| targets.iter().find(|target| target.id == item.target_id)).unwrap();
+        if token.is_cancelled() { results.push((item.index, "취소됨".into())); continue; }
+        if let Some(reason) = &stop {
+            emit(item.card("skipped", None, Some(reason.clone()), None))?;
+            results.push((item.index, format!("실행 안 함({reason})")));
+            continue;
+        }
+        if item.verdict == "ask" && !host.decide(&item.call_id, token).await {
+            if token.is_cancelled() { results.push((item.index, "취소됨".into())); continue; }
+            emit(item.card("rejected", None, None, None))?;
+            stop = Some(format!("사용자가 {n}번째 명령부터 거부"));
+            results.push((item.index, format!("사용자가 {n}번째 명령부터 거부했습니다")));
+            continue;
+        }
+        // 결정 뒤에 정책이나 대상 설정이 바뀌었으면 실행하지 않는다.
+        let fresh = host.targets().await.ok();
+        let target = fresh.as_ref().and_then(|targets| targets.iter().find(|target| target.id == item.target_id))
+            .filter(|target| target.revision == item.revision && target.runnable());
+        let reason = if host.policy() != (false, policy) { Some("정책 변경") } else if target.is_none() { Some("대상 설정 변경") } else { None };
+        if let Some(reason) = reason {
+            emit(item.card("skipped", None, Some(reason.into()), None))?;
+            stop = Some(format!("{n}번째 명령 건너뜀"));
+            results.push((item.index, format!("실행 안 함({reason})")));
+            continue;
+        }
         emit(item.card("running", None, None, None))?;
+        let target = target.unwrap();
+        let mut running = Running { item, emit, remote: matches!(target.route, Route::Ssh(_)), done: false };
         let outcome = host.run(target, &item.command, item.cwd.as_deref(), token).await;
+        running.done = true;
         let output = Some(bounded(&outcome.output, CARD_OUTPUT));
-        failed = !outcome.ok();
+        if !outcome.ok() { stop = Some(format!("{n}번째 명령 실패")); }
         results.push((item.index, match outcome.end {
             End::Exited(code) => {
                 emit(item.card("exited", Some(code), None, output))?;
@@ -243,8 +285,4 @@ pub(super) async fn run_batch(host: &impl Host, calls: Vec<(usize, &Value)>, nex
         }));
     }
     Ok(results)
-}
-
-fn approvable_any(items: &[Item]) -> bool {
-    items.iter().any(|item| item.skip.is_none())
 }

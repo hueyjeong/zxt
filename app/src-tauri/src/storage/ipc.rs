@@ -16,11 +16,11 @@ use uuid::Uuid;
 use crate::editor::storage_files::{DownloadTarget, open_upload};
 use crate::{
     connections::{profile::MethodRef, with_saved_method},
-    ssm::{AwsCli, CancellationToken, CliError, Scope},
+    ssm::{AwsCli, CancellationToken, CliError, ExternalConfig, ProfileAuth, Scope},
 };
 
 use super::{
-    AwsS3, BucketRow, Downloaded, Error, Failure, ObjectRow, Page, Stage, UploadCondition, VerifiedSsoSelection, check_bucket,
+    AwsS3, BucketRow, Downloaded, Error, Failure, ObjectRow, Page, Stage, UploadCondition, S3Auth, VerifiedSsoSelection, check_bucket,
     compatible::CompatibleS3,
 };
 
@@ -199,7 +199,7 @@ impl StorageIpc {
 
     async fn open_with<F: Future<Output = Result<AwsS3, Error>>>(
         &self, document: Document, request: OpenRequest, directory: PathBuf, cancel: Arc<CancellationToken>,
-        verify: impl FnOnce(String, crate::ssm::DirectSsoConfig) -> F,
+        verify: impl FnOnce(String, S3Auth) -> F,
     ) -> Result<Session, Error> {
         let OpenRequest { id, target_id } = request;
         let check_id = target_id.clone();
@@ -207,7 +207,7 @@ impl StorageIpc {
             let selection = tauri::async_runtime::spawn_blocking(move || verified_selection(&directory, &check_id))
                 .await.map_err(|_| unavailable(Stage::Profile))??;
             let result = async {
-                let client = verify(selection.sso.scope.region().to_owned(), selection.sso.config.clone()).await?;
+                let client = verify(selection.sso.scope.region().to_owned(), selection.sso.auth.clone()).await?;
                 if let Some(location) = &selection.location {
                     client.check_bucket_region(&location.bucket).await?;
                     client.list_objects(&location.bucket, &location.prefix, None).await?;
@@ -219,7 +219,7 @@ impl StorageIpc {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(unavailable(Stage::Profile)),
-            result = tokio::time::timeout(Duration::from_secs(25), operation) =>
+            result = tokio::time::timeout(OPEN_TIMEOUT, operation) =>
                 result.unwrap_or_else(|_| Err(Error::at(Stage::Identity, Failure::TimedOut))),
         };
         let mut registry = self.0.lock().unwrap();
@@ -608,7 +608,8 @@ impl StorageIpc {
     async fn relogin(&self, document: &Document, id: Uuid, directory: PathBuf) -> Result<(), Error> {
         self.relogin_with(document, id, directory, |current, cancel| async move {
             let cli = AwsCli::probe(&cancel).await?;
-            cli.relogin_saved(&current.scope, &crate::ssm::ProfileAuth::Sso(current.config), &cancel).await
+            let S3Auth::Sso(config) = current.auth else { return Err(CliError::SsoLoginNotApplicable) };
+            cli.relogin_saved(&current.scope, &crate::ssm::ProfileAuth::Sso(config), &cancel).await
         }).await
     }
 
@@ -773,6 +774,9 @@ async fn until_closed<T>(
     }
 }
 
+/// S3 열기 전체 한도. 사용자 설정 내보내기 한도(`EXTERNAL_EXPORT_TIMEOUT`)보다 길어야 한다.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(25);
+
 fn unavailable(stage: Stage) -> Error {
     Error::at(stage, Failure::Request)
 }
@@ -794,15 +798,16 @@ fn verified_selection(directory: &std::path::Path, target_id: &str) -> Result<Ve
         CliError::InvalidRegion => Failure::InvalidRegion,
         _ => Failure::InvalidSsoProfile,
     }))?;
-    let config = scope.direct_sso_config().map_err(|error| Error::at(Stage::Profile, match error {
-        // aws login 같은 다른 지원 프로필은 S3에서 쓰지 않는다.
-        CliError::UnsupportedProfile if scope.auth().is_ok() => Failure::SsoProfileRequired,
-        _ => Failure::InvalidSsoProfile,
-    }))?;
-    if config.account != account {
-        return Err(Error::at(Stage::Profile, Failure::AccountMismatch));
-    }
-    Ok(VerifiedStorageSelection { sso: VerifiedSsoSelection { scope, config }, location })
+    let auth = match scope.auth().map_err(|_| Error::at(Stage::Profile, Failure::InvalidSsoProfile))? {
+        ProfileAuth::Sso(config) if config.account != account => return Err(Error::at(Stage::Profile, Failure::AccountMismatch)),
+        ProfileAuth::Sso(config) => S3Auth::Sso(config),
+        ProfileAuth::External(ExternalConfig { interactive: true, .. }) => return Err(Error::at(Stage::Profile, Failure::InteractiveRequired)),
+        // STS 계정은 여는 때 `tested_account_id`와 대조한다.
+        ProfileAuth::External(_) => S3Auth::External { scope: scope.clone(), account },
+        // aws login 프로필은 S3에서 쓰지 않는다.
+        ProfileAuth::Login(_) => return Err(Error::at(Stage::Profile, Failure::LoginProfileUnsupported)),
+    };
+    Ok(VerifiedStorageSelection { sso: VerifiedSsoSelection { scope, auth }, location })
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
@@ -1215,8 +1220,8 @@ pub(crate) fn dispatch<R: tauri::Runtime>(invoke: Invoke<R>) -> bool {
                 .and_then(|directory| webview.state::<StorageIpc>().reserve_open(&document, request.id).map(|cancel| (directory, cancel)));
             resolver.respond_async(async move {
                 let result = match prepared {
-                    Ok((directory, cancel)) => webview.state::<StorageIpc>().open_with(document, request, directory, cancel, |region, config| async move {
-                        AwsS3::for_sso_profile(&region, config).await
+                    Ok((directory, cancel)) => webview.state::<StorageIpc>().open_with(document, request, directory, cancel, |region, auth| async move {
+                        AwsS3::for_profile(&region, auth).await
                     }).await,
                     Err(error) => Err(error),
                 };
@@ -1633,7 +1638,8 @@ mod tests {
             ]);
             let open = |request: OpenRequest| {
               let cancel = state.reserve_open(&document, request.id).unwrap();
-              state.open_with(document.clone(), request, directory.clone(), cancel, |region, config| {
+              state.open_with(document.clone(), request, directory.clone(), cancel, |region, auth| {
+                let S3Auth::Sso(config) = auth else { panic!("SSO 프로필") };
                 let transport = super::super::SharedHttpClient::new(replay.clone());
                 let clock = super::super::SharedTimeSource::new(clock.clone());
                 async move { AwsS3::verified(&region, config, crate::ssm::user_home().unwrap(), transport, clock).await }
@@ -1744,7 +1750,7 @@ mod tests {
             assert_eq!(failed.failure, Failure::TimedOut);
             state.relogin_with(&document, session_id, directory.clone(), |current, _| async move {
                 assert_eq!(current.scope.profile(), "chosen team");
-                assert_eq!(current.config.account, "123456789012");
+                assert!(matches!(current.auth, S3Auth::Sso(config) if config.account == "123456789012"));
                 Ok(())
             }).await.unwrap();
             assert!(state.relogin_with(&document, session_id, directory.clone(), unexpected).await.is_err());
@@ -1779,9 +1785,9 @@ mod tests {
             let open_s3 = || {
                 let opening = request("saved-s3");
                 let cancel = state.reserve_open(&document, opening.id).unwrap();
-                state.open_with(document.clone(), opening, directory.clone(), cancel, |region, config| {
+                state.open_with(document.clone(), opening, directory.clone(), cancel, |region, auth| {
                     assert_eq!(region, "eu-west-1");
-                    assert_eq!(config.account, "123456789012");
+                    assert!(matches!(auth, S3Auth::Sso(config) if config.account == "123456789012"));
                     std::future::ready(Ok(client(&s3_replay)))
                 })
             };
@@ -2001,5 +2007,59 @@ mod tests {
                 .is_err()
         );
         assert_eq!(reply.actual_requests().count(), 1);
+    }
+
+    #[test]
+    fn storage_selection_accepts_external_profiles_with_the_tested_account() {
+        const CHILD: &str = "ZXT_W6B_STORAGE_FIXTURE";
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "storage::ipc::tests::storage_selection_accepts_external_profiles_with_the_tested_account"])
+                .env(CHILD, root.path())
+                .env("HOME", root.path().join("home"))
+                .env("USERPROFILE", root.path().join("profile"))
+                .env("AWS_CONFIG_FILE", root.path().join("config"))
+                .env("AWS_SHARED_CREDENTIALS_FILE", root.path().join("credentials"))
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        };
+        use serde_json::json;
+        let directory = root.join("app");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(root.join("config"), concat!(
+            "[profile mfa]\nrole_arn = arn:aws:iam::123456789012:role/Fixture\nsource_profile = keys\n",
+            "mfa_serial = arn:aws:iam::123456789012:mfa/fixture\n",
+            "[profile login]\nlogin_session = arn:aws:iam::123456789012:root\n",
+        )).unwrap();
+        std::fs::write(root.join("credentials"), "[keys]\naws_access_key_id = synthetic\naws_secret_access_key = synthetic\n").unwrap();
+        let target = |profile: &str| json!({
+            "id": profile, "groupId": "team", "displayName": profile, "defaultMethod": "ssm",
+            "ssm": {"profile": profile, "region": "eu-west-1", "instanceId": "i-01234567"}
+        });
+        let profiles = ["keys", "mfa", "login"];
+        std::fs::write(directory.join("connections.json"), serde_json::to_vec(&json!({
+            "version": 1,
+            "groups": [{"revision": 1, "profile": {"id": "team", "displayName": "Team"}}],
+            "targets": profiles.map(|profile| json!({"revision": 1, "profile": target(profile)})),
+        })).unwrap()).unwrap();
+        for profile in profiles {
+            let input = json!({"version": 2, "targetRevision": 1, "target": target(profile)});
+            crate::connections::probe::save_ssm_fixture(&directory, input, "123456789012");
+        }
+        let selection = verified_selection(&directory, "keys").ok().unwrap();
+        // 여는 때 STS 계정을 이 계정과 대조한다.
+        assert!(selection.sso.auth == S3Auth::External {
+            scope: Scope::new("keys".into(), "eu-west-1".into()).unwrap(), account: "123456789012".into(),
+        });
+        assert_eq!(verified_selection(&directory, "mfa").err().unwrap().failure, Failure::InteractiveRequired);
+        assert_eq!(verified_selection(&directory, "login").err().unwrap().failure, Failure::LoginProfileUnsupported);
+    }
+
+    #[test]
+    fn external_export_gives_up_before_the_open_limit() {
+        assert!(crate::ssm::EXTERNAL_EXPORT_TIMEOUT < OPEN_TIMEOUT);
     }
 }

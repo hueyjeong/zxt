@@ -56,13 +56,15 @@ function commandLabel({ status, code, detail }: CommandCard) {
     case "failed": return "실패";
     case "rejected": return "거부됨";
     case "skipped": return `실행 안 함(${detail ?? ""})`;
+    case "cancelled": return "중단됨";
+    case "unconfirmed": return "종료 미확인";
   }
 }
 
 const STEP_OP: Record<CommandOp, string> = { and: "성공하면", or: "실패하면", then: "이어서", pipe: "출력 전달", background: "동시에" };
 
 function commandTone({ status, code }: CommandCard) {
-  if (status === "pending") return "reviewing";
+  if (status === "pending" || status === "unconfirmed") return "reviewing";
   if (status === "exited" && code === 0) return "approved";
   if (status === "exited" || status === "failed") return "failed";
   return status === "rejected" ? "rejected" : undefined;
@@ -291,6 +293,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
           entries={entries} chat={chat} order={order.current} nextSeq={() => ++sequence.current} fallbackFocus={input}
           onInsertDraft={insertDraft} commands={commands} onDecideCommand={props.onDecideCommand && ((entry, allow) =>
             props.onDecideCommand!(entry.conversationId, entry.card.callId, allow))}
+          onDecideAll={props.onDecideAll && ((entry, allow, callIds) => props.onDecideAll!(entry.conversationId, entry.card.batchId, callIds, allow))}
           proposals={props.proposals} history={props.history} attempted={attempted.current}
           execution={props.execution} onExecuteProposal={props.onExecuteProposal} onStopExecution={props.onStopExecution}
           onRequestProposal={props.onRequestProposal} onDecideProposal={props.onDecideProposal} onReadDecision={props.onReadDecision} />
@@ -328,7 +331,13 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
               setChat({ kind: "failed", message: reply.message });
             } catch (error) {
               if (active.current === request) setChat({ kind: "failed", message: String(error) });
-            } finally { if (active.current === request) active.current = null; }
+            } finally {
+              if (active.current === request) active.current = null;
+              // 턴이 끝나면 실행 전 카드는 실행되지 않는다. 실행 중 카드는 백엔드가 마지막 상태를 보낸다.
+              setCommands((previous) => previous.map((entry) => entry.conversationId === request.conversationId && entry.seq > user
+                && (entry.card.status === "pending" || entry.card.status === "queued")
+                ? { ...entry, card: { ...entry.card, status: "cancelled" } } : entry));
+            }
             return false;
           }}>
           {model && props.onCompact && <ContextRing key={latest.current?.requestId ?? conversation.current} used={usage?.used ?? 0} window={option?.contextWindow ?? usage?.window ?? windowSize}
@@ -486,7 +495,7 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
   </form>{settingsOpen && <AiSettingsDialog onClose={() => { setSettingsOpen(false); refresh?.(); modelMenu.anchor.current?.focus(); }} />}</>;
 }
 
-function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, commands, onDecideCommand, proposals, history,
+function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, commands, onDecideCommand, onDecideAll, proposals, history,
   attempted, execution, onExecuteProposal, onStopExecution, onRequestProposal, onDecideProposal, onReadDecision }:
   Pick<AiPanelProps, "proposals" | "history" | "execution" | "onExecuteProposal" | "onStopExecution" | "onRequestProposal" | "onDecideProposal" | "onReadDecision"> & {
     model: string;
@@ -499,13 +508,15 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     onInsertDraft: (text: string) => void;
     commands: readonly CommandEntry[];
     onDecideCommand?: (entry: CommandEntry, allow: boolean) => Promise<void>;
+    onDecideAll?: (entry: CommandEntry, allow: boolean, callIds: readonly string[]) => Promise<void>;
     attempted: Set<string>;
   }) {
   const [request, setRequest] = useState<ProposalState>({ kind: "idle" });
   const [created, setCreated] = useState<Proposal[]>([]);
   const [decisions, setDecisions] = useState<ReadonlyMap<string, DecisionState>>(new Map());
   const [executing, setExecuting] = useState<string>();
-  const [deciding, setDeciding] = useState<ReadonlySet<number>>(new Set());
+  /** 카드 순번별로 보낸 결정이다. 실행되기 전까지 반대 결정으로 바꿀 수 있다. */
+  const [choices, setChoices] = useState<ReadonlyMap<number, boolean>>(new Map());
   const [commandError, setCommandError] = useState("");
   const pending = useRef<AbortController | null>(null);
   const mounted = useRef(false);
@@ -525,10 +536,15 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
   for (const { proposal } of history ?? []) cards.set(proposal.id, proposal);
   for (const id of cards.keys()) if (!order.has(id)) order.set(id, nextSeq());
 
+  const batches = new Map<string, CommandEntry[]>();
+  for (const command of commands) {
+    const key = `${command.conversationId}:${command.card.batchId}`;
+    batches.set(key, [...batches.get(key) ?? [], command]);
+  }
   const timeline = [
     ...entries.map((entry) => ({ seq: entry.seq, entry, proposal: undefined, command: undefined })),
     ...[...cards.values()].map((proposal) => ({ seq: order.get(proposal.id)!, entry: undefined, proposal, command: undefined })),
-    ...commands.map((command) => ({ seq: command.seq, entry: undefined, proposal: undefined, command })),
+    ...[...batches.values()].map((command) => ({ seq: command[0].seq, entry: undefined, proposal: undefined, command })),
   ].sort((a, b) => a.seq - b.seq);
   // 전송 중인 사용자 메시지 뒤에 이번 턴의 명령 카드를 둔다.
   const pendingSeq = chat.kind === "sending" ? chat.seq : Infinity;
@@ -708,23 +724,34 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     </article>;
   }
 
-  async function decideCommand(command: CommandEntry, allow: boolean) {
-    if (!onDecideCommand || deciding.has(command.seq)) return;
-    const batch = commands.filter((entry) => entry.conversationId === command.conversationId && entry.card.status === "pending").map(({ seq }) => seq);
-    setDeciding((previous) => new Set([...previous, ...batch]));
+  /** 한 항목 또는 묶음의 대기 항목 전체를 정한다. 정한 항목만 잠근다. */
+  async function decideCommand(command: CommandEntry, allow: boolean, all?: readonly CommandEntry[]) {
+    // 묶음 결정은 화면에 보이고 아직 정하지 않은 항목에만, 항목 결정은 같은 결정이 아닐 때만 보낸다.
+    const chosen = (all ?? [command]).filter(({ seq, card }) => card.status === "pending" && card.verdict === "ask"
+      && (all ? !choices.has(seq) : choices.get(seq) !== allow));
+    const targets = chosen.map(({ seq }) => seq);
+    const decide = all ? onDecideAll && (() => onDecideAll(command, allow, chosen.map(({ card }) => card.callId)))
+      : onDecideCommand && (() => onDecideCommand(command, allow));
+    if (!decide || !targets.length) return;
+    const before = choices;
+    setChoices((current) => new Map([...current, ...targets.map((seq) => [seq, allow] as const)]));
     setCommandError("");
     try {
-      await onDecideCommand(command, allow);
+      await decide();
     } catch (error) {
       if (!mounted.current) return;
       setCommandError(String(error));
-      setDeciding((previous) => new Set([...previous].filter((seq) => !batch.includes(seq))));
+      setChoices((current) => {
+        const next = new Map(current);
+        for (const seq of targets) if (before.has(seq)) next.set(seq, before.get(seq)!); else next.delete(seq);
+        return next;
+      });
     }
   }
 
   function commandCard(command: CommandEntry) {
     const { card } = command;
-    const busy = deciding.has(command.seq);
+    const choice = card.status === "pending" ? choices.get(command.seq) : undefined;
     return <article key={`c${command.seq}`} className="a01-card" data-kind="command" aria-label="명령" tabIndex={-1}>
       <header className="a01-card-head">
         <SquareTerminal className="a01-card-icon" aria-hidden="true" />
@@ -733,7 +760,8 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
         {!card.shellKnown && <span className="a01-badge" data-state="failed" data-field="shell">셸 미확인</span>}
         {(!card.steps || card.steps.some((step) => step.risk === "danger"))
           && <span className="a01-badge" data-state="failed" data-field="risk">{card.steps ? "위험" : "분해 불가"}</span>}
-        <span className="a01-badge" data-state={commandTone(card)} role="status">{commandLabel(card)}</span>
+        <span className="a01-badge" data-state={commandTone(card)} role="status">
+          {choice === undefined ? commandLabel(card) : choice ? "실행 예정" : "거부 예정"}</span>
       </header>
       <div className="a01-card-target">
         <span className="a01-tag" title="대상"><SquareTerminal aria-hidden="true" /><span data-field="target">{visibleText(card.target)}</span></span>
@@ -755,10 +783,10 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
         </details>
       </> : <pre className="a01-command-text" data-field="command">{blockText(card.command)}</pre>}
       {card.status === "failed" && card.detail && <p className="a01-inline-alert" data-field="detail">{visibleText(card.detail)}</p>}
-      {card.status === "pending" && onDecideCommand && <div className="a01-card-actions">
-        <button type="button" className="ui-button primary" disabled={busy} onClick={() => void decideCommand(command, true)}>
+      {card.status === "pending" && card.verdict === "ask" && onDecideCommand && <div className="a01-card-actions">
+        <button type="button" className="ui-button primary" disabled={choice === true} onClick={() => void decideCommand(command, true)}>
           <Play aria-hidden="true" />실행</button>
-        <button type="button" className="ui-button" disabled={busy} onClick={() => void decideCommand(command, false)}>
+        <button type="button" className="ui-button" disabled={choice === false} onClick={() => void decideCommand(command, false)}>
           <X aria-hidden="true" />거부</button>
       </div>}
       {!!card.output && <details className="a01-fold">
@@ -768,8 +796,25 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     </article>;
   }
 
+  function commandBatch(batch: readonly CommandEntry[]) {
+    if (batch[0].card.count < 2) return commandCard(batch[0]);
+    const open = batch.some(({ seq, card }) => card.status === "pending" && card.verdict === "ask" && !choices.has(seq));
+    return <section key={`b${batch[0].seq}`} className="a01-card a01-batch" data-kind="batch" aria-label="명령 묶음">
+      <header className="a01-card-head">
+        <span className="a01-card-command">명령 {batch[0].card.count}개</span>
+        {open && onDecideAll && <div className="a01-card-actions">
+          <button type="button" className="ui-button primary" onClick={() => void decideCommand(batch[0], true, batch)}>
+            <Play aria-hidden="true" />모두 실행</button>
+          <button type="button" className="ui-button" onClick={() => void decideCommand(batch[0], false, batch)}>
+            <X aria-hidden="true" />모두 거부</button>
+        </div>}
+      </header>
+      {batch.map(commandCard)}
+    </section>;
+  }
+
   function item({ entry, proposal, command }: (typeof timeline)[number]) {
-    if (command) return commandCard(command);
+    if (command) return commandBatch(command);
     if (proposal) return card(proposal);
     const message = entry!;
     return <div key={`m${message.seq}`} className="a01-msg" data-role={message.message.role} tabIndex={-1}

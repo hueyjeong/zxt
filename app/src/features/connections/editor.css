@@ -20,15 +20,13 @@
 .session-editor .editor-header .icon-button:hover:not(:disabled) { background: var(--bg-hover); }
 
 .session-editor > .editor-form { display: contents; }
-.session-editor > .editor-form > fieldset.editor-body {
+.session-editor > .editor-form > .editor-body {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
-  margin: 0;
   padding: 12px 20px;
-  border: 0;
-  border-radius: 0;
 }
+.session-editor .editor-body > fieldset.editor-lock { min-width: 0; margin: 0; padding: 0; border: 0; border-radius: 0; }
 .session-editor .editor-field { display: grid; gap: 4px; margin-block: 8px; }
 .session-editor .editor-field > label { margin: 0; }
 .session-editor .editor-field > span { color: var(--text-muted); }
@@ -36,6 +34,8 @@
 .session-editor .path-input input { flex: 1; min-width: 0; }
 .session-editor .password-status { display: flex; align-items: center; gap: 4px; }
 .session-editor .password-status output { flex: 1; }
+.session-editor .vault-search { display: flex; flex-direction: column; gap: 4px; }
+.session-editor .vault-search > button { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-editor .editor-field output { overflow-wrap: anywhere; }
 .session-editor .editor-method { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
 .session-editor .editor-method fieldset { margin-block: 8px; }

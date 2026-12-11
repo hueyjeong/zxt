@@ -5,8 +5,8 @@ use tauri::{Manager, Webview, ipc::{Invoke, InvokeBody}};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    connections::{SavedRoute, SavedSsm, profile::{Ssh, SshAuth, SshTransport}, with_saved_route},
-    ssh::registration::confirm_tunnel,
+    connections::{SavedRoute, SavedSsm, profile::{Ssh, SshAuth, SshTransport}, with_saved_route, with_saved_ssh},
+    ssh::{host_trust::{self, Confirm}, registration::confirm_tunnel, terminal::{self, DirectLaunch}},
     workspace_window::EXPIRED,
 };
 
@@ -49,6 +49,34 @@ struct Document {
     /// 저장 터널이 이 문서에서 시작하지 못한 이유다.
     saved: HashMap<String, SavedEnd>,
     autostarted: bool,
+    forward: SshForward,
+    /// 문서가 끝나면 취소된다. 승인 전 전달 준비와 첫 연결 확인을 끊는다.
+    ended: CancellationToken,
+}
+
+/// SSH-over-SSM 접속 계획을 준비한다. `trust`가 있으면 핀이 없을 때 전달을 연 포트로 첫 연결 확인을 한다.
+type PrepareSsh = fn(&Path, &str, &Ssh, &CancellationToken, Option<&Confirm>) -> Result<DirectLaunch, String>;
+
+/// 시험은 가짜 전달을 여는 함수로 바꾼다.
+struct SshForward(PrepareSsh);
+
+impl Default for SshForward {
+    fn default() -> Self {
+        Self(|config, id, ssh, cancel, trust| match trust {
+            Some(trust) => terminal::saved_trusting(config, id, ssh, cancel, trust),
+            None => terminal::saved(config, id, ssh, cancel),
+        })
+    }
+}
+
+/// SSH-over-SSM 대상의 지문이다. 핀이 있으면 AWS를 부르지 않는다.
+/// 핀이 없으면 전달을 열어 첫 연결 확인을 하고, 연 접속 계획을 함께 돌려준다.
+fn ssm_fingerprint(directory: &Path, server: &str, ssh: &Ssh, trust: Option<&Confirm>, prepare: PrepareSsh, cancel: &CancellationToken)
+    -> Result<(String, Option<DirectLaunch>), String>
+{
+    if let Some(fingerprint) = host_trust::pinned(directory, ssh)? { return Ok((fingerprint, None)); }
+    let launch = prepare(directory, server, ssh, cancel, trust)?;
+    Ok((host_trust::required(directory, ssh)?, Some(launch)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +103,14 @@ impl Document {
 pub(crate) enum Forward {
     Ssh(SshChild),
     Ssm(SsmChild),
+}
+
+impl From<SshChild> for Forward {
+    fn from(child: SshChild) -> Self { Self::Ssh(child) }
+}
+
+impl From<SsmChild> for Forward {
+    fn from(child: SsmChild) -> Self { Self::Ssm(child) }
 }
 
 impl Forward {
@@ -187,12 +223,30 @@ fn ssm_host(host: &str) -> Option<String> {
     (!(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))).then(|| host.into())
 }
 
+/// 탭 터널의 로컬 수신 포트다. 비워 둔 요청(0)은 루프백의 빈 포트를 고른다. 고른 포트는 상태의 경로 표시에 나온다.
+fn local_listen(port: u16) -> Result<u16, String> {
+    if port != 0 { return Ok(port); }
+    let pick = || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).and_then(|listener| listener.local_addr());
+    // 일부 Windows 환경은 bind에서 일시적인 WSAEFAULT를 돌려준다. 몇 번만 다시 고른다.
+    let mut result = pick();
+    for _ in 0..5 {
+        if result.is_ok() { break; }
+        thread::sleep(Duration::from_millis(10));
+        result = pick();
+    }
+    result.map(|address| address.port()).map_err(|error| format!("빈 수신 포트 선택: {error}"))
+}
+
+/// 연결 시험 때 저장한 SSM 계정이다. SSM 대상만 저장하고, SSH-over-SSM·RDP·VNC 경로 대상은 없다.
+fn tested_account(directory: &Path, target: &str) -> Result<Option<String>, String> {
+    crate::connections::with_saved_method(directory, target, |_, account| Ok(account.map(str::to_owned)))
+}
+
 /// 저장 터널의 전달 요청이다. SSH는 `-L` 고정, 수신 주소는 127.0.0.1이다.
 fn saved_request(saved: &super::saved::Saved, route: &SavedRoute) -> Result<PortRequest, String> {
     let (listen, port) = (saved.local_port, saved.remote_port);
     match route {
         SavedRoute::Ssh((_, ssh)) => {
-            if !matches!(ssh.transport, SshTransport::Direct {}) { return Err("SSH-over-SSM 전달을 사용할 수 없습니다".into()); }
             if !matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. } | SshAuth::SavedPassword {}) {
                 return Err(super::ssh::AUTH_REQUIRED.into());
             }
@@ -235,7 +289,9 @@ impl PortRequest {
     fn ssh(self, server: String) -> Result<(Route, SshServerPolicy, Option<Protocol>), String> {
         let address = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let result = match self {
+            Self::Remote { listen: 0, .. } => return Err("원격 수신 포트가 필요합니다".into()),
             Self::Local { listen, host, port, protocol } => {
+                let listen = local_listen(listen)?;
                 if protocol == Some(Protocol::Vnc) && !matches!(host.as_str(), "127.0.0.1" | "::1") {
                     return Err("VNC 터널은 SSH 서버의 루프백 서비스만 지원합니다".into());
                 }
@@ -247,7 +303,7 @@ impl PortRequest {
                 (Route::SshRemote { server, listen: address(listen), destination: Destination { host, port } },
                     SshServerPolicy::ExactRemoteLoopback, None)
             }
-            Self::Dynamic { listen } => (Route::SshDynamic { server, listen: address(listen) },
+            Self::Dynamic { listen } => (Route::SshDynamic { server, listen: address(local_listen(listen)?) },
                 SshServerPolicy::DestinationRestrictedSocks, None),
             Self::Ssm { .. } => return Err("SSM 전달은 저장된 SSM 경로에서 시작합니다".into()),
         };
@@ -265,6 +321,9 @@ struct Status {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     desktop: Option<DesktopStatus>,
+    /// 순수 SSM과 SSH-over-SSM 터널이다. 준비 중 표시에 쓴다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ssm: bool,
 }
 
 #[derive(Serialize)]
@@ -321,7 +380,7 @@ fn status(view: View<'_>, owners: Vec<String>, entry: &Entry, target: &str) -> S
             }),
         _ => None,
     };
-    Status { id: view.id.0.to_string(), endpoint: entry.endpoint.clone(), route: route_label(view.route), owners, state, desktop,
+    Status { id: view.id.0.to_string(), endpoint: entry.endpoint.clone(), route: route_label(view.route), owners, state, desktop, ssm: false,
         error: end.map(|end| match &end.cleanup_error {
             Some(error) => format!("{} · 종료 확인 불가: {error}", end.reason),
             None => end.reason.clone(),
@@ -511,6 +570,7 @@ impl TunnelTabs {
         let mut doc = self.0.lock().unwrap();
         if doc.destroyed { return; }
         let window = doc.epoch.to_string();
+        std::mem::take(&mut doc.ended).cancel();
         doc.epoch += 1;
         doc.destroyed = destroyed;
         doc.close_request = None;
@@ -564,7 +624,7 @@ impl TunnelTabs {
 
     /// `trust`는 SSH 서버 키가 등록되지 않았을 때 터널 승인 창보다 먼저 띄우는 첫 연결 확인 창이다.
     fn start_trusting(&self, epoch: u64, directory: &Path, handle: &str, request: PortRequest,
-             trust: Option<&crate::ssh::host_trust::Confirm>,
+             trust: Option<&Confirm>,
              confirm: impl FnOnce(String) -> Result<bool, String>) -> Result<Option<String>, String> {
         let (target, owner, saved) = {
             let doc = self.writable_document(epoch)?;
@@ -578,8 +638,7 @@ impl TunnelTabs {
             return Err("저장된 직접 SSH 대상이 필요합니다".into());
         };
         let (_, ssh) = approved;
-        if !matches!(ssh.transport, SshTransport::Direct {}) { return Err("SSH-over-SSM 전달을 사용할 수 없습니다".into()); }
-        let (route, policy, protocol) = request.ssh(target)?;
+        let (route, policy, protocol) = request.ssh(target.clone())?;
         if !matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. } | SshAuth::SavedPassword {}) {
             return Err(super::ssh::AUTH_REQUIRED.into());
         }
@@ -591,32 +650,66 @@ impl TunnelTabs {
             SshServerPolicy::DestinationRestrictedSocks => "\n승인 전 서버 설정 확인: PermitOpen으로 SOCKS 목적지 제한",
         };
         let service = match protocol { Some(Protocol::Rdp) => "\n서비스: RDP", Some(Protocol::Vnc) => "\n서비스: VNC", None => "" };
-        {
+        let via = match &ssh.transport {
+            SshTransport::Ssm(ssm) => format!("\n전송: SSM · {} · {} · {}", ssm.profile, ssm.region, ssm.instance_id),
+            SshTransport::Direct {} => String::new(),
+        };
+        let (prepare, ended) = {
             let mut doc = self.writable_document(epoch)?;
             if !doc.tunnels.is_open(&owner) { return Err(STALE.into()); }
             if doc.approving { return Err(APPROVAL_PENDING.into()); }
             if doc.entries.len() >= LIMIT { return Err("열 수 있는 터널 수를 초과했습니다".into()); }
             doc.approving = true;
-        }
+            (doc.forward.0, doc.ended.clone())
+        };
         // 첫 연결 확인 창은 터널 수와 문서 확인을 통과한 뒤, 승인 대기 상태에서 띄운다.
-        let fingerprint = match crate::ssh::host_trust::trusted(directory, ssh, crate::ssh::host_trust::Via::Direct,
-            &crate::ssh::host_trust::keyscan, trust, &tokio_util::sync::CancellationToken::new()) {
-            Ok(fingerprint) => fingerprint,
+        // SSH-over-SSM은 핀이 없을 때만 여기서 전달을 열고, 그 접속 계획을 시작에 쓴다.
+        let trusted = match &ssh.transport {
+            SshTransport::Ssm(_) => ssm_fingerprint(directory, &target, ssh, trust, prepare, &ended),
+            SshTransport::Direct {} => host_trust::trusted(directory, ssh, host_trust::Via::Direct,
+                &host_trust::keyscan, trust, &ended).map(|fingerprint| (fingerprint, None)),
+        };
+        let (fingerprint, prepared) = match trusted {
+            Ok(trusted) => trusted,
             Err(error) => {
                 self.0.lock().unwrap().approving = false;
                 return Err(error);
             }
         };
-        let accepted = confirm(format!("{endpoint}\n{fingerprint}\n{}{policy_label}{service}", route_label(&route)));
+        let accepted = confirm(format!("{endpoint}{via}\n{fingerprint}\n{}{policy_label}{service}", route_label(&route)));
+        // 거부하거나 중단하면 잠금을 푼 뒤 접속 계획을 버려 연 전달을 닫는다.
         let mut doc = self.0.lock().unwrap();
         doc.approving = false;
         if doc.destroyed || doc.epoch != epoch || !doc.tunnels.is_open(&owner) { return Err(STALE.into()); }
         doc.ensure_not_closing()?;
         if !accepted? { return Ok(None); }
-        let start = doc.tunnels.begin_ssh(owner, directory, route.clone(), &route, approved, policy)?;
-        // 생성과 핸들 등록을 같은 잠금에서 완료해 문서 종료 뒤 살아남는 자식을 막는다.
-        let (id, result) = start.spawn();
-        doc.tunnels.finish_start(id, result.map(Forward::Ssh)).map_err(|error| error.to_string())?;
+        let prepared = prepared.map(|launch| launch.into_parts().1);
+        let start = doc.tunnels.begin_ssh(owner, directory, route.clone(), &route, approved, policy, prepared)?;
+        let id = start.id;
+        if start.connection.is_some() {
+            // 생성과 핸들 등록을 같은 잠금에서 완료해 문서 종료 뒤 살아남는 자식을 막는다.
+            let (id, result) = start.spawn();
+            doc.tunnels.finish_start(id, result.map(Forward::Ssh)).map_err(|error| error.to_string())?;
+        } else {
+            // 핀이 있는 SSH-over-SSM은 시작 기록만 등록하고 응답한다. 전달은 잠금 밖의 작업이 연다.
+            let (directory, approved) = (directory.to_owned(), approved.clone());
+            let prepare = move |cancel: CancellationToken| async move {
+                let launch = tauri::async_runtime::spawn_blocking(move || {
+                    let launch = prepare(&directory, &target, &approved.1, &cancel, None)?;
+                    // 준비하는 동안 대상이 바뀌었으면 옛 설정으로 연 전달을 잠금 밖에서 버린다.
+                    if !with_saved_ssh(&directory, &target, |current| current.as_ref() == Some(&approved))? {
+                        return Err("승인된 SSH 접속 설정이 변경되었습니다".to_owned());
+                    }
+                    Ok(launch)
+                }).await.map_err(|_| "SSM 전달 준비 작업을 완료할 수 없습니다".to_owned())??;
+                let mut start = start;
+                start.connection = Some(launch.into_parts().1);
+                Ok(move || start.spawn().1)
+            };
+            if let Err(error) = start_ssm_worker(Arc::downgrade(&self.0), epoch, id, prepare) {
+                doc.tunnels.finish_start(id, Err(format!("SSM 시작 작업: {error}"))).map_err(|error| error.to_string())?;
+            }
+        }
         doc.entries.insert(id, Entry { endpoint, protocol });
         doc.tabs.get_mut(handle).unwrap().ids.push(id);
         Ok(Some(id.0.to_string()))
@@ -643,7 +736,7 @@ impl TunnelTabs {
         if cfg!(target_os = "macos") && protocol.is_some() {
             return Err("macOS에서는 SSM 경로의 RDP·VNC를 지원하지 않습니다".into());
         }
-        let route = Route::Ssm { listen: std::net::SocketAddr::from(([127, 0, 0, 1], listen)), node: ssm.target.instance_id.clone(), port, host };
+        let route = Route::Ssm { listen: std::net::SocketAddr::from(([127, 0, 0, 1], local_listen(listen)?)), node: ssm.target.instance_id.clone(), port, host };
         let plan = ForwardPlan::new(&route, &ssm.target)?;
         let endpoint = format!("{} · {} · {}", ssm.target.profile, ssm.target.region, ssm.target.instance_id);
         let service = match protocol { Some(Protocol::Rdp) => "\n서비스: RDP", Some(Protocol::Vnc) => "\n서비스: VNC", None => "" };
@@ -665,6 +758,7 @@ impl TunnelTabs {
         if with_saved_route(directory, &target, |current| current.as_ref() == Some(saved.as_ref()))? != true {
             return Err("승인된 SSM 대상 설정이 변경되었습니다".into());
         }
+        let plan = plan.expect_account(tested_account(directory, &target)?);
         let id = doc.tunnels.begin(owner, route).ok_or(STALE)?;
         doc.entries.insert(id, Entry { endpoint, protocol });
         doc.tabs.get_mut(handle).unwrap().ids.push(id);
@@ -748,7 +842,8 @@ impl TunnelTabs {
             let mut owners: Vec<_> = view.owners.iter().filter_map(|owner| tabs.get(&owner.tab))
                 .map(|tab| tab.label.clone()).collect();
             owners.sort_unstable();
-            Some(status(view, owners, entries.get(id)?, &tab.target))
+            let ssm = !matches!(tab.saved.as_ref(), SavedRoute::Ssh((_, ssh)) if matches!(ssh.transport, SshTransport::Direct {}));
+            Some(Status { ssm, ..status(view, owners, entries.get(id)?, &tab.target) })
         }).collect())
     }
 
@@ -794,15 +889,19 @@ fn saved_error(reason: &str) -> String {
 
 /// 저장할 때 띄우는 승인 창의 본문이다. SSH 서버 키가 등록되지 않았으면 `trust` 창으로 먼저 고정한다.
 fn describe_saved(directory: &Path, saved: &super::saved::Saved, route: &SavedRoute,
-                  trust: Option<&crate::ssh::host_trust::Confirm>) -> Result<String, String> {
+                  trust: Option<&Confirm>, prepare: PrepareSsh, cancel: &CancellationToken) -> Result<String, String> {
     let listen = std::net::SocketAddr::from(([127, 0, 0, 1], saved.local_port));
     match route {
         SavedRoute::Ssh((_, ssh)) => {
             let forward = Route::SshLocal { server: saved.target_id.clone(), listen,
                 destination: Destination { host: saved.host.clone(), port: saved.remote_port } };
             SshPlan::new(&forward, &forward, SshServerPolicy::FixedLocal).map_err(|error| format!("SSH 전달 설정: {error:?}"))?;
-            let fingerprint = crate::ssh::host_trust::trusted(directory, ssh, crate::ssh::host_trust::Via::Direct,
-                &crate::ssh::host_trust::keyscan, trust, &CancellationToken::new())?;
+            // SSH-over-SSM은 핀이 없을 때만 전달을 열어 키를 고정하고, 계획을 버려 전달을 닫는다.
+            let fingerprint = match &ssh.transport {
+                SshTransport::Ssm(_) => ssm_fingerprint(directory, &saved.target_id, ssh, trust, prepare, cancel)?.0,
+                SshTransport::Direct {} => host_trust::trusted(directory, ssh, host_trust::Via::Direct,
+                    &host_trust::keyscan, trust, cancel)?,
+            };
             Ok(format!("{}\n{fingerprint}\n{}", ssh_endpoint(ssh), route_label(&forward)))
         }
         SavedRoute::Ssm(ssm) => {
@@ -906,7 +1005,7 @@ impl TunnelTabs {
 
     /// 새 터널이거나 지문 요소가 바뀐 수정이면 네이티브 승인 창을 한 번 띄우고 그 지문을 저장한다.
     /// 취소하면 `None`이다.
-    fn save_saved(&self, epoch: u64, directory: &Path, draft: SavedDraft, trust: Option<&crate::ssh::host_trust::Confirm>,
+    fn save_saved(&self, epoch: u64, directory: &Path, draft: SavedDraft, trust: Option<&Confirm>,
                   confirm: impl FnOnce(String) -> Result<bool, String>) -> Result<Option<super::saved::Saved>, String> {
         let SavedDraft { id, target_id, host, remote_port, local_port, auto_start } = draft;
         super::saved::valid_fields(&target_id, &host, remote_port, local_port)?;
@@ -920,12 +1019,13 @@ impl TunnelTabs {
         let route = with_saved_route(directory, &target_id, |route| route)?.ok_or(SAVED_ROUTE)?;
         let mut saved = super::saved::Saved { id: id.clone().unwrap_or_default(), target_id, host, remote_port, local_port, auto_start, approval: String::new() };
         saved_request(&saved, &route)?;
-        {
+        let (prepare, ended) = {
             let mut doc = self.writable_document(epoch)?;
             if doc.approving { return Err(APPROVAL_PENDING.into()); }
             doc.approving = true;
-        }
-        let accepted = describe_saved(directory, &saved, &route, trust).and_then(|description| {
+            (doc.forward.0, doc.ended.clone())
+        };
+        let accepted = describe_saved(directory, &saved, &route, trust, prepare, &ended).and_then(|description| {
             saved.approval = super::saved::approval(directory, &saved, &route)?;
             // 자동 시작만 바꾼 수정은 지문이 같아 다시 묻지 않는다.
             if previous.as_ref().is_some_and(|previous| previous.approval == saved.approval) { return Ok(true); }
@@ -954,13 +1054,14 @@ impl TunnelTabs {
     }
 }
 
-// SSM 준비 작업은 등록부 잠금 밖에서 실행한다. 탭이 닫히면 준비를 취소하고 자식을 만들지 않는다.
+// SSM 준비 작업(순수 SSM과 SSH-over-SSM의 전달)은 등록부 잠금 밖에서 실행한다. 탭이 닫히면 준비를 취소하고 자식을 만들지 않는다.
 // `prepare`는 취소 토큰을 받아 자식 생성 함수를 돌려준다. 생성 함수는 같은 시작 기록이 살아 있을 때만 잠금 안에서 호출한다.
-fn start_ssm_worker<F, S>(document: Weak<Mutex<Document>>, epoch: u64, id: TunnelId,
+fn start_ssm_worker<F, S, C>(document: Weak<Mutex<Document>>, epoch: u64, id: TunnelId,
                           prepare: impl FnOnce(CancellationToken) -> F + Send + 'static) -> std::io::Result<thread::JoinHandle<()>>
 where
     F: std::future::Future<Output = Result<S, String>>,
-    S: FnOnce() -> Result<SsmChild, String>,
+    S: FnOnce() -> Result<C, String>,
+    C: Into<Forward>,
 {
     thread::Builder::new().name("ssm-forward-start".into()).spawn(move || {
         let live = || document.upgrade().is_some_and(|document| document.lock().unwrap().starting(epoch, id));
@@ -979,7 +1080,7 @@ where
         let mut doc = document.lock().unwrap();
         if !doc.starting(epoch, id) { return; }
         // 생성과 핸들 등록을 같은 잠금에서 완료해 문서 종료 뒤 살아남는 자식을 막는다.
-        let result = prepared.and_then(|spawn| spawn()).map(Forward::Ssm);
+        let result = prepared.and_then(|spawn| spawn()).map(Into::into);
         if let Err(error) = doc.tunnels.finish_start(id, result) {
             eprintln!("SSM 터널 종료 확인 불가: {error}");
         }

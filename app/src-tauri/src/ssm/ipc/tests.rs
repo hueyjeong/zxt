@@ -63,11 +63,41 @@ fn wire_contract_accepts_only_discovery_and_masks_failures() {
         json!(null)
     );
     assert_eq!(
-        serde_json::to_value(Value::Nodes(vec![])).unwrap(),
-        json!([])
+        serde_json::to_value(Value::Profiles(vec![
+            Profile { name: "corp".into(), kind: ProfileKind::Sso },
+            Profile { name: "console".into(), kind: ProfileKind::Login },
+        ]))
+        .unwrap(),
+        json!([{"name":"corp","kind":"sso"},{"name":"console","kind":"login"}])
+    );
+    let operation = |operation| Request::deserialize(&json!({"document":"d", "request":{
+        "action":"run", "requestId":"1", "operation":operation
+    }})).map(|request| match request.request {
+        Action::Run { operation, .. } => operation,
+        _ => unreachable!(),
+    });
+    assert!(matches!(operation(json!({"kind":"firstLogin","region":"us-east-1"})),
+        Ok(Operation::FirstLogin { region }) if region == "us-east-1"));
+    assert!(matches!(operation(json!({"kind":"installGuide","guide":"plugin"})),
+        Ok(Operation::InstallGuide { guide: aws_install::Guide::Plugin })));
+    // 설치 안내는 열거값만 받는다. URL이나 다른 필드는 거부한다.
+    for bad in [
+        json!({"kind":"installGuide","guide":"https://example.invalid"}),
+        json!({"kind":"installGuide","guide":"awsCli","url":"https://example.invalid"}),
+        json!({"kind":"firstLogin","region":"us-east-1","profile":"other"}),
+    ] {
+        assert!(operation(bad).is_err());
+    }
+    assert_eq!(
+        serde_json::to_value(Value::Nodes(Inventory { caller: Caller {
+            account: "123456789012".into(), arn: "arn:aws:iam::123456789012:user/fixture".into(),
+        }, nodes: vec![] })).unwrap(),
+        json!({"caller":{"account":"123456789012","arn":"arn:aws:iam::123456789012:user/fixture"},"nodes":[]})
     );
     assert_eq!(
-        serde_json::to_value(Value::Nodes(vec![
+        serde_json::to_value(Value::Nodes(Inventory { caller: Caller {
+            account: "123456789012".into(), arn: "arn:aws:iam::123456789012:user/fixture".into(),
+        }, nodes: vec![
             Node {
                 instance_id: "i-0123456789abcdef0".into(),
                 name: None,
@@ -80,13 +110,14 @@ fn wire_contract_accepts_only_discovery_and_masks_failures() {
                 ip: Some("10.0.0.5".into()),
                 platform: Some("Amazon Linux".into()),
             },
-        ]))
+        ] }))
         .unwrap(),
-        json!([
+        json!({"caller":{"account":"123456789012","arn":"arn:aws:iam::123456789012:user/fixture"},"nodes":[
             {"instanceId":"i-0123456789abcdef0"},
             {"instanceId":"i-34567890","name":"web","ip":"10.0.0.5","platform":"Amazon Linux"},
-        ])
+        ]})
     );
+    assert_eq!(Code::from(CliError::InteractiveRequired), Code::InteractiveRequired);
 }
 
 #[test]

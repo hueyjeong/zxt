@@ -5,6 +5,7 @@ import { connectEditor, type EditorCloseState, type EditorConnection, type Edito
 import { createFileModel, defineEditorTheme, editor, EDITOR_THEME } from "./monaco";
 import { FileCode2, GitCompare, RotateCcw, Save, X } from "lucide-react";
 import { useTerminalSettings } from "../settings/settings";
+import { useAppTheme } from "../settings/theme";
 import { IconButton } from "../ui/controls";
 import "./editor.css";
 
@@ -69,6 +70,9 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
   const showingDiff = comparison != null;
   // 글꼴과 크기는 터미널 설정을 따른다.
   const { fontFamily, fontSize } = useTerminalSettings();
+  const theme = useAppTheme();
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
 
   useImperativeHandle(ref, () => ({
     setActive(value) { connection.current?.setActive(value); },
@@ -79,7 +83,7 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
   useLayoutEffect(() => {
     if (!host.current) return;
     const model = createFileModel(binding.file);
-    defineEditorTheme();
+    defineEditorTheme(themeRef.current);
     const view = editor.create(host.current, { ...options, fontFamily, fontSize, model, ariaLabel: binding.file.label });
     const unregister = registerScreen(host.current, () => editorLines(view, binding.file.label));
     const buffer = connectEditor(binding.file, model, binding.transport, setState, false);
@@ -122,6 +126,8 @@ function EditorTabContent({ ref, file, active, readOnly = false, focusRequested,
       original.dispose();
     };
   }, [comparison]);
+
+  useLayoutEffect(() => { if (mono.current) defineEditorTheme(theme); }, [theme]);
 
   useLayoutEffect(() => {
     mono.current?.updateOptions({ fontFamily, fontSize });

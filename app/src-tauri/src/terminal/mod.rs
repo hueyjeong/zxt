@@ -760,6 +760,7 @@ const CHUNK: usize = 16 * 1024;
 const WINDOW: usize = 256 * 1024;
 
 const CLOSED: &str = "세션이 닫혔습니다";
+pub(crate) const AUTH_REJECTED: &str = "저장 비밀번호 인증 실패";
 
 #[cfg(test)]
 impl Drop for Sessions {
@@ -776,6 +777,7 @@ enum End {
     Connecting,
     Ready,
     Notice(String),
+    AuthRejected,
 }
 
 impl Event {
@@ -788,6 +790,7 @@ impl Event {
             Self::Connecting => End::Connecting.body()?,
             Self::Ready { .. } => End::Ready.body()?,
             Self::Notice(notice) => End::Notice(notice).body()?,
+            Self::AuthRejected => End::AuthRejected.body()?,
         })
     }
 }
@@ -800,6 +803,8 @@ pub(crate) enum Event {
     Connecting,
     Ready { account_id: String },
     Notice(String),
+    /// 저장 비밀번호를 건넨 뒤 ssh가 인증 거부로 끝났다. 비밀번호와 출력은 싣지 않는다.
+    AuthRejected,
 }
 
 /// 저장된 로컬 세션의 시작 디렉터리다. 비어 있으면 사용자 홈 디렉터리에서 시작한다.

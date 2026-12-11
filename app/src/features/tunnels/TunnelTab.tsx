@@ -18,6 +18,12 @@ const states = {
   starting: "준비 중", ready: "수신 준비됨", failed: "시작 실패", disconnected: "끊김",
 } satisfies Record<TunnelStatus["state"], string>;
 
+/** 목적지 포트를 채우는 서비스 목록이다. */
+export const SERVICES = {
+  rdp: ["RDP", 3389], vnc: ["VNC", 5900], postgresql: ["PostgreSQL", 5432], mysql: ["MySQL", 3306],
+  redis: ["Redis", 6379], http: ["HTTP", 80], https: ["HTTPS", 443],
+} as const;
+
 export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDesktop, ssoIpc }: Props) {
   const windows = /Windows/.test(navigator.userAgent);
   const [direction, setDirection] = useState<Exclude<TunnelRequest["direction"], "ssm">>("local");
@@ -110,8 +116,14 @@ export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDe
     void run(() => begin(request));
   }
 
-  const service = <label>서비스 <select name="protocol">
-    <option value="">TCP</option><option value="rdp">RDP</option><option value="vnc">VNC</option>
+  // 서비스를 고르면 목적지 포트를 채운다. RDP·VNC는 원격 화면 열기의 프로토콜도 정한다.
+  const service = <label>서비스 <select name="protocol" onChange={event => {
+    const port = event.target.form?.elements.namedItem("port");
+    const chosen = SERVICES[event.target.value as keyof typeof SERVICES];
+    if (chosen && port instanceof HTMLInputElement) port.value = String(chosen[1]);
+  }}>
+    <option value="">TCP</option>
+    {Object.entries(SERVICES).map(([value, [label]]) => <option key={value} value={value}>{label}</option>)}
   </select></label>;
 
   return <section className="tunnel-panel" aria-label="터널">
@@ -120,7 +132,7 @@ export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDe
     {closeState?.kind === "unconfirmed" && <p role="alert">{closeState.error}</p>}
     {method === "ssm" ? <form onSubmit={start}>
       <fieldset disabled={closing || pending}>
-        <label>수신 포트 <input name="listen" type="number" min="1" max="65535" required /></label>
+        <label>수신 포트 <input name="listen" type="number" min="1" max="65535" /></label>
         <label>원격 호스트 <input name="host" defaultValue="" maxLength={253} /></label>
         <label>목적지 포트 <input name="port" type="number" min="1" max="65535" required /></label>
         {service}
@@ -137,7 +149,7 @@ export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDe
             <option value="remote" disabled={windows}>-R 원격</option>
             <option value="dynamic">-D SOCKS</option>
           </select></label>
-          <label>수신 포트 <input name="listen" type="number" min="1" max="65535" required /></label>
+          <label>수신 포트 <input name="listen" type="number" min="1" max="65535" required={direction === "remote"} /></label>
           {direction !== "dynamic" && <>
             <label>목적지 호스트 <input name="host" defaultValue="127.0.0.1" maxLength={253} required /></label>
             <label>목적지 포트 <input name="port" type="number" min="1" max="65535" required /></label>
@@ -155,7 +167,7 @@ export function TunnelTab({ tab, targetId, method, closeState, onShare, onOpenDe
       {tunnels.map(tunnel => {
         const desktop = !closing && !statusError && tunnel.state === "ready" ? tunnel.desktop : undefined;
         return <li key={tunnel.id}>
-          <strong>{tunnel.route}</strong> <span role="status">{states[tunnel.state]}</span>
+          <strong>{tunnel.route}</strong> <span role="status">{tunnel.state === "starting" && tunnel.ssm ? "SSM 전달 준비 중" : states[tunnel.state]}</span>
           <div>{tunnel.endpoint} · 소유 탭: {tunnel.owners.join(", ")}</div>
           {tunnel.error && <div role="alert">{tunnel.error}</div>}
           {tunnel.state === "failed" && ssoExpired(tunnel.error) && requests.current.has(tunnel.id) &&

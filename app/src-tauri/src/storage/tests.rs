@@ -552,7 +552,7 @@ async fn live_s3_object_edit_round_trip() {
         session: std::env::var("ZXT_LIVE_PROFILE_SESSION").ok(),
         scopes: None,
     };
-    let client = AwsS3::for_sso_profile("ap-northeast-1", config).await.expect("SSO 프로필");
+    let client = AwsS3::for_profile("ap-northeast-1", super::S3Auth::Sso(config)).await.expect("SSO 프로필");
     let opened = client.read_object_for_edit(&bucket, &key).await.expect("GetObject 검증");
     assert!(opened.text.contains("S3"));
     let edited = format!("{}라이브 저장 확인\n", opened.text);
@@ -561,4 +561,92 @@ async fn live_s3_object_edit_round_trip() {
     let again = client.read_object_for_edit(&bucket, &key).await.expect("저장 결과 읽기");
     assert_eq!(again.text, edited);
     eprintln!("live S3 편집 통과: {}바이트", edited.len());
+}
+
+#[tokio::test]
+async fn external_credentials_open_only_for_the_tested_account() {
+    for (expected, actual, result) in [
+        (Some("123456789012"), "000000000000", Err(Error::at(Stage::Identity, Failure::AccountMismatch))),
+        (Some("123456789012"), "123456789012", Ok("123456789012".to_owned())),
+        // 연결 시험은 STS 계정을 그대로 돌려주어 저장한다.
+        (None, "000000000000", Ok("000000000000".to_owned())),
+    ] {
+        let transport = replay([caller_identity(actual)]);
+        let provider = SharedCredentialsProvider::new(Credentials::new("synthetic", "synthetic", None, None, "fixture"));
+        let verified = AwsS3::verified_provider("eu-west-1", provider, expected,
+            SharedHttpClient::new(transport.clone()), SharedTimeSource::default()).await;
+        assert_eq!(verified.map(|(_, account)| account), result);
+        assert_eq!(transport.actual_requests().count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn external_export_failures_reach_the_s3_screen() {
+    use aws_credential_types::provider::{ProvideCredentials, future::ProvideCredentials as ProvideFuture};
+    #[derive(Debug)]
+    struct Failing(crate::ssm::CliError);
+    impl ProvideCredentials for Failing {
+        fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+            ProvideFuture::ready(Err(CredentialsError::provider_error(super::auth::ExportFailed(self.0.clone()))))
+        }
+    }
+    use crate::ssm::CliError;
+    for (error, failure) in [
+        // 입력을 기다리다 내보내기 한도를 넘긴 프로필
+        (CliError::InteractiveRequired, Failure::InteractiveRequired),
+        // 다시 내보낸 자격의 STS 계정이 저장 때와 다르다
+        (CliError::CallerChanged, Failure::AccountMismatch),
+        (CliError::AccessDenied, Failure::Credentials),
+    ] {
+        let transport = replay([]);
+        let result = AwsS3::verified_provider("eu-west-1", SharedCredentialsProvider::new(Failing(error)), Some("123456789012"),
+            SharedHttpClient::new(transport.clone()), SharedTimeSource::default()).await;
+        assert_eq!(result.err().map(|error| error.failure), Some(failure));
+        assert_eq!(transport.actual_requests().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn refreshed_external_credentials_from_another_account_stop_s3_requests() {
+    use aws_credential_types::provider::{ProvideCredentials, future::ProvideCredentials as ProvideFuture};
+    // 첫 내보내기는 시험한 계정, 다시 내보낸 자격은 다른 계정이라 `export_external`이 `CallerChanged`를 낸다.
+    #[derive(Debug, Default)]
+    struct Refreshing(std::sync::atomic::AtomicUsize);
+    impl ProvideCredentials for Refreshing {
+        fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+            ProvideFuture::ready(match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Ok(Credentials::new("synthetic", "synthetic", None, None, "fixture")),
+                _ => Err(CredentialsError::provider_error(super::auth::ExportFailed(crate::ssm::CliError::CallerChanged))),
+            })
+        }
+    }
+    let transport = replay([caller_identity("123456789012")]);
+    let (client, _) = AwsS3::verified_provider("eu-west-1", SharedCredentialsProvider::new(Refreshing::default()),
+        Some("123456789012"), SharedHttpClient::new(transport.clone()), SharedTimeSource::default()).await.unwrap();
+    assert_eq!(client.list_buckets(None).await.err().map(|error| error.failure), Some(Failure::AccountMismatch));
+    // STS 한 번 뒤 S3 요청은 나가지 않는다.
+    assert_eq!(transport.actual_requests().count(), 1);
+}
+
+#[tokio::test]
+async fn account_mismatch_is_remembered_without_exporting_again() {
+    use aws_credential_types::provider::{ProvideCredentials, future::ProvideCredentials as ProvideFuture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 내보내기를 흉내 낸다. 호출마다 횟수를 세고 늘 다른 계정이라고 답한다.
+    #[derive(Debug)]
+    struct Exports(std::sync::Arc<AtomicUsize>);
+    impl ProvideCredentials for Exports {
+        fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ProvideFuture::ready(Err(CredentialsError::provider_error(super::auth::ExportFailed(crate::ssm::CliError::CallerChanged))))
+        }
+    }
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let provider = super::auth::StopAfterMismatch::new(Exports(calls.clone()));
+    for _ in 0..3 {
+        let error = provider.provide_credentials().await.unwrap_err();
+        assert_eq!(sdk_error(Stage::ListBuckets, SdkError::<aws_sdk_s3::operation::list_buckets::ListBucketsError, HttpResponse>::construction_failure(error)).failure,
+            Failure::AccountMismatch);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

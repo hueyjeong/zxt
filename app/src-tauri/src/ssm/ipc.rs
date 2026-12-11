@@ -1,4 +1,4 @@
-use super::{AwsCli, CancellationToken, CliError, Scope};
+use super::{AwsCli, CancellationToken, CliError, ProfileKind, Scope, aws_install, session};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -24,6 +24,7 @@ enum Code {
     AwsCliUpgradeRequired,
     PluginMissing,
     CallerChanged,
+    InteractiveRequired,
     InvalidProfile,
     ProfileNotFound,
     UnsupportedProfile,
@@ -48,6 +49,7 @@ impl From<CliError> for Code {
             CliError::AwsCliUpgradeRequired { .. } => Self::AwsCliUpgradeRequired,
             CliError::PluginMissing => Self::PluginMissing,
             CliError::CallerChanged => Self::CallerChanged,
+            CliError::InteractiveRequired => Self::InteractiveRequired,
             CliError::InvalidProfile => Self::InvalidProfile,
             CliError::ProfileNotFound => Self::ProfileNotFound,
             CliError::UnsupportedProfile => Self::UnsupportedProfile,
@@ -105,15 +107,36 @@ enum Operation {
     ListProfiles,
     ConfiguredRegion { profile: String },
     ListOnlineNodes { profile: String, region: String },
+    FirstLogin { region: String },
+    InstallGuide { guide: aws_install::Guide },
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Value {
     Empty,
-    Profiles(Vec<String>),
+    Profiles(Vec<Profile>),
     Region(Option<String>),
-    Nodes(Vec<Node>),
+    Nodes(Inventory),
+}
+
+/// 선택 화면에 표시하는 STS 호출자와 노드 목록.
+#[derive(Serialize)]
+struct Inventory {
+    caller: Caller,
+    nodes: Vec<Node>,
+}
+
+#[derive(Serialize)]
+struct Caller {
+    account: String,
+    arn: String,
+}
+
+#[derive(Serialize)]
+struct Profile {
+    name: String,
+    kind: ProfileKind,
 }
 
 #[derive(Serialize)]
@@ -242,12 +265,22 @@ async fn execute(
     if cancel.is_cancelled() {
         return (Err(CliError::Cancelled), None);
     }
+    // 설치 안내는 AWS CLI가 없을 때도 열려야 한다.
+    if let Work::Discover(Operation::InstallGuide { guide }) = work {
+        return (aws_install::open_guide(guide).await.map(|()| Value::Empty), None);
+    }
     let cli = match AwsCli::probe(cancel).await {
         Ok(cli) => cli,
         Err(error) => return (Err(error), None),
     };
     let result = match work {
-        Work::Discover(Operation::ListProfiles) => cli.profiles(cancel).await.map(Value::Profiles),
+        Work::Discover(Operation::ListProfiles) => cli.profiles(cancel).await.map(|profiles| {
+            Value::Profiles(profiles.into_iter().map(|(name, kind)| Profile { name, kind }).collect())
+        }),
+        Work::Discover(Operation::FirstLogin { region }) => {
+            cli.first_login(&region, cancel).await.map(|()| Value::Empty)
+        }
+        Work::Discover(Operation::InstallGuide { .. }) => unreachable!("설치 안내는 CLI 확인 전에 처리한다"),
         Work::Discover(Operation::ConfiguredRegion { profile }) => cli
             .configured_region(&profile, cancel)
             .await
@@ -257,15 +290,19 @@ async fn execute(
                 Ok(scope) => scope,
                 Err(error) => return (Err(error), None),
             };
-            match cli.online_nodes(&scope, cancel).await {
+            match cli.online_inventory(&scope, cancel).await {
                 // 재로그인 권한은 호출자의 오류 인자가 아니라 이 조회 결과에서 발급한다.
                 Err(error @ (CliError::SsoLoginRequired | CliError::CredentialsExpired)) => {
                     return (Err(error), Some(scope));
                 }
                 Err(error) => Err(error),
-                Ok(mut nodes) => cli.apply_name_tags(&mut nodes, cancel).await.map(|()| {
-                    Value::Nodes(
-                        nodes
+                Ok((owner, mut nodes)) => cli.apply_name_tags(&mut nodes, cancel).await.map(|()| {
+                    Value::Nodes(Inventory {
+                        caller: Caller {
+                            account: session::caller_account_id(&owner).to_owned(),
+                            arn: owner.to_string(),
+                        },
+                        nodes: nodes
                             .iter()
                             .map(|node| Node {
                                 instance_id: node.instance_id().to_owned(),
@@ -274,7 +311,7 @@ async fn execute(
                                 platform: node.platform().map(str::to_owned),
                             })
                             .collect(),
-                    )
+                    })
                 }),
             }
         }

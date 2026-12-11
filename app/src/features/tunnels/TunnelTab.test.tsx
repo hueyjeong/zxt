@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { SsoLoginIpc } from "../ssm/ssoLogin";
-import { TunnelTab } from "./TunnelTab";
+import { SERVICES, TunnelTab } from "./TunnelTab";
 import { tunnelIpc } from "./tunnelIpc";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -93,6 +93,8 @@ it.each([
   invoke.mockResolvedValueOnce([]).mockResolvedValueOnce("9");
   await act(async () => root.render(<TunnelTab {...props} method="ssm" />));
   expect(host.querySelector('select:not([name])')).toBeNull();
+  // 순수 SSM은 -L만 지원한다.
+  expect(host.textContent).not.toMatch(/-R|-D|SOCKS/);
   expect(host.textContent).not.toContain("Windows에서 -R");
   const field = (name: string) => host.querySelector<HTMLInputElement | HTMLSelectElement>(`[name="${name}"]`);
   const [listen, address, port, protocol] = ["listen", "host", "port", "protocol"].map(field);
@@ -275,4 +277,48 @@ it.each(["로그인 뒤", "로그인 중"] as const)("%s 탭이 닫히면 같은
   }
   await act(async () => { shared(); });
   expect(invoke.mock.calls.filter(([command]) => command === "tunnel_start")).toHaveLength(1);
+});
+
+it("shows SSM forward preparation while an SSM-backed tunnel starts", async () => {
+  invoke.mockResolvedValueOnce([{ ...tunnel, state: "starting", ssm: true }]);
+  await act(async () => root.render(<TunnelTab {...props} />));
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("SSM 전달 준비 중");
+});
+
+it.each([
+  ["RDP", 3389, "rdp"], ["VNC", 5900, "vnc"], ["PostgreSQL", 5432, undefined], ["MySQL", 3306, undefined],
+  ["Redis", 6379, undefined], ["HTTP", 80, undefined], ["HTTPS", 443, undefined],
+] as const)("서비스 %s를 고르면 목적지 포트 %i를 채운다", async (label, expected, protocol) => {
+  invoke.mockResolvedValueOnce([]).mockResolvedValueOnce("7");
+  await act(async () => root.render(<TunnelTab {...props} />));
+  const select = host.querySelector<HTMLSelectElement>('select[name="protocol"]')!;
+  const value = [...select.options].find(option => option.textContent === label)!.value;
+  await act(async () => {
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(host.querySelector<HTMLInputElement>('input[name="port"]')!.value).toBe(String(expected));
+  host.querySelector<HTMLInputElement>('input[name="listen"]')!.value = "15000";
+  await act(async () => host.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+  expect(invoke).toHaveBeenNthCalledWith(2, "tunnel_start", {
+    tab: "owned", request: { direction: "local", listen: 15000, host: "127.0.0.1", port: expected, protocol },
+  });
+});
+
+it("서비스 목록은 7종이다", () => {
+  expect(Object.values(SERVICES).map(([label]) => label)).toEqual(["RDP", "VNC", "PostgreSQL", "MySQL", "Redis", "HTTP", "HTTPS"]);
+});
+
+it("starts with an empty listen port and shows the port Rust picked", async () => {
+  vi.useFakeTimers();
+  invoke.mockResolvedValueOnce([]).mockResolvedValueOnce("7")
+    .mockResolvedValue([{ ...tunnel, route: "-L 127.0.0.1:54321 → 127.0.0.1:5432" }]);
+  await act(async () => root.render(<TunnelTab {...props} />));
+  const port = host.querySelector<HTMLInputElement>('input[name="port"]');
+  if (!port) throw new Error("터널 입력이 없습니다");
+  port.value = "5432";
+  await act(async () => host.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+  expect(invoke.mock.calls[1]).toEqual(["tunnel_start", { tab: "owned", request: expect.objectContaining({ direction: "local", listen: 0 }) }]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+  expect(host.textContent).toContain("127.0.0.1:54321");
 });

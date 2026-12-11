@@ -2,11 +2,18 @@ import { useEffect, useRef, useState } from "react";
 
 export type SsmScope = Readonly<{ profile: string; region: string }>;
 export type SsmTarget = SsmScope & Readonly<{ instanceId: string }>;
+export const ssmProfileKinds = ["sso", "login", "static", "process", "role"] as const;
+export type SsmProfileKind = typeof ssmProfileKinds[number];
+export type SsmProfile = Readonly<{ name: string; kind: SsmProfileKind }>;
+export type SsmInstallGuide = "awsCli" | "plugin";
 export type SsmOnlineNode = Readonly<{ instanceId: string; name?: string; ip?: string; platform?: string }>;
+/** 노드 목록을 조회한 STS 호출자. 노드가 없으면 비어 있다. */
+export type SsmCaller = Readonly<{ account: string; arn: string }>;
+export type SsmInventory = Readonly<{ caller: SsmCaller | null; nodes: readonly SsmOnlineNode[] }>;
 /** Rust `ssm::ipc::Code`와 같은 목록이다. */
 export const ssmFailures = [
   "InvalidRequest", "RequestLimit", "Cancelled", "AwsCliMissing", "AwsCliNotV2", "AwsCliUpgradeRequired",
-  "PluginMissing", "CallerChanged", "InvalidProfile", "ProfileNotFound", "UnsupportedProfile", "InvalidRegion",
+  "PluginMissing", "CallerChanged", "InteractiveRequired", "InvalidProfile", "ProfileNotFound", "UnsupportedProfile", "InvalidRegion",
   "InvalidConfiguration", "CredentialsUnavailable", "CredentialsExpired", "SsoLoginRequired", "SsoLoginNotApplicable",
   "AccessDenied", "EndpointUnavailable", "TimedOut", "Unknown",
 ] as const;
@@ -20,15 +27,19 @@ export type SsmResult<T> = { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: Failure };
 
 export type SsmDiscovery = Readonly<{
-  listProfiles: (signal: AbortSignal) => Promise<SsmResult<readonly string[]>>;
+  listProfiles: (signal: AbortSignal) => Promise<SsmResult<readonly SsmProfile[]>>;
+  firstLogin: (region: string, signal: AbortSignal) => Promise<SsmResult<void>>;
+  openInstallGuide: (guide: SsmInstallGuide, signal: AbortSignal) => Promise<SsmResult<void>>;
   configuredRegion: (profile: string, signal: AbortSignal) => Promise<SsmResult<string | null>>;
-  listOnlineNodes: (scope: SsmScope, signal: AbortSignal) => Promise<SsmResult<readonly SsmOnlineNode[]>>;
+  listOnlineNodes: (scope: SsmScope, signal: AbortSignal) => Promise<SsmResult<SsmInventory>>;
   relogin: (scope: SsmScope, cause: ReloginCause, signal: AbortSignal) => Promise<SsmResult<void>>;
 }>;
 
 type Profiles = { kind: "loading" }
-  | { kind: "ready"; values: readonly string[] }
-  | { kind: "error"; error: Failure };
+  | { kind: "ready"; values: readonly SsmProfile[] }
+  | { kind: "error"; error: Failure }
+  | { kind: "logging-in" }
+  | { kind: "login-error"; error: Failure };
 
 type Step = { kind: "idle" }
   | { kind: "region-loading"; profile: string }
@@ -37,7 +48,7 @@ type Step = { kind: "idle" }
   | { kind: "nodes-loading"; scope: SsmScope }
   | { kind: "logging-in"; scope: SsmScope }
   | { kind: "nodes-error"; scope: SsmScope; error: Failure }
-  | { kind: "nodes-ready"; scope: SsmScope; nodes: readonly SsmOnlineNode[]; selectedId: string | null };
+  | { kind: "nodes-ready"; scope: SsmScope; nodes: readonly SsmOnlineNode[]; caller: SsmCaller | null; selectedId: string | null };
 
 export type SsmSelection = Readonly<{
   profiles: Profiles;
@@ -53,7 +64,15 @@ export type SsmSelection = Readonly<{
   chooseNode: (instanceId: string) => void;
   requestRelogin: () => void;
   retry: () => void;
+  /** 프로필이 하나도 없을 때 리전 입력값으로 `default` 프로필을 만든다. */
+  firstLogin: () => void;
+  cancelLogin: () => void;
+  openInstallGuide: (guide: SsmInstallGuide) => void;
+  /** 설치 안내를 열지 못한 마지막 오류. */
+  guideError: Failure | null;
 }>;
+
+export const validRegion = (value: string) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
 
 async function resultOf<T>(request: () => Promise<SsmResult<T>>): Promise<SsmResult<T>> {
   try {
@@ -64,19 +83,22 @@ async function resultOf<T>(request: () => Promise<SsmResult<T>>): Promise<SsmRes
 }
 
 export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelectionChange?: () => void): SsmSelection {
-  const { listProfiles, configuredRegion, listOnlineNodes, relogin } = discovery;
+  const { listProfiles, configuredRegion, listOnlineNodes, relogin, firstLogin, openInstallGuide } = discovery;
   const [profiles, setProfiles] = useState<Profiles>({ kind: "loading" });
   const [step, setStep] = useState<Step>({ kind: "idle" });
   const [regionEdit, setRegionEdit] = useState<string | null>(null);
   const [profileAttempt, setProfileAttempt] = useState(0);
+  const [guideError, setGuideError] = useState<Failure | null>(null);
   const login = useRef<AbortController | null>(null);
   const nodeLookup = useRef<AbortController | null>(null);
+  const loggedInProfile = useRef<string | null>(null);
 
   useEffect(() => () => {
     login.current?.abort();
     nodeLookup.current?.abort();
     login.current = null;
     nodeLookup.current = null;
+    loggedInProfile.current = null;
   }, [enabled]);
 
   useEffect(() => {
@@ -91,6 +113,15 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
     void resultOf(() => listProfiles(signal)).then((result) => {
       if (signal.aborted) return;
       setProfiles(result.ok ? { kind: "ready", values: result.value } : { kind: "error", error: result.error });
+      // 첫 로그인으로 만든 프로필을 바로 골라 노드 목록까지 이어 간다.
+      // 목록 읽기가 실패하면 다시 시도할 때도 새 프로필을 고르도록 남겨 둔다.
+      if (!result.ok) return;
+      const created = loggedInProfile.current;
+      loggedInProfile.current = null;
+      if (created && result.value.some((item) => item.name === created)) {
+        setRegionEdit(null);
+        setStep({ kind: "region-loading", profile: created });
+      }
     });
     return () => controller.abort();
   }, [enabled, listProfiles, profileAttempt]);
@@ -118,7 +149,7 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
         if (signal.aborted) return;
         retainExpired = !result.ok && reloginCause(result.error);
         advance(result.ok
-          ? { kind: "nodes-ready", scope, nodes: result.value, selectedId: null }
+          ? { kind: "nodes-ready", scope, nodes: result.value.nodes, caller: result.value.caller, selectedId: null }
           : { kind: "nodes-error", scope, error: result.error });
       });
     }
@@ -134,6 +165,7 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
   const profile = scope?.profile ?? ("profile" in step ? step.profile : "");
   const region = scope?.region ?? "";
   const regionInput = regionEdit ?? region;
+  const noProfiles = (profiles.kind === "ready" && profiles.values.length === 0) || profiles.kind === "login-error";
   const regionPending = regionInput.trim() !== region;
   const selection: SsmTarget | null = !regionPending && step.kind === "nodes-ready" && step.selectedId !== null
     ? { ...step.scope, instanceId: step.selectedId }
@@ -143,13 +175,16 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
     profiles, step, profile, region, selection,
     regionInput, regionPending,
     editRegion(value: string) {
-      if (!profile) return;
+      if (!profile) {
+        if (noProfiles) setRegionEdit(value);
+        return;
+      }
       if (value.trim() !== region) onSelectionChange?.();
       setRegionEdit(value);
     },
     chooseProfile(value: string) {
       if (value === profile) return;
-      if (value && (profiles.kind !== "ready" || !profiles.values.includes(value))) return;
+      if (value && (profiles.kind !== "ready" || !profiles.values.some((item) => item.name === value))) return;
       onSelectionChange?.();
       setRegionEdit(null);
       login.current?.abort();
@@ -197,7 +232,37 @@ export function useSsmSelection(discovery: SsmDiscovery, enabled = true, onSelec
         nodeLookup.current?.abort();
         nodeLookup.current = null;
         setStep({ kind: "nodes-loading", scope: step.scope });
-      } else if (profiles.kind === "error") setProfileAttempt((attempt) => attempt + 1);
+      } else if (profiles.kind === "error" || profiles.kind === "login-error") setProfileAttempt((attempt) => attempt + 1);
     },
+    firstLogin() {
+      const target = regionInput.trim();
+      if (login.current || !noProfiles || !validRegion(target)) return;
+      const controller = new AbortController();
+      login.current = controller;
+      setProfiles({ kind: "logging-in" });
+      void resultOf(() => firstLogin(target, controller.signal)).then((result) => {
+        if (controller.signal.aborted) return;
+        login.current = null;
+        if (!result.ok) {
+          setProfiles({ kind: "login-error", error: result.error });
+          return;
+        }
+        loggedInProfile.current = "default";
+        setRegionEdit(null);
+        setProfileAttempt((attempt) => attempt + 1);
+      });
+    },
+    cancelLogin() {
+      if (profiles.kind !== "logging-in") return;
+      login.current?.abort();
+      login.current = null;
+      setProfiles({ kind: "ready", values: [] });
+    },
+    openInstallGuide(guide: SsmInstallGuide) {
+      setGuideError(null);
+      void resultOf(() => openInstallGuide(guide, new AbortController().signal))
+        .then((result) => setGuideError(result.ok ? null : result.error));
+    },
+    guideError,
   };
 }

@@ -36,6 +36,8 @@ pub enum CliError {
     InvalidRegion,
     InvalidTarget,
     CallerChanged,
+    /// MFA 코드나 입력을 기다리는 프로필이다. 앱은 입력을 넘기지 않는다.
+    InteractiveRequired,
     InvalidConfiguration,
     CredentialsUnavailable,
     CredentialsExpired,
@@ -101,6 +103,8 @@ pub struct CommandSpec {
     tool: Tool,
     program: Arc<Path>,
     config: Option<(PathBuf, Arc<super::home::CliHome>)>,
+    /// 사용자 실제 설정 파일과 자격 파일. `External` 내보내기만 쓴다.
+    user_files: Option<(PathBuf, PathBuf)>,
     bound: Option<(super::Scope, Arc<super::Credentials>)>,
     args: Vec<String>,
 }
@@ -187,6 +191,7 @@ impl CommandSpec {
             tool: Tool::Aws,
             program: program.clone(),
             config: None,
+            user_files: None,
             bound: None,
             args,
         }
@@ -197,6 +202,7 @@ impl CommandSpec {
             tool,
             program,
             config: None,
+            user_files: None,
             bound: None,
             args: vec!["--version".into()],
         }
@@ -204,6 +210,11 @@ impl CommandSpec {
 
     pub(super) fn with_config(mut self, path: &Path, home: Arc<super::home::CliHome>) -> Self {
         self.config = Some((path.into(), home));
+        self
+    }
+
+    pub(super) fn with_user_files(mut self, config: PathBuf, credentials: PathBuf) -> Self {
+        self.user_files = Some((config, credentials));
         self
     }
 
@@ -220,6 +231,10 @@ impl CommandSpec {
         if let Some((path, home)) = &self.config {
             home.env(&mut set);
             super::export_env(path, &mut set);
+        }
+        if let Some((config, credentials)) = &self.user_files {
+            set("AWS_CONFIG_FILE", config.as_os_str());
+            set("AWS_SHARED_CREDENTIALS_FILE", credentials.as_os_str());
         }
         if let Some((scope, credentials)) = &self.bound {
             credentials.env(scope.region(), set);
@@ -255,12 +270,13 @@ impl CommandSpec {
         if let Some((_, credentials)) = &self.bound {
             credentials.require_current()?;
         }
-        capture(self.command(), self.tool, timeout, cancel).await
+        // 사용자 설정 내보내기는 `credential_process`가 띄운 자손까지 한도에서 끝낸다.
+        capture(self.command(), self.tool, timeout, cancel, self.user_files.is_some()).await
     }
 
     #[cfg(test)]
     pub(super) async fn capture_fixture(&self, cancel: &CancellationToken, timeout: Duration) -> Result<Captured, CliError> {
-        capture(self.command(), self.tool, timeout, cancel).await
+        capture(self.command(), self.tool, timeout, cancel, false).await
     }
 
     pub(super) async fn capture_in(
@@ -270,7 +286,7 @@ impl CommandSpec {
     ) -> Result<Captured, CliError> {
         let mut cmd = self.command();
         cmd.current_dir(cwd);
-        capture(cmd, self.tool, LOOKUP_TIMEOUT, cancel).await
+        capture(cmd, self.tool, LOOKUP_TIMEOUT, cancel, false).await
     }
 
     pub(super) async fn login_with_config(
@@ -282,7 +298,7 @@ impl CommandSpec {
         if let Some(cache) = login_cache {
             command.env("AWS_LOGIN_CACHE_DIRECTORY", cache);
         }
-        capture(command, self.tool, LOGIN_TIMEOUT, cancel).await?.success()?;
+        capture(command, self.tool, LOGIN_TIMEOUT, cancel, false).await?.success()?;
         Ok(())
     }
 }
@@ -308,9 +324,14 @@ async fn capture(
     tool: Tool,
     time_limit: Duration,
     cancel: &CancellationToken,
+    tree: bool,
 ) -> Result<Captured, CliError> {
+    use crate::ai::agent::command::tree::{self, Tree};
     if cancel.is_cancelled() {
         return Err(CliError::Cancelled);
+    }
+    if tree {
+        tree::configure(&mut cmd);
     }
 
     let mut child = cmd
@@ -324,6 +345,19 @@ async fn capture(
             (io::ErrorKind::NotFound, Tool::Plugin) => CliError::PluginMissing,
             _ => CliError::ProcessIo,
         })?;
+    /// 놓지 않고 버리면 남은 자손을 모두 끝낸다(Windows 작업 개체, Unix 프로세스 그룹).
+    struct KillTree(Option<Tree>);
+    impl Drop for KillTree {
+        fn drop(&mut self) { if let Some(tree) = &self.0 { tree.kill(); } }
+    }
+    let tree = match tree.then(|| Tree::adopt(&child)).transpose() {
+        Ok(tree) => KillTree(tree),
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(CliError::ProcessIo);
+        }
+    };
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let read_result = async {
@@ -346,6 +380,15 @@ async fn capture(
             result.unwrap_or(Err(CliError::TimedOut))
         }
     };
+    match &result {
+        // 성공한 내보내기는 도구가 띄운 브라우저 로그인 창과 자격 캐시 데몬을 남긴다.
+        Ok(captured) if captured.exit_code == Some(0) => {
+            let mut tree = tree;
+            if let Some(tree) = tree.0.take() { tree.release(); }
+        }
+        // 한도 초과·취소·실패는 자식을 거두기 전에 자손까지 끝낸다.
+        _ => drop(tree),
+    }
     if result.is_err() {
         reap(&mut child).await?;
     }

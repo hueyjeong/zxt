@@ -1,6 +1,47 @@
 use super::CliError;
 use std::{fs, io, path::Path};
 
+/// 설치 안내를 열 도구. WebView는 이 값만 고르고 URL은 넘기지 못한다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Guide {
+    AwsCli,
+    Plugin,
+}
+
+impl Guide {
+    pub(super) fn url(self) -> &'static str {
+        match self {
+            Self::AwsCli => "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html",
+            Self::Plugin if cfg!(windows) => "https://docs.aws.amazon.com/systems-manager/latest/userguide/install-plugin-windows.html",
+            Self::Plugin if cfg!(target_os = "macos") => "https://docs.aws.amazon.com/systems-manager/latest/userguide/install-plugin-macos-overview.html",
+            Self::Plugin => "https://docs.aws.amazon.com/systems-manager/latest/userguide/install-plugin-linux-overview.html",
+        }
+    }
+}
+
+/// 고정된 공식 설치 안내를 OS 기본 브라우저로 연다.
+pub(super) async fn open_guide(guide: Guide) -> Result<(), CliError> {
+    #[cfg(windows)]
+    let opener = super::plugin::directory(windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW)
+        .map_err(|_| CliError::ProcessIo)?
+        .join("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let opener = "/usr/bin/xdg-open";
+    // 브라우저가 닫힐 때까지 돌아오지 않는 여는 프로그램이 있어 기다리지 않는다. 끝난 자식은 tokio가 회수한다.
+    // explorer.exe는 성공해도 1로 끝날 수 있어 종료 코드도 보지 않는다.
+    tokio::process::Command::new(opener)
+        .arg(guide.url())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|_| CliError::ProcessIo)
+}
+
 pub(super) fn validate(executable: &Path) -> Result<(), CliError> {
     #[cfg(windows)]
     let result =
@@ -143,5 +184,12 @@ mod tests {
             validate().unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+}
+
+#[test]
+fn guide_urls_are_fixed_official_pages() {
+    for guide in [Guide::AwsCli, Guide::Plugin] {
+        assert!(guide.url().starts_with("https://docs.aws.amazon.com/"), "{guide:?}");
     }
 }

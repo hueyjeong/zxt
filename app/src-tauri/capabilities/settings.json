@@ -8,6 +8,7 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-settings-get",
-    "allow-settings-update"
+    "allow-settings-update",
+    "allow-settings-themes"
   ]
 }

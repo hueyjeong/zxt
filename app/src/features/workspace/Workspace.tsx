@@ -21,6 +21,7 @@ import { subscribeRemoteNanoOpen, type RemoteNanoFile } from "../editor/nanoOpen
 import { RdpTab, type RdpTabActions } from "../rdp/RdpTab";
 import { DesktopRouteError, openDesktopProfile, type DesktopPreset, type DesktopProfile } from "../remoteDesktop/desktopProfile";
 import { SettingsDialog } from "../settings/SettingsDialog";
+import { forgetProfiles } from "../settings/settings";
 import { SftpPanel, type SftpPanelActions } from "../sftp/SftpPanel";
 import { sftpError } from "../sftp/sftpIpc";
 import type { SsmTarget } from "../ssm/ssm";
@@ -1251,6 +1252,8 @@ export function Workspace() {
           try {
             if (deleting.kind === "group") await connections.deleteGroup(profile.id, revision, deleting.contents.expected);
             else await connections.deleteTarget(profile.id, revision);
+            forgetProfiles(deleting.kind === "group"
+              ? deleting.contents.expected.flatMap(entry => entry.kind === "target" ? [entry.id] : []) : [profile.id]);
           } catch (failure) {
             await refreshDeleting(failure);
           }

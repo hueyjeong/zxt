@@ -4,7 +4,7 @@ use crate::ssm::{CancellationToken, OnlineNode, Scope, filter_profiles, tests::f
 fn sso(profiles: &Profiles, name: &str) -> DirectSsoConfig {
     match profiles.auth(name).unwrap() {
         ProfileAuth::Sso(config) => config,
-        ProfileAuth::Login(_) => panic!("SSO 프로필이어야 한다"),
+        _ => panic!("SSO 프로필이어야 한다"),
     }
 }
 
@@ -219,13 +219,13 @@ fn aws_login_profiles_export_only_their_login_session() {
     assert_eq!((default.session.as_str(), default.region.as_deref()), (root, Some("ap-northeast-1")));
     assert_eq!(
         ProfileAuth::Login(default).cli_ini_for("default", "us-west-2"),
-        format!("[default]\nlogin_session = {root}\nregion = ap-northeast-1\n")
+        Ok(format!("[default]\nlogin_session = {root}\nregion = ap-northeast-1\n"))
     );
     let ProfileAuth::Login(no_region) = profiles.auth("no-region").unwrap() else { panic!("aws login 프로필") };
     // 갱신에 필요한 리전은 대상 리전으로 채운다.
     assert_eq!(
         ProfileAuth::Login(no_region).cli_ini_for("no-region", "us-west-2"),
-        "[profile \"no-region\"]\nlogin_session = arn:aws:sts::123456789012:assumed-role/Admin/dev@example.com\nregion = us-west-2\n"
+        Ok("[profile \"no-region\"]\nlogin_session = arn:aws:sts::123456789012:assumed-role/Admin/dev@example.com\nregion = us-west-2\n".into())
     );
     for name in [
         "with-keys", "with-sso", "with-role", "not-arn", "spaced", "bad-region",
@@ -263,4 +263,83 @@ fn sso_session_registration_scopes_survive_the_snapshot() {
          sso_region = us-east-1\nsso_start_url = https://example.invalid/start\n"
     );
     assert_eq!(profiles.require("odd"), Err(CliError::UnsupportedProfile));
+}
+
+#[test]
+fn profile_kinds_and_first_login_guard() {
+    let config = "[profile corp]\nsso_account_id = 123456789012\nsso_role_name = Fixture\nsso_region = us-east-1\nsso_start_url = https://example.invalid/start\n\
+        [profile console]\nlogin_session = arn:aws:iam::123456789012:root\n";
+    let profiles = Profiles::parse(config, "").unwrap();
+    assert_eq!(profiles.auth("corp").unwrap().kind(), ProfileKind::Sso);
+    assert_eq!(profiles.auth("console").unwrap().kind(), ProfileKind::Login);
+    assert_eq!(serde_json::to_value([ProfileKind::Sso, ProfileKind::Login]).unwrap(), serde_json::json!(["sso", "login"]));
+    // 첫 로그인은 어떤 종류든 프로필이 하나라도 있으면 사용자 설정을 건드리지 않는다.
+    assert!(!profiles.is_empty());
+    assert!(Profiles::parse("", "").unwrap().is_empty());
+    assert!(!Profiles::parse("", "[default]\naws_access_key_id = synthetic\n").unwrap().is_empty());
+    assert!(!Profiles::parse("[profile web]\nweb_identity_token_file = fixture\n", "").unwrap().is_empty());
+    let spec = fixture_cli().first_login_command("ap-northeast-2");
+    assert_eq!(spec.args(), ["login", "--profile", "default", "--region", "ap-northeast-2", "--no-cli-pager", "--no-cli-auto-prompt"]);
+}
+
+#[tokio::test]
+async fn first_login_rejects_invalid_region_before_any_command() {
+    let cancel = CancellationToken::new();
+    assert_eq!(fixture_cli().first_login("not a region", &cancel).await, Err(CliError::InvalidRegion));
+    let old = crate::ssm::AwsCli(fixture_cli().0, false);
+    assert_eq!(
+        old.first_login("us-east-1", &cancel).await,
+        Err(CliError::AwsCliUpgradeRequired { minimum: "2.32.0" })
+    );
+}
+
+#[test]
+fn static_process_and_role_profiles_are_external() {
+    let role = "role_arn = arn:aws:iam::123456789012:role/Fixture\n";
+    let config = [
+        "[profile static-config]\naws_access_key_id = synthetic\naws_secret_access_key = synthetic\n".to_owned(),
+        "[profile process]\ncredential_process = fixture-process\n".into(),
+        format!("[profile role]\n{role}source_profile = process\n"),
+        format!("[profile mfa-role]\n{role}source_profile = process\nmfa_serial = arn:aws:iam::123456789012:mfa/fixture\n"),
+        format!("[profile role-without-source]\n{role}"),
+        format!("[profile role-from-environment]\n{role}credential_source = Environment\n"),
+        "[profile web]\nweb_identity_token_file = fixture\n".into(),
+        "[profile half-key]\naws_access_key_id = synthetic\n".into(),
+        "[profile empty-mfa]\ncredential_process = fixture-process\nmfa_serial =\n".into(),
+    ]
+    .concat();
+    let credentials = "[static-file]\naws_access_key_id = synthetic\naws_secret_access_key = synthetic\n";
+    let profiles = Profiles::parse(&config, credentials).unwrap();
+    for (name, kind) in [
+        ("static-config", ProfileKind::Static),
+        ("static-file", ProfileKind::Static),
+        ("process", ProfileKind::Process),
+        ("role", ProfileKind::Role),
+        ("mfa-role", ProfileKind::Role),
+    ] {
+        let auth = profiles.auth(name).unwrap();
+        assert_eq!(auth.kind(), kind, "{name}");
+        // 합성 설정과 다시 로그인은 해당하지 않는다.
+        assert_eq!(auth.cli_ini_for(name, "us-west-2"), Err(CliError::SsoLoginNotApplicable));
+    }
+    assert!(matches!(profiles.auth("mfa-role"), Ok(ProfileAuth::External(ExternalConfig { interactive: true, .. }))));
+    assert!(matches!(profiles.auth("role"), Ok(ProfileAuth::External(ExternalConfig { interactive: false, .. }))));
+    assert!(matches!(profiles.auth("empty-mfa"), Ok(ProfileAuth::External(ExternalConfig { interactive: false, .. }))));
+    for name in ["role-without-source", "role-from-environment", "web", "half-key"] {
+        assert_eq!(profiles.require(name), Err(CliError::UnsupportedProfile), "{name}");
+    }
+    assert_eq!(
+        serde_json::to_value([ProfileKind::Static, ProfileKind::Process, ProfileKind::Role]).unwrap(),
+        serde_json::json!(["static", "process", "role"])
+    );
+}
+
+#[tokio::test]
+async fn interactive_external_profiles_stop_before_any_command() {
+    let scope = Scope::new("mfa-role".into(), "us-west-2".into()).unwrap();
+    let auth = ProfileAuth::External(ExternalConfig { kind: ExternalKind::Role, interactive: true });
+    assert_eq!(
+        fixture_cli().source(&scope, &auth, &CancellationToken::new()).await.err(),
+        Some(CliError::InteractiveRequired)
+    );
 }

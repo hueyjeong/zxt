@@ -21,6 +21,60 @@ impl std::fmt::Display for LoginRequired {
 }
 impl std::error::Error for LoginRequired {}
 
+/// 사용자 설정으로 자격을 내보내지 못한 이유. `sdk_error`가 화면 오류로 바꾼다.
+#[derive(Debug)]
+pub(super) struct ExportFailed(pub(super) crate::ssm::CliError);
+
+impl std::fmt::Display for ExportFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AWS profile export failed")
+    }
+}
+impl std::error::Error for ExportFailed {}
+
+/// 정적 키·`credential_process`·역할 프로필의 자격을 사용자 실제 설정으로 내보낸다.
+pub(super) struct External {
+    scope: crate::ssm::Scope,
+    /// 저장 때 시험한 계정. 다시 내보낼 때마다 대조한다. 연결 시험이면 없다.
+    expected: Option<String>,
+    cache: ExpiringCache<Credentials, CredentialsError>,
+}
+
+impl std::fmt::Debug for External {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("External")
+    }
+}
+
+/// 만료 시각이 없는 자격도 이 간격마다 다시 내보낸다.
+const EXTERNAL_REFRESH: Duration = Duration::from_secs(15 * 60);
+
+impl External {
+    pub(super) fn new(scope: crate::ssm::Scope, expected: Option<String>) -> Self {
+        Self { scope, expected, cache: ExpiringCache::new(Duration::from_secs(60)) }
+    }
+
+    async fn fetch(&self) -> Result<(Credentials, SystemTime), CredentialsError> {
+        // 열기 한도에 걸려 이 future가 버려지면 `kill_on_drop`이 자식을 끝낸다.
+        let credentials = crate::ssm::export_external(&self.scope, self.expected.as_deref(), &crate::ssm::CancellationToken::new()).await
+            .map_err(|error| CredentialsError::provider_error(ExportFailed(error)))?;
+        let refresh = SystemTime::now() + EXTERNAL_REFRESH;
+        let expiry = credentials.expiry().map_or(refresh, |expiry| expiry.min(refresh));
+        Ok((credentials, expiry))
+    }
+}
+
+impl ProvideCredentials for External {
+    fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+        ProvideFuture::new(async move {
+            if let Some(credentials) = self.cache.yield_or_clear_if_expired(SystemTime::now()).await {
+                return Ok(credentials);
+            }
+            self.cache.get_or_load(|| self.fetch()).await
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Provider {
     client: Client,
@@ -104,6 +158,43 @@ impl ProvideCredentials for Provider {
                 return Ok(credentials);
             }
             self.cache.get_or_load(|| self.fetch()).await
+        })
+    }
+}
+
+/// 계정 불일치를 한 번 본 공급자는 탭이 살아 있는 동안 다시 내보내지 않는다.
+/// 생체 인증 창을 띄우는 `credential_process`가 S3 작업마다 다시 뜨지 않게 한다.
+#[derive(Debug)]
+pub(super) struct StopAfterMismatch<P> {
+    inner: P,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl<P> StopAfterMismatch<P> {
+    pub(super) fn new(inner: P) -> Self {
+        Self { inner, stopped: std::sync::atomic::AtomicBool::new(false) }
+    }
+}
+
+fn mismatch() -> CredentialsError {
+    CredentialsError::provider_error(ExportFailed(crate::ssm::CliError::CallerChanged))
+}
+
+impl<P: ProvideCredentials> ProvideCredentials for StopAfterMismatch<P> {
+    fn provide_credentials<'a>(&'a self) -> ProvideFuture<'a> where Self: 'a {
+        use std::{error::Error as _, sync::atomic::Ordering};
+        ProvideFuture::new(async move {
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(mismatch());
+            }
+            let result = self.inner.provide_credentials().await;
+            if let Err(error) = &result
+                && error.source().and_then(|source| source.downcast_ref::<ExportFailed>())
+                    .is_some_and(|ExportFailed(error)| *error == crate::ssm::CliError::CallerChanged)
+            {
+                self.stopped.store(true, Ordering::SeqCst);
+            }
+            result
         })
     }
 }

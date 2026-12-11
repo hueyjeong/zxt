@@ -301,6 +301,7 @@ impl Probe {
                 Event::Exited(code) => sender.send(Err(format!("셸 시험 출력 또는 종료 상태가 올바르지 않습니다 (종료 코드 {code})")))
                     .map_err(|err| err.to_string()),
                 Event::Disconnected(error) => sender.send(Err(error)).map_err(|err| err.to_string()),
+                Event::AuthRejected => sender.send(Err(super::AUTH_REJECTED.into())).map_err(|err| err.to_string()),
             }
         }, |_| {});
         let result = launched.and_then(|opened| {

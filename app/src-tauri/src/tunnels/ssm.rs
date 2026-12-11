@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     connections::profile::Ssm,
-    ssm::{AwsCli, CliError, ForwardGuard, ForwardPermit, Scope, SessionDocument, SessionLookup, StartRequest, valid_session_id},
+    ssm::{AwsCli, CliError, ForwardGuard, ForwardPermit, Scope, SessionDocument, SessionLookup, StartRequest, VerificationError, VerifiedSession, valid_session_id},
     terminal::remote::start_error,
 };
 
@@ -55,6 +55,8 @@ pub(crate) struct ForwardPlan {
     scope: Scope,
     document: &'static str,
     parameters: String,
+    /// 연결 시험 때 저장한 계정이다. 노드를 조회한 호출자 계정과 다르면 시작하지 않는다.
+    account: Option<String>,
 }
 
 impl ForwardPlan {
@@ -68,7 +70,13 @@ impl ForwardPlan {
             .map_err(|error| format!("SSM 전달 승인: {error:?}"))?;
         let parameters = parameters.to_owned();
         let scope = Scope::new(target.profile.clone(), target.region.clone()).map_err(start_error)?;
-        Ok(Self { listen: plan.listen(), node: node.clone(), scope, document: plan.document(), parameters })
+        Ok(Self { listen: plan.listen(), node: node.clone(), scope, document: plan.document(), parameters, account: None })
+    }
+
+    /// 터미널의 `expect_account`와 같은 계정 대조를 건다.
+    pub(crate) fn expect_account(mut self, account: Option<String>) -> Self {
+        self.account = account;
+        self
     }
 
     pub(crate) fn document(&self) -> &'static str { self.document }
@@ -85,11 +93,12 @@ pub(crate) struct Prepared {
 /// 프로필의 SSO 자격을 내보내고 노드의 온라인 상태와 플러그인을 확인한 뒤 실행 인가를 발급한다.
 /// 실행 인자에는 `--profile`을 넣지 않는다. 내보낸 자격과 격리한 CLI 홈이 범위를 고정한다.
 pub(crate) async fn prepare(plan: ForwardPlan, cancel: &CancellationToken) -> Result<Prepared, String> {
-    let ForwardPlan { listen, node, scope, document, parameters } = plan;
+    let ForwardPlan { listen, node, scope, document, parameters, account } = plan;
     let cli = AwsCli::probe(cancel).await.map_err(start_error)?;
     let online = cli.online_nodes(&scope, cancel).await.map_err(start_error)?
         .into_iter().find(|online| online.instance_id() == node)
         .ok_or_else(|| start_error(CliError::TargetNotConnected))?;
+    online.require_account(account.as_deref()).map_err(start_error)?;
     cli.check_plugin(cancel).await.map_err(start_error)?;
     let mut request = cli.prepare_document_start(&scope, &online,
         SessionDocument::PortForward { document, parameters: &parameters }, cancel).map_err(start_error)?;
@@ -118,6 +127,19 @@ struct RemoteSession {
     request: Mutex<StartRequest>,
 }
 
+/// 세션 조회 한 번의 판정이다. `None`이면 다시 조회한다. 권한 거부는 기다려도 바뀌지 않아 바로 끝낸다.
+fn verified(found: Result<VerifiedSession, VerificationError>, expected: &str) -> Option<Result<String, String>> {
+    match found {
+        Ok(session) if session.session_id() != expected => Some(Err(OWNERSHIP.into())),
+        Ok(session) if session.is_connected() => Some(Ok(session.session_id().into())),
+        Ok(session) if session.is_terminated() => Some(Err("SSM 세션이 종료되었습니다".into())),
+        Err(VerificationError::AccessDenied) => Some(Err(DESCRIBE_DENIED.into())),
+        _ => None,
+    }
+}
+
+const DESCRIBE_DENIED: &str = "IAM 권한 거부: ssm:DescribeSessions";
+
 impl RemoteSession {
     // 요청별 Reason·Owner·Target이 일치하는 단일 세션의 ID만 소유권 근거로 받는다.
     fn verify(&self, expected: &str, cancel: &CancellationToken) -> Result<String, String> {
@@ -127,11 +149,9 @@ impl RemoteSession {
             let found = tauri::async_runtime::block_on(
                 self.cli.verify_session(&request, &self.scope, SessionLookup::Active, cancel));
             drop(request);
-            match found {
-                Ok(session) if session.session_id() != expected => return Err(OWNERSHIP.into()),
-                Ok(session) if session.is_connected() => return Ok(session.session_id().into()),
-                Ok(session) if session.is_terminated() => return Err("SSM 세션이 종료되었습니다".into()),
-                _ => thread::sleep(VERIFY_INTERVAL),
+            match verified(found, expected) {
+                Some(result) => return result,
+                None => thread::sleep(VERIFY_INTERVAL),
             }
         }
         Err("SSM 세션 연결 확인 불가".into())
@@ -295,7 +315,7 @@ impl SsmChild {
                 }
                 let deadline = *self.listen_deadline.get_or_insert_with(|| (Instant::now() + LISTEN_TIMEOUT).min(self.deadline));
                 if Instant::now() >= deadline {
-                    return Err(format!("{LISTENER_OWNERSHIP}: {}", self.listen));
+                    return Err(format!("{LISTENER_OWNERSHIP}: {} · {}", self.listen, self.stalled("수신 소켓")));
                 }
                 return Ok(false);
             }
@@ -303,9 +323,16 @@ impl SsmChild {
             return Ok(true);
         }
         if Instant::now() >= self.deadline {
-            return Err("SSM 포트 전달 확인 시간 초과".into());
+            let stage = if progress.bound.is_none() { "플러그인 출력" } else { "세션 소유 확인" };
+            return Err(format!("SSM 포트 전달 확인 시간 초과 · {}", self.stalled(stage)));
         }
         Ok(false)
+    }
+
+    /// 준비가 멈춘 단계와 시작 뒤 경과 시간이다.
+    fn stalled(&self, stage: &str) -> String {
+        let elapsed = (Instant::now() + READY_TIMEOUT).saturating_duration_since(self.deadline).as_secs();
+        format!("{stage} 단계 · {elapsed}초 경과")
     }
 
     // 종료 직후 남은 출력을 읽을 시간을 준다. 플러그인이 파이프를 쥐고 남아 있으면 한도에서 멈춘다.
@@ -609,6 +636,14 @@ fn fixture_verified(mode: &str, listen: SocketAddr, printed: Option<u16>, verify
         verify,
         terminated.map(|flag| Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)) as Terminate),
     )
+}
+
+/// `open_ssh_forward`와 같은 대기·취소 경로를 가짜 CLI 트리로 실행한다. 플러그인이 수신하고 세션 확인이 통과한다.
+#[cfg(test)]
+pub(crate) fn fixture_ssh_forward(cancel: &CancellationToken, terminated: Arc<std::sync::atomic::AtomicBool>) -> Result<(u16, SsmChild), String> {
+    ready_on_free_port(cancel, || tests::bind_loopback().local_addr(), |listen| {
+        fixture_child("cli", listen, None, Ok(tests::SESSION), Some(terminated.clone()))
+    })
 }
 
 /// `open_ssh_forward`와 같은 대기·취소 경로를 가짜 CLI 트리로 실행한다. 플러그인은 bind 없이 준비 문장을 출력하고,

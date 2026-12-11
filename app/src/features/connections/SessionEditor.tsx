@@ -18,6 +18,7 @@ import { DesktopFields } from "./fields/DesktopFields";
 import { LocalFields } from "./fields/LocalFields";
 import { S3Fields } from "./fields/S3Fields";
 import { SshFields } from "./fields/SshFields";
+import { ProfileAppearance } from "../settings/ProfileAppearance";
 import "./editor.css";
 
 export type SessionEditorProps = EditorActions & Readonly<{
@@ -169,7 +170,8 @@ export function SessionEditor(props: SessionEditorProps) {
           <h2>{title}</h2>
           <IconButton icon={X} label="닫기" small disabled={locked && status.kind !== "closeFailed"} onClick={close} />
         </header>
-        <fieldset className="editor-body" disabled={locked}>
+        {/* fieldset은 스크롤 컨테이너로 쓰면 Chromium에서 스크롤되지 않는다. 스크롤은 div가, 잠금은 fieldset이 맡는다. */}
+        <div className="editor-body"><fieldset className="editor-lock" disabled={locked}>
           <Field label="이름" error={error("displayName")}>
             <input ref={nameInput} value={draft.displayName} onChange={event => editor.setName(event.target.value)} onBlur={() => touch("displayName")} />
           </Field>
@@ -197,7 +199,8 @@ export function SessionEditor(props: SessionEditorProps) {
             {desktop && (draft.defaultMethod === "rdp" || draft.defaultMethod === "vnc") && <DesktopFields kind={draft.defaultMethod}
               desktop={desktop} edit={editor.editDesktop} sshTargets={sshTargets} ssm={ssmView} error={error} touch={touch} />}
           </div>
-        </fieldset>
+          {initial && <ProfileAppearance targetId={initial.id} />}
+        </fieldset></div>
         {sshRun && sshAttempt && sshIpc && <div className="ssh-test-terminal">
           <TerminalView key={sshRun.runId} active focusRequested label="SSH 시험 터미널" ipc={sshIpc} />
           <button type="button" onClick={() => void editor.cancelSshTest(sshAttempt)}>SSH 시험 닫기</button>

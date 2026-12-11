@@ -1,6 +1,6 @@
 use std::{io, path::Path, process::Stdio};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -10,6 +10,18 @@ use zeroize::Zeroizing;
 use super::{Error, MAX_PASSWORD, peer::TrustedFile};
 
 const BW: &str = if cfg!(windows) { "bw.exe" } else { "bw" };
+// 마스터 비밀번호는 이 이름의 자식 환경 변수로만 넘긴다(`bw unlock --passwordenv`).
+const MASTER_ENV: &str = "ZXT_BW_MASTER";
+const MAX_LIST: usize = 4 << 20;
+
+/// 금고 검색 결과의 로그인 항목이다. 비밀번호는 담지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Item {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) username: Option<String>,
+}
 
 pub struct Bitwarden {
     program: TrustedFile,
@@ -56,7 +68,7 @@ impl Bitwarden {
     }
 
     async fn status(&self) -> Result<(), Error> {
-        let (ok, status, _) = self.run(&["status"], 8192).await?;
+        let (ok, status, _) = self.run(&["status"], 8192, None).await?;
         if !ok {
             return Err(Error::VaultFailed);
         }
@@ -78,14 +90,9 @@ impl Bitwarden {
 
     pub(crate) async fn password(&self, item: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
         self.status().await?;
-        let (ok, password, error) = self.run(&["get", "password", item], MAX_PASSWORD).await?;
+        let (ok, password, error) = self.run(&["get", "password", item], MAX_PASSWORD, None).await?;
         if !ok {
-            return Err(match error.trim_ascii() {
-                b"Not found." => Error::ItemMissing,
-                b"Vault is locked." => Error::VaultLocked,
-                b"You are not logged in." => Error::VaultUnauthenticated,
-                _ => Error::VaultFailed,
-            });
+            return Err(failure(&error));
         }
         if password.is_empty() || password.iter().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
             return Err(Error::InvalidPassword);
@@ -93,7 +100,85 @@ impl Bitwarden {
         Ok(password)
     }
 
-    async fn run(&self, args: &[&str], limit: usize) -> Result<(bool, Secret, Secret), Error> {
+    /// 고정 경로 다음에 `PATH`에서 찾는다. 어느 쪽에서 찾든 같은 소유자·ACL 검사를 거친다. 세션 없이 시작한다.
+    pub(crate) fn locate() -> Result<Self, Error> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        Self::first_installed(candidates().into_iter().chain(std::env::split_paths(&path).map(|dir| dir.join(BW))))
+    }
+
+    fn first_installed(paths: impl IntoIterator<Item = std::path::PathBuf>) -> Result<Self, Error> {
+        let path = paths
+            .into_iter()
+            .find(|path| path.is_absolute() && path.symlink_metadata().is_ok())
+            .ok_or(Error::VaultUnavailable)?;
+        Self::new(&path, None)
+    }
+
+    /// 마스터 비밀번호로 잠금을 풀고 세션 키를 이 값에만 둔다. 비밀번호는 자식 환경으로만 간다.
+    pub(crate) async fn unlock(&mut self, master: &str) -> Result<(), Error> {
+        self.session = None;
+        match self.status().await {
+            Ok(()) | Err(Error::VaultLocked) => (),
+            Err(error) => return Err(error),
+        }
+        let (ok, key, error) = self
+            .run(&["unlock", "--passwordenv", MASTER_ENV], 4096, Some((MASTER_ENV, master)))
+            .await?;
+        if !ok {
+            return Err(match error.trim_ascii() {
+                b"Invalid master password." => Error::VaultLocked,
+                other => failure(other),
+            });
+        }
+        let key = std::str::from_utf8(key.trim_ascii()).map_err(|_| Error::VaultFailed)?;
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::VaultFailed);
+        }
+        self.session = Some(Zeroizing::new(key.into()));
+        Ok(())
+    }
+
+    /// `bw lock`으로 세션 키를 무효화하고 메모리에서도 지운다.
+    pub(crate) async fn lock(&mut self) {
+        if self.session.is_some() {
+            let _ = self.run(&["lock"], 8192, None).await;
+        }
+        self.session = None;
+    }
+
+    /// 이름·사용자 이름으로 로그인 항목을 찾는다. 출력의 비밀번호는 읽은 버퍼와 함께 지워진다.
+    pub(crate) async fn search(&self, query: &str) -> Result<Vec<Item>, Error> {
+        let query = query.trim();
+        // `-`로 시작하는 검색어는 CLI 옵션으로 읽힐 수 있다.
+        if query.is_empty() || query.len() > 256 || query.starts_with('-') || query.chars().any(char::is_control) {
+            return Err(Error::InvalidRequest);
+        }
+        self.status().await?;
+        let (ok, output, error) = self.run(&["list", "items", "--search", query], MAX_LIST, None).await?;
+        if !ok {
+            return Err(failure(&error));
+        }
+        let raw: Vec<RawItem> = serde_json::from_slice(&output).map_err(|_| Error::VaultFailed)?;
+        Ok(raw.into_iter().filter_map(RawItem::login).collect())
+    }
+
+    /// 확인 창에 보일 항목 이름과 사용자 이름이다.
+    pub(crate) async fn item(&self, id: &str) -> Result<Item, Error> {
+        if !valid_item(id) {
+            return Err(Error::InvalidRequest);
+        }
+        self.status().await?;
+        let (ok, output, error) = self.run(&["get", "item", id], MAX_LIST, None).await?;
+        if !ok {
+            return Err(failure(&error));
+        }
+        serde_json::from_slice::<RawItem>(&output)
+            .ok()
+            .and_then(RawItem::login)
+            .ok_or(Error::ItemMissing)
+    }
+
+    async fn run(&self, args: &[&str], limit: usize, secret_env: Option<(&str, &str)>) -> Result<(bool, Secret, Secret), Error> {
         let mut command = Command::new(self.program.path());
         command
             .current_dir(
@@ -120,6 +205,7 @@ impl Bitwarden {
                     .as_ref()
                     .map(|key| ("BW_SESSION", key.as_str())),
             )
+            .envs(secret_env)
             .env("NO_COLOR", "1")
             .args(["--raw", "--nointeraction"])
             .args(args)
@@ -153,6 +239,42 @@ impl Bitwarden {
             program: TrustedFile::fixture(path),
             session: Some(Zeroizing::new(session.into())),
         }
+    }
+}
+
+/// `bw`가 실패하며 남긴 표준 오류를 복구 행동이 다른 오류로 나눈다.
+fn failure(error: &[u8]) -> Error {
+    match error.trim_ascii() {
+        b"Not found." => Error::ItemMissing,
+        b"Vault is locked." => Error::VaultLocked,
+        b"You are not logged in." => Error::VaultUnauthenticated,
+        _ => Error::VaultFailed,
+    }
+}
+
+/// `bw` JSON 항목에서 읽는 필드다. `login.password`는 읽지 않는다.
+#[derive(Deserialize)]
+struct RawItem {
+    id: String,
+    name: String,
+    #[serde(rename = "type")]
+    kind: u8,
+    login: Option<RawLogin>,
+}
+
+#[derive(Deserialize)]
+struct RawLogin {
+    username: Option<String>,
+}
+
+impl RawItem {
+    /// 로그인 항목(type 1)만 남긴다.
+    fn login(self) -> Option<Item> {
+        (self.kind == 1 && valid_item(&self.id)).then(|| Item {
+            id: self.id,
+            name: self.name,
+            username: self.login.and_then(|login| login.username),
+        })
     }
 }
 
@@ -202,4 +324,76 @@ pub(crate) fn valid_item(item: &str) -> bool {
                 b.is_ascii_hexdigit()
             }
         })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    const ITEM: &str = "21eb36c3-234d-439d-9e1f-1d3cc5ba8125";
+
+    /// 가짜 `bw`를 임시 폴더에 빌드한다. 세션 없이 시작한다.
+    pub(crate) fn fixture() -> (tempfile::TempDir, Bitwarden) {
+        let dir = tempfile::tempdir().unwrap();
+        let bw = dir.path().join(BW);
+        let source = Path::new(file!()).parent().unwrap().join("tests/bw_fixture.rs");
+        assert!(std::process::Command::new("rustc").arg(source).arg("-o").arg(&bw).status().unwrap().success());
+        let vault = Bitwarden { program: TrustedFile::fixture(&bw), session: None };
+        (dir, vault)
+    }
+
+    pub(crate) fn events(dir: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(dir.path().join("events")).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn unlock_passes_the_master_password_only_through_the_child_environment() {
+        let (dir, mut vault) = fixture();
+        assert_eq!(vault.unlock("wrong-master").await, Err(Error::VaultLocked));
+        assert!(!vault.has_session());
+        vault.unlock("fixture-master").await.unwrap();
+        assert!(vault.has_session());
+        vault.search("fixture").await.unwrap();
+        let log = events(&dir);
+        assert!(log.contains("unlock --raw --nointeraction unlock --passwordenv ZXT_BW_MASTER"), "{log}");
+        assert!(!log.contains("fixture-master") && !log.contains("master-leak"), "{log}");
+        std::fs::write(dir.path().join("mode"), "unauthenticated").unwrap();
+        assert_eq!(vault.unlock("fixture-master").await, Err(Error::VaultUnauthenticated));
+    }
+
+    #[tokio::test]
+    async fn search_keeps_login_items_and_the_response_has_no_password() {
+        let (_dir, mut vault) = fixture();
+        vault.unlock("fixture-master").await.unwrap();
+        let items = vault.search(" fixture ").await.unwrap();
+        assert_eq!(items, [Item { id: ITEM.into(), name: "fixture server".into(), username: Some("deploy".into()) }]);
+        let response = serde_json::to_string(&items).unwrap();
+        assert_eq!(response, format!(r#"[{{"id":"{ITEM}","name":"fixture server","username":"deploy"}}]"#));
+        assert!(!response.contains("only-a-fixture-password"));
+        assert_eq!(vault.item(ITEM).await.unwrap(), items[0]);
+        for query in ["", "  ", "--session", "a\nb"] {
+            assert_eq!(vault.search(query).await, Err(Error::InvalidRequest), "{query:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_locks_the_vault_once_and_forgets_the_session() {
+        let (dir, mut vault) = fixture();
+        vault.unlock("fixture-master").await.unwrap();
+        vault.lock().await;
+        vault.lock().await;
+        assert!(!vault.has_session());
+        assert_eq!(events(&dir).matches("lock\n").count(), 1);
+    }
+
+    #[test]
+    fn path_lookup_applies_the_same_owner_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let copied = temp.path().join(BW);
+        assert!(matches!(Bitwarden::first_installed([copied.clone()]), Err(Error::VaultUnavailable)));
+        std::fs::copy(std::env::current_exe().unwrap(), &copied).unwrap();
+        // 상대 경로는 건너뛰고, 사용자가 쓸 수 있는 폴더의 `bw`는 고정 경로와 같이 거부한다.
+        let paths = [std::path::PathBuf::from(BW), temp.path().join("missing").join(BW), copied];
+        assert!(matches!(Bitwarden::first_installed(paths), Err(Error::UntrustedExecutable)));
+    }
 }

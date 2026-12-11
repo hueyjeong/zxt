@@ -1,18 +1,24 @@
-use crate::{connections::profile::S3, ssm::Scope};
+use crate::{connections::profile::S3, ssm::{ExternalConfig, ProfileAuth, Scope}};
 
 use super::{AwsS3, Error, Failure};
 
 pub(crate) async fn run(s3: &S3) -> Result<String, String> {
     let scope = Scope::new(s3.profile.clone(), s3.region.clone())
         .map_err(|_| "S3 시험: AWS 프로필 또는 리전이 올바르지 않습니다")?;
-    let config = scope.direct_sso_config()
-        .map_err(|_| "S3 시험: 공식 AWS SSO 프로필 설정이 필요합니다")?;
+    let auth = scope.auth().map_err(|_| "S3 시험: 공식 AWS SSO 프로필 설정이 필요합니다")?;
     let result = async {
-        let verified = AwsS3::for_sso_profile_with_account(scope.region(), config).await?;
+        let verified = match auth {
+            ProfileAuth::Sso(config) => AwsS3::for_sso_profile_with_account(scope.region(), config).await?,
+            ProfileAuth::External(ExternalConfig { interactive: true, .. }) => return Err(Error::at(super::Stage::Profile, Failure::InteractiveRequired)),
+            ProfileAuth::External(_) => AwsS3::for_external_profile(scope, None).await?,
+            ProfileAuth::Login(_) => return Err(Error::at(super::Stage::Profile, Failure::LoginProfileUnsupported)),
+        };
         confirm_prefix(verified, s3).await
     }.await;
     result.map_err(|error| match error.failure {
         Failure::SsoLoginRequired => "S3 시험: 선택한 AWS 프로필에 SSO 로그인이 필요합니다".into(),
+        Failure::LoginProfileUnsupported => "S3 시험: aws login 프로필은 S3에서 쓸 수 없습니다".into(),
+        Failure::InteractiveRequired => "S3 시험: 입력이 필요한 AWS 프로필".into(),
         failure => format!("S3 시험 ({:?}): {failure:?}", error.stage),
     })
 }

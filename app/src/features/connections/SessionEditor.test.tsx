@@ -8,15 +8,17 @@ import type { SavedConnections } from "./connectionIpc";
 import type { ConnectionTestDraft, SavedTarget } from "./profiles";
 import { SessionEditor, type SessionEditorProps } from "./SessionEditor";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: () => false }));
 vi.mock("../terminal/TerminalView", () => ({ TerminalView: () => null }));
 vi.mock("../ssm/ssmDiscovery", () => ({
   createSsmDiscovery: () => ({
-    listProfiles: async () => ({ ok: true, value: ["company-sso"] }),
+    listProfiles: async () => ({ ok: true, value: [{ name: "company-sso", kind: "sso" }] }),
+    firstLogin: async () => ({ ok: true, value: undefined }),
+    openInstallGuide: async () => ({ ok: true, value: undefined }),
     configuredRegion: async () => ({ ok: true, value: "ap-northeast-2" }),
-    listOnlineNodes: async () => ({ ok: true, value: [
+    listOnlineNodes: async () => ({ ok: true, value: { caller: null, nodes: [
       { instanceId: "i-0123456789abcdef0", name: "web" }, { instanceId: "i-0fedcba9876543210", name: "api" },
-    ] }),
+    ] } }),
     relogin: async () => ({ ok: true, value: undefined }),
   }),
 }));
@@ -280,6 +282,17 @@ describe("세션 편집", () => {
     await type("포트", "2222");
     await press("저장");
     expect(actions.saveTarget).toHaveBeenCalledWith({ version: 2, targetRevision: 7, target: { ...target.profile, ssh: { ...target.profile.ssh, port: 2222 } } });
+  });
+
+  it("본문 스크롤은 fieldset이 아닌 요소가 맡고 그 안의 fieldset이 입력과 모양 영역을 잠근다", async () => {
+    const target = sshTarget("server", "서버", { kind: "agent", publicKeyPath: "C:\\keys\\id.pub" });
+    await render({ request: { target: target.profile, revision: 7 } });
+    const body = host.querySelector(".editor-form > .editor-body")!;
+    expect(body.tagName).toBe("DIV");
+    const lock = body.querySelector(":scope > fieldset.editor-lock")!;
+    expect(lock).not.toBeNull();
+    expect(lock.contains(control("이름")!)).toBe(true);
+    expect(lock.contains(host.querySelector(".profile-appearance"))).toBe(true);
   });
 
   it("시험에 성공하면 티켓으로 저장하고 시험 중 표시와 성공을 상태 줄에 둔다", async () => {
@@ -546,5 +559,106 @@ describe("저장된 비밀번호", () => {
     expect(actions.saveTarget).toHaveBeenCalledWith({ version: 2, targetRevision: 1, target: { ...target, ssh: { ...target.ssh, host: "new.example.test" } } });
     expect(actions.onClose).toHaveBeenCalledWith(expect.objectContaining({ kind: "saved" }));
     expect(password.deletePassword).not.toHaveBeenCalled();
+  });
+});
+describe("손 입력 줄이기", () => {
+  const ITEM = "21eb36c3-234d-439d-9e1f-1d3cc5ba8125";
+  const target: SavedTarget = { id: "server", displayName: "서버", defaultMethod: "ssh", ssh: {
+    host: "dev.example.test", port: 22, account: "deploy", transport: { kind: "direct" }, auth: { kind: "savedPassword" },
+  } };
+  const identity = { targetId: "server", host: "dev.example.test", port: 22, account: "deploy" };
+  const capabilities = async () => ({ storedAuth: false, savedPassword: true });
+
+  it("호스트 칸에 붙여 넣은 계정@호스트:포트를 세 칸에 나눠 채운다", async () => {
+    await render({ request: { target, revision: 1 } });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { getData: () => "admin@10.0.0.5:2222" } });
+    // 기존 값 중간에 붙여 넣으면 나누지 않는다.
+    (control("호스트") as HTMLInputElement).setSelectionRange(3, 3);
+    await act(async () => { control("호스트")!.dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(false);
+    (control("호스트") as HTMLInputElement).select();
+    await act(async () => { control("호스트")!.dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(true);
+    expect([control("호스트")!.value, control("포트")!.value, control("계정")!.value]).toEqual(["10.0.0.5", "2222", "admin"]);
+  });
+
+  it("비밀번호가 든 주소는 어느 칸에도 넣지 않고 호스트 칸에 오류를 보인다", async () => {
+    await render({ request: { target, revision: 1 } });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { getData: () => "admin:Secret123@10.0.0.5:2222" } });
+    await act(async () => { control("호스트")!.dispatchEvent(paste); });
+    expect(paste.defaultPrevented).toBe(true);
+    expect([control("호스트")!.value, control("포트")!.value, control("계정")!.value]).toEqual(["dev.example.test", "22", "deploy"]);
+    expect(errorOf("호스트")).toBe("비밀번호가 든 주소");
+    expect(host.innerHTML).not.toContain("Secret123");
+    const account = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(account, "clipboardData", { value: { getData: () => "ssh admin:Secret 123@10.0.0.5" } });
+    await act(async () => { control("계정")!.dispatchEvent(account); });
+    expect(account.defaultPrevented).toBe(true);
+    expect(errorOf("계정")).toBe("비밀번호가 든 주소");
+  });
+
+  const vaultActions = () => ({
+    passwordState: vi.fn(async () => ({ passwordSaved: false })),
+    setPassword: vi.fn(async () => ({ passwordSaved: true })),
+    deletePassword: vi.fn(async () => ({ passwordSaved: false })),
+    vaultSearch: vi.fn(async () => []),
+    vaultImport: vi.fn(async () => true),
+    vaultClose: vi.fn(async () => null),
+  });
+
+  it("검색 칸을 닫으면 금고를 잠그고 결과 없음은 상태로 보인다", async () => {
+    const password = vaultActions();
+    await render({ request: { target, revision: 1 }, password, capabilities });
+    await press("금고에서 가져오기");
+    await press("검색");
+    expect(host.querySelector('[role="status"]')?.textContent).toBe("결과 없음");
+    expect(password.vaultClose).not.toHaveBeenCalled();
+    await press("닫기");
+    expect(password.vaultClose).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('input[aria-label="금고 검색"]')).toBeNull();
+  });
+
+  it("검색 칸이 열린 채 편집 창이 사라지면 금고를 잠근다", async () => {
+    const password = vaultActions();
+    await render({ request: { target, revision: 1 }, password, capabilities });
+    await press("금고에서 가져오기");
+    expect(password.vaultClose).not.toHaveBeenCalled();
+    await act(async () => root.render(<></>));
+    expect(password.vaultClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("OS 저장소가 없는 빌드에서는 금고 버튼이 없다", async () => {
+    await render({ request: { target, revision: 1 }, password: vaultActions(), capabilities: async () => ({ storedAuth: false, savedPassword: false }) });
+    expect(button("금고에서 가져오기")).toBeUndefined();
+  });
+
+  it("금고에서 고른 항목을 가져오고 항목 ID를 설정에 남긴 뒤 금고를 잠근다", async () => {
+    const password = {
+      passwordState: vi.fn(async () => ({ passwordSaved: false })),
+      setPassword: vi.fn(async () => ({ passwordSaved: true })),
+      deletePassword: vi.fn(async () => ({ passwordSaved: false })),
+      vaultSearch: vi.fn(async () => [{ id: ITEM, name: "dev 서버", username: "deploy" }]),
+      vaultImport: vi.fn(async () => true),
+      vaultClose: vi.fn(async () => null),
+    };
+    vi.mocked(invoke).mockImplementation(async command => command === "settings_update"
+      ? { settings: { profiles: { server: { vaultItem: ITEM } } } } : undefined);
+    await render({ request: { target, revision: 1 }, password, capabilities });
+    expect(button("금고에서 다시 가져오기")).toBeUndefined();
+    await press("금고에서 가져오기");
+    const search = host.querySelector<HTMLInputElement>('input[aria-label="금고 검색"]')!;
+    expect(search.value).toBe("dev.example.test");
+    await press("검색");
+    expect(password.vaultSearch).toHaveBeenCalledWith("dev.example.test");
+    await press("dev 서버 · deploy");
+    expect(password.vaultImport).toHaveBeenCalledWith(identity, ITEM, false);
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("settings_update", { patch: { profiles: { server: { vaultItem: ITEM } } } });
+    expect(password.vaultClose).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('input[aria-label="금고 검색"]')).toBeNull();
+    expect(host.querySelector(".password-status output")?.textContent).toBe("저장됨");
+    await press("금고에서 다시 가져오기");
+    expect(password.vaultImport).toHaveBeenLastCalledWith(identity, ITEM, true);
   });
 });

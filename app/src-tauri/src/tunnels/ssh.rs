@@ -25,18 +25,24 @@ use windows::Readiness;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(super) static TEST_PROGRAM: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
 pub(super) type SavedSsh = (std::num::NonZeroU64, Ssh);
 pub(super) const AUTH_REQUIRED: &str = "SSH 전달에는 Agent, 키 파일 또는 저장된 비밀번호 인증이 필요합니다";
 
+/// `connection`이 없으면 SSH-over-SSM 전달 준비가 남은 시작 기록이다.
 pub(crate) struct Start {
-    id: TunnelId,
-    connection: Arc<ConnectionPlan>,
-    plan: SshPlan,
+    pub(super) id: TunnelId,
+    pub(super) connection: Option<Arc<ConnectionPlan>>,
+    pub(super) plan: SshPlan,
 }
 
 impl<T: Transport> Tunnels<T> {
     /// 호출자가 같은 창·탭의 승인 레코드와 서버 정책을 확정한 후 전달한다.
     /// `approved.server`는 저장 대상 ID이고 `approved_ssh`는 승인 당시의 리비전과 SSH 설정이다.
+    /// SSH-over-SSM은 연결 파일 잠금 안에서 전달을 열지 않는다. `prepared`는 첫 연결 확인 때 연 접속 계획이다.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_ssh(
         &mut self,
         owner: Owner,
@@ -45,6 +51,7 @@ impl<T: Transport> Tunnels<T> {
         approved: &Route,
         approved_ssh: &SavedSsh,
         policy: SshServerPolicy,
+        prepared: Option<Arc<ConnectionPlan>>,
     ) -> Result<Start, String> {
         if !self.is_open(&owner) {
             return Err("터널 탭이 닫혔습니다".into());
@@ -60,14 +67,14 @@ impl<T: Transport> Tunnels<T> {
             if revision != approved_ssh.0 || ssh != approved_ssh.1 {
                 return Err("승인된 SSH 접속 설정이 변경되었습니다".into());
             }
-            if !matches!(ssh.transport, SshTransport::Direct {}) {
-                return Err("SSH-over-SSM 전달을 사용할 수 없습니다".into());
-            }
             if !matches!(ssh.auth, SshAuth::Agent { .. } | SshAuth::KeyFile { .. } | SshAuth::SavedPassword {}) {
                 return Err(AUTH_REQUIRED.into());
             }
+            if matches!(ssh.transport, SshTransport::Ssm(_)) {
+                return Ok(prepared);
+            }
             let (_, connection) = terminal::saved(directory, server, &ssh, &tokio_util::sync::CancellationToken::new())?.into_parts();
-            Ok(connection)
+            Ok(Some(connection))
         })??;
         let id = self.begin(owner, route).ok_or("터널 탭이 닫혔습니다")?;
         Ok(Start { id, connection, plan })
@@ -85,7 +92,11 @@ pub(super) fn require_supported_listener(listener: Listener) -> Result<(), Strin
 impl Start {
     /// 호출자는 상태 등록 또는 늦은 결과의 회수까지 책임진다.
     pub(crate) fn spawn(self) -> (TunnelId, Result<SshChild, String>) {
-        (self.id, SshChild::spawn(self.connection, self.plan))
+        let result = match self.connection {
+            Some(connection) => SshChild::spawn(connection, self.plan),
+            None => Err("SSM 전달이 준비되지 않았습니다".into()),
+        };
+        (self.id, result)
     }
 }
 
@@ -211,6 +222,9 @@ fn base_command(connection: &ConnectionPlan) -> Result<(Command, crate::ssh::Inv
     let call = if saved { connection.saved_invocation(Client::Ssh) } else { connection.invocation(Client::Ssh) }
         .map_err(|error| format!("SSH 전달 준비: {error:?}"))?;
     let mut command = Command::new(call.program);
+    // 시험은 OpenSSH 대신 가짜 ssh 실행 파일을 넣는다.
+    #[cfg(test)]
+    if let Some(program) = TEST_PROGRAM.lock().unwrap().clone() { command = Command::new(program); }
     command.args(&call.args[..2]);
     command.args(["-o", if saved { "NumberOfPasswordPrompts=1" } else { "BatchMode=yes" }, "-o", "ConnectTimeout=10"]);
     for &(key, value) in call.environment {

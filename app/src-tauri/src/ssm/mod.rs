@@ -12,7 +12,7 @@ pub(crate) mod windows_acl;
 
 pub use cli::{CliError, CommandSpec};
 pub(crate) use home::{sso_cache_entry, user_home};
-pub(crate) use profile::{DirectSsoConfig, ProfileAuth};
+pub(crate) use profile::{DirectSsoConfig, ExternalConfig, ProfileAuth, ProfileKind};
 pub use session::{SessionLookup, StartPermit, StartRequest, VerificationError, VerifiedSession};
 pub(crate) use session::{AssumedRole, ForwardGuard, ForwardPermit, SessionDocument, start_rejection, valid_session_id};
 #[cfg(test)]
@@ -23,7 +23,7 @@ use cli::{Captured, Tool};
 use credentials::{Credentials, export_env};
 use profile::Profiles;
 use serde::{Deserialize, de::DeserializeOwned};
-use std::{path::Path, sync::Arc};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
 /// 실제 노드 시험 전용이다. 이 프로필은 앱이 지원하는 프로필이 아니어도 사용자 AWS 설정으로 자격만 내보내고,
 /// 신원 확인·노드 조회·세션 시작과 종료는 앱 경로를 그대로 쓴다.
@@ -126,11 +126,36 @@ impl AwsCli {
         Ok(())
     }
 
-    pub async fn profiles(&self, cancel: &CancellationToken) -> Result<Vec<String>, CliError> {
+    pub async fn profiles(&self, cancel: &CancellationToken) -> Result<Vec<(String, ProfileKind)>, CliError> {
         let profiles = Profiles::load()?;
         let output = self.profiles_command().capture(cancel).await?.success()?;
         // `aws login`을 모르는 CLI에서는 login 프로필을 고를 수 없게 목록에서 뺀다.
-        filter_profiles(&profiles, &output, self.1)
+        filter_profiles(&profiles, &output, self.1)?
+            .into_iter()
+            .map(|name| profiles.auth(&name).map(|auth| (name, auth.kind())))
+            .collect()
+    }
+
+    /// 프로필이 하나도 없는 사용자를 위해 `aws login`으로 `default` 프로필을 만든다.
+    /// CLI가 사용자 설정 파일에 직접 쓰므로, 프로필이 하나라도 있으면 어떤 종류든 실행하지 않는다.
+    pub async fn first_login(&self, region: &str, cancel: &CancellationToken) -> Result<(), CliError> {
+        if !valid_region(region) {
+            return Err(CliError::InvalidRegion);
+        }
+        if !self.1 {
+            return Err(CliError::AwsCliUpgradeRequired { minimum: LOGIN_CLI_MINIMUM });
+        }
+        if !Profiles::load()?.is_empty() {
+            return Err(CliError::UnsupportedProfile);
+        }
+        let config = profile::config_path()?;
+        let cache = profile::login_cache_dir()?;
+        self.first_login_command(region).login_with_config(&config, Some(&cache), cancel).await
+    }
+
+    // 리전을 넘겨 새 프로필의 대화형 리전 질문을 막는다.
+    fn first_login_command(&self, region: &str) -> CommandSpec {
+        CommandSpec::aws(&self.0, &["login", "--profile", "default", "--region", region])
     }
 
     pub async fn configured_region(
@@ -148,9 +173,19 @@ impl AwsCli {
         scope: &Scope,
         cancel: &CancellationToken,
     ) -> Result<Vec<OnlineNode>, CliError> {
+        self.online_inventory(scope, cancel).await.map(|(_, nodes)| nodes)
+    }
+
+    /// 노드 목록과, 노드 수와 관계없이 그 목록을 조회한 STS 호출자 ARN.
+    pub(crate) async fn online_inventory(
+        &self,
+        scope: &Scope,
+        cancel: &CancellationToken,
+    ) -> Result<(Arc<str>, Vec<OnlineNode>), CliError> {
         #[cfg(test)]
         if LIVE_EXPORT_PROFILE.get().is_some_and(|live| live == scope.profile()) {
-            return self.online_nodes_with(scope, "", Arc::new(home::CliHome::new()?), |spec| async move {
+            let source = Source::Isolated { config: String::new(), home: Arc::new(home::CliHome::new()?) };
+            return self.online_nodes_with(scope, source, |spec| async move {
                 if spec.args().get(1).is_some_and(|arg| arg == "export-credentials") {
                     let args = ["configure", "export-credentials", "--profile", scope.profile(), "--format", "process"];
                     return CommandSpec::aws(&self.0, &args).capture(cancel).await;
@@ -158,13 +193,29 @@ impl AwsCli {
                 spec.capture(cancel).await
             }).await;
         }
-        let auth = scope.auth()?;
-        self.require_auth_support(&auth)?;
-        let home = export_home(&auth, cancel).await?;
-        self.online_nodes_with(scope, &auth.cli_ini_for("default", scope.region()), Arc::new(home), |spec| async move {
-            spec.capture(cancel).await
-        })
-        .await
+        let source = self.source(scope, &scope.auth()?, cancel).await?;
+        self.online_nodes_with(scope, source, |spec| async move { spec.capture(cancel).await }).await
+    }
+
+    /// SSO·`aws login`은 합성 설정과 격리 홈에서, `External`은 사용자 실제 설정에서 자격을 내보낸다.
+    async fn source(&self, scope: &Scope, auth: &ProfileAuth, cancel: &CancellationToken) -> Result<Source, CliError> {
+        self.require_auth_support(auth)?;
+        match auth {
+            ProfileAuth::External(ExternalConfig { interactive: true, .. }) => Err(CliError::InteractiveRequired),
+            ProfileAuth::External(_) => Ok(Source::user()?),
+            _ => Ok(Source::Isolated {
+                config: auth.cli_ini_for("default", scope.region())?,
+                home: Arc::new(export_home(auth, cancel).await?),
+            }),
+        }
+    }
+
+    /// 격리 홈 밖에서 실행하는 유일한 호출이다. 프로필 목록을 읽은 설정·자격 파일 경로를 명시하고,
+    /// 상속 환경의 `AWS_*`는 CommandSpec이 지운다. 입력은 닫혀 있고 한도는 일반 조회와 같다.
+    fn user_export_command(&self, profile: &str, config: PathBuf, credentials: PathBuf) -> Result<CommandSpec, CliError> {
+        validate_profile(profile)?;
+        Ok(CommandSpec::aws(&self.0, &["configure", "export-credentials", "--profile", profile, "--format", "process"])
+            .with_user_files(config, credentials))
     }
 
     /// 프로필 자격을 내보내고 STS 신원 확인만 한다. 노드 조회는 하지 않는다.
@@ -174,37 +225,34 @@ impl AwsCli {
         auth: &ProfileAuth,
         cancel: &CancellationToken,
     ) -> Result<(), CliError> {
-        self.require_auth_support(auth)?;
-        let home = export_home(auth, cancel).await?;
+        let source = self.source(scope, auth, cancel).await?;
         let mut capture = |spec: CommandSpec| async move { spec.capture(cancel).await };
-        self.caller_with(scope, &auth.cli_ini_for("default", scope.region()), Arc::new(home), &mut capture).await.map(drop)
+        self.caller_with(scope, source, &mut capture).await.map(drop)
     }
 
     // Tauri 작업은 캡처 클로저를 빌리지 않는 Send 퓨처를 사용한다.
     async fn online_nodes_with<F>(
         &self,
         scope: &Scope,
-        config: &str,
-        home: Arc<home::CliHome>,
+        source: Source,
         mut capture: impl FnMut(CommandSpec) -> F + Send,
-    ) -> Result<Vec<OnlineNode>, CliError>
+    ) -> Result<(Arc<str>, Vec<OnlineNode>), CliError>
     where
         F: Future<Output = Result<Captured, CliError>> + Send,
     {
-        let (credentials, owner, role) = self.caller_with(scope, config, home, &mut capture).await?;
+        let (credentials, owner, role) = self.caller_with(scope, source, &mut capture).await?;
         let result = capture(
             self.nodes_command(scope)
                 .with_credentials(scope, &credentials),
         )
         .await?;
-        self.parse_online_nodes(scope, owner, role, credentials, result)
+        self.parse_online_nodes(scope, owner.clone(), role, credentials, result).map(|nodes| (owner, nodes))
     }
 
     async fn caller_with<F>(
         &self,
         scope: &Scope,
-        config: &str,
-        home: Arc<home::CliHome>,
+        source: Source,
         capture: &mut (impl FnMut(CommandSpec) -> F + Send),
     ) -> Result<(Arc<Credentials>, Arc<str>, Option<Arc<AssumedRole>>), CliError>
     where
@@ -212,6 +260,16 @@ impl AwsCli {
     {
         use std::io::Write;
 
+        let (config, home) = match source {
+            Source::Isolated { config, home } => (config, home),
+            Source::User { config, credentials } => {
+                let exported = interactive_on_timeout(capture(self.user_export_command(scope.profile(), config, credentials)?).await);
+                let credentials = Arc::new(Credentials::parse(exported?)?);
+                let identity = session::identity_command(&self.0, scope, &credentials);
+                let (owner, role) = session::captured_caller(capture(identity).await?)?;
+                return Ok((credentials, owner, role));
+            }
+        };
         let mut snapshot =
             tempfile::NamedTempFile::new_in(home.path()).map_err(|_| CliError::ProcessIo)?;
         snapshot
@@ -230,6 +288,10 @@ impl AwsCli {
         )
         .with_config(snapshot.path(), home.clone());
         let credentials = Arc::new(Credentials::parse(capture(export).await?)?);
+        // SSO·aws login은 임시 자격만 낸다. 토큰이나 만료가 빠졌으면 응답 오류다.
+        if !credentials.is_temporary() {
+            return Err(CliError::InvalidResponse);
+        }
         drop(snapshot);
         // 마지막 참조이므로 `aws login` 갱신 잠금도 여기서 풀린다. 신원 조회는 잠금 밖에서 한다.
         drop(home);
@@ -243,7 +305,7 @@ impl AwsCli {
         if cause != CliError::SsoLoginRequired {
             return Err(CliError::SsoLoginNotApplicable);
         }
-        Ok(self.login_command(scope, &scope.auth()?))
+        self.login_command(scope, &scope.auth()?)
     }
 
     pub async fn relogin(
@@ -265,18 +327,19 @@ impl AwsCli {
 
         if scope.auth()? != *approved { return Err(CliError::CallerChanged); }
         self.require_auth_support(approved)?;
-        let mut snapshot = tempfile::NamedTempFile::new().map_err(|_| CliError::ProcessIo)?;
-        snapshot.write_all(approved.cli_ini_for(scope.profile(), scope.region()).as_bytes()).map_err(|_| CliError::ProcessIo)?;
         let cache = match approved {
             ProfileAuth::Sso(_) => None,
             ProfileAuth::Login(_) => Some(profile::login_cache_dir()?),
+            ProfileAuth::External(_) => return Err(CliError::SsoLoginNotApplicable),
         };
-        self.login_command(scope, approved).login_with_config(snapshot.path(), cache.as_deref(), cancel).await
+        let mut snapshot = tempfile::NamedTempFile::new().map_err(|_| CliError::ProcessIo)?;
+        snapshot.write_all(approved.cli_ini_for(scope.profile(), scope.region())?.as_bytes()).map_err(|_| CliError::ProcessIo)?;
+        self.login_command(scope, approved)?.login_with_config(snapshot.path(), cache.as_deref(), cancel).await
     }
 
-    fn login_command(&self, scope: &Scope, auth: &ProfileAuth) -> CommandSpec {
+    fn login_command(&self, scope: &Scope, auth: &ProfileAuth) -> Result<CommandSpec, CliError> {
         let profile = scope.profile();
-        match auth {
+        Ok(match auth {
             // 로그인 리전은 관리 노드 리전이 아니라 프로필의 IAM Identity Center 설정을 따른다.
             ProfileAuth::Sso(_) => CommandSpec::aws(&self.0, &["sso", "login", "--profile", profile]),
             // 리전을 넘겨 CLI의 대화형 리전 질문을 막는다. 다른 계정으로 로그인하면 CLI가 덮어쓰기를 묻고,
@@ -284,7 +347,8 @@ impl AwsCli {
             ProfileAuth::Login(config) => CommandSpec::aws(
                 &self.0, &["login", "--profile", profile, "--region", config.login_region(scope.region())],
             ),
-        }
+            ProfileAuth::External(_) => return Err(CliError::SsoLoginNotApplicable),
+        })
     }
 
     fn profiles_command(&self) -> CommandSpec {
@@ -385,6 +449,51 @@ fn merge_name_tags(nodes: &mut [OnlineNode], result: Result<Captured, CliError>)
     Ok(())
 }
 
+/// 자격을 내보낼 위치.
+enum Source {
+    Isolated { config: String, home: Arc<home::CliHome> },
+    /// 프로필 목록을 읽은 것과 같은 실제 설정·자격 파일 경로.
+    User { config: PathBuf, credentials: PathBuf },
+}
+
+impl Source {
+    fn user() -> Result<Self, CliError> {
+        Ok(Self::User { config: profile::config_path()?, credentials: profile::credentials_path()? })
+    }
+}
+
+/// 입력을 기다리다 한도를 넘긴 `credential_process`나 MFA 프롬프트다.
+fn interactive_on_timeout(result: Result<Captured, CliError>) -> Result<Captured, CliError> {
+    match result {
+        Err(CliError::TimedOut) => Err(CliError::InteractiveRequired),
+        result => result,
+    }
+}
+
+/// S3 경로의 내보내기 한도. S3 열기 전체 한도(25초)보다 짧아야 입력 대기가 `InteractiveRequired`로 보인다.
+pub(crate) const EXTERNAL_EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `External` 프로필의 자격을 사용자 실제 설정으로 내보낸다. S3 SDK 공급자가 쓴다.
+/// `expected`가 있으면 내보낼 때마다 STS 계정을 대조해, 다르면 `CallerChanged`다.
+pub(crate) async fn export_external(scope: &Scope, expected: Option<&str>, cancel: &CancellationToken) -> Result<aws_credential_types::Credentials, CliError> {
+    match scope.auth()? {
+        ProfileAuth::External(ExternalConfig { interactive: true, .. }) => return Err(CliError::InteractiveRequired),
+        ProfileAuth::External(_) => {}
+        _ => return Err(CliError::UnsupportedProfile),
+    }
+    let (config, credentials) = (profile::config_path()?, profile::credentials_path()?);
+    let cli = AwsCli::probe(cancel).await?;
+    let export = cli.user_export_command(scope.profile(), config, credentials)?;
+    let exported = Arc::new(Credentials::parse(interactive_on_timeout(export.capture_with_timeout(cancel, EXTERNAL_EXPORT_TIMEOUT).await)?)?);
+    if let Some(expected) = expected {
+        let (owner, _) = session::captured_caller(session::identity_command(&cli.0, scope, &exported).capture(cancel).await?)?;
+        if session::caller_account_id(&owner) != expected {
+            return Err(CliError::CallerChanged);
+        }
+    }
+    Ok(exported.sdk("zxt-external"))
+}
+
 fn filter_profiles(profiles: &Profiles, output: &[u8], login: bool) -> Result<Vec<String>, CliError> {
     Ok(text(output)?
         .lines()
@@ -414,6 +523,7 @@ async fn export_home(auth: &ProfileAuth, cancel: &CancellationToken) -> Result<h
             };
             home.use_login_cache(profile::login_cache_dir()?, guard);
         }
+        ProfileAuth::External(_) => return Err(CliError::SsoLoginNotApplicable),
     }
     Ok(home)
 }
@@ -482,6 +592,19 @@ pub struct OnlineNode {
 impl OnlineNode {
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    /// 노드 목록을 조회한 STS 호출자의 계정.
+    pub fn account_id(&self) -> &str {
+        session::caller_account_id(&self.owner)
+    }
+
+    /// 저장 때 연결 시험으로 확인한 계정과 STS 호출자 계정이 다르면 `CallerChanged`다.
+    pub fn require_account(&self, expected: Option<&str>) -> Result<(), CliError> {
+        match expected {
+            Some(expected) if expected != self.account_id() => Err(CliError::CallerChanged),
+            _ => Ok(()),
+        }
     }
 
     pub fn name(&self) -> Option<&str> {

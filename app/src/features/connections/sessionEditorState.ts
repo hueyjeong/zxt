@@ -64,6 +64,20 @@ export function passwordIdentity(targetId: string, ssh: Pick<SshInput, "host" | 
     ? { targetId, host: ssh.host, port: Number(ssh.port), account: ssh.account } : null;
 }
 
+/**
+ * 호스트 칸에 붙여 넣은 `[ssh://]계정@호스트:포트`를 나눈다. 계정과 포트가 모두 없거나, 포트가 범위 밖이거나,
+ * 나눌 수 없으면 null이다. 계정 자리에 `:`이 있으면(`계정:비밀번호@호스트`) 어느 칸에도 넣지 않도록 "password"다.
+ */
+export function splitHostInput(text: string): Readonly<{ host: string; port?: string; account?: string }> | "password" | null {
+  const address = text.trim().replace(/^ssh:\/\//i, "").replace(/\/$/, "");
+  // 앞에 다른 글자가 있거나 비밀번호에 공백이 있어도 `계정:비밀번호@`를 찾는다.
+  if (/[^\s@]*:[^@]*@/.test(address)) return "password";
+  const match = /^(?:([^@\s:/[\]]+)@)?(\[[^\]\s]+\]|[^:@\s/[\]]+)(?::(\d{1,5}))?$/.exec(address);
+  if (!match || (!match[1] && !match[3]) || (match[3] && !portValid(match[3]))) return null;
+  const [, account, host, port] = match;
+  return { host: host.replace(/^\[(.*)\]$/, "$1"), ...(port && { port }), ...(account && { account }) };
+}
+
 export const identityKey = ({ targetId, host, port, account }: PasswordIdentity) => JSON.stringify([targetId, host, port, account]);
 
 /** 창을 닫을 때 남길 접속 신원이다. 저장했으면 저장한 초안, 취소했으면 원래 세션의 신원이며 비밀번호 인증일 때만 있다. */

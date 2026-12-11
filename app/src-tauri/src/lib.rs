@@ -33,6 +33,7 @@ pub mod local_auth {
     mod implementation;
     pub use self::implementation::run_askpass;
     pub(crate) use self::implementation::{Askpass, Error, Exchange, MAX_PASSWORD, Process};
+    pub(crate) use self::implementation::vault_ipc;
     #[cfg(feature = "stored-auth")]
     pub(crate) use self::implementation::{
         Approval, Bitwarden, Document, HelperTrust, Pending, TrustedFile, installed_helper,
@@ -43,6 +44,18 @@ pub mod local_auth {
     };
     #[cfg(feature = "stored-auth")]
     pub(crate) use self::implementation::vault::valid_item;
+}
+
+// 금고 가져오기는 OS 자격 증명 저장소가 있는 OS에만 있다. 프런트는 `connection_capabilities`의 `savedPassword`로 버튼을 숨긴다.
+#[cfg(any(windows, target_os = "linux"))]
+use local_auth::vault_ipc::VaultSession;
+#[cfg(not(any(windows, target_os = "linux")))]
+#[derive(Default)]
+struct VaultSession;
+#[cfg(not(any(windows, target_os = "linux")))]
+impl VaultSession {
+    fn end_later(&self, _: &str) {}
+    async fn shutdown(&self) {}
 }
 
 use editor::registry::LocalEditors;
@@ -58,7 +71,7 @@ pub fn run() {
         terminal_start, terminal_input, terminal_resize, terminal_ack, terminal_close, terminal_ai_report,
         workspace_window,
         ssm::target_login::ssm_target_relogin, ssm::target_login::ssm_target_relogin_cancel,
-        settings::settings_get, settings::settings_update,
+        settings::settings_get, settings::settings_update, settings::settings_themes,
     ];
     // tokio 리스너라 런타임 안에서 bind한다.
     let mut listener = match tauri::async_runtime::block_on(ai::cli::claim(local_ipc::SERVICE)) {
@@ -74,6 +87,7 @@ pub fn run() {
         .manage(SftpIpc::default())
         .manage(editor::nano_bridge::NanoBridge::default())
         .manage(StorageIpc::default())
+        .manage(VaultSession::default())
         .manage(ai::ipc::State::default())
         .manage(ai::agent::State::default())
         .manage(ai::execution::State::default())
@@ -129,6 +143,7 @@ pub fn run() {
                     .document_changed(webview.label(), sessions.document(webview.label()));
                 webview.state::<SftpIpc>().navigate(webview.label(), sessions.document(webview.label()));
                 webview.state::<StorageIpc>().navigate(webview.label());
+                webview.state::<VaultSession>().end_later(webview.label());
                 if main {
                     webview.state::<tunnels::ipc::TunnelTabs>().navigate(false);
                 }
@@ -163,6 +178,12 @@ pub fn run() {
                     invoke.resolver.reject("이 빌드에서는 저장 인증 기반 sudo 승격을 사용할 수 없습니다");
                     true
                 }
+            } else if matches!(invoke.message.command(), "vault_search" | "vault_import" | "vault_reimport" | "vault_close") {
+                #[cfg(any(windows, target_os = "linux"))]
+                local_auth::vault_ipc::dispatch(invoke);
+                #[cfg(not(any(windows, target_os = "linux")))]
+                invoke.resolver.reject("이 OS에서는 금고에서 가져올 수 없습니다");
+                true
             } else if ai::session_selection::handles(invoke.message.command()) {
                 ai::session_selection::dispatch(invoke);
                 true
@@ -227,6 +248,7 @@ pub fn run() {
                 app.state::<SftpIpc>().destroy(&label);
                 app.state::<LocalEditors>().destroy(&label);
                 app.state::<StorageIpc>().navigate(&label);
+                app.state::<VaultSession>().end_later(&label);
                 if label == "main" {
                     app.state::<tunnels::ipc::TunnelTabs>().navigate(true);
                 }
@@ -242,6 +264,7 @@ pub fn run() {
                 app.state::<LocalEditors>().destroy("main");
                 app.state::<SftpIpc>().shutdown();
                 app.state::<StorageIpc>().shutdown();
+                tauri::async_runtime::block_on(app.state::<VaultSession>().shutdown());
                 app.state::<Sessions>().shutdown();
             }
             _ => {}

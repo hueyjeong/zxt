@@ -3,24 +3,31 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { failureText, rankNodes, SsmSelectionView } from "./SsmSelectionView";
-import { ssmFailures, useSsmSelection, type SsmDiscovery, type SsmOnlineNode, type SsmResult } from "./ssm";
+import { ssmFailures, useSsmSelection, type SsmDiscovery, type SsmInventory, type SsmOnlineNode, type SsmResult } from "./ssm";
 import { createSsmDiscovery } from "./ssmDiscovery";
 
 const invokeSsm = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeSsm }));
 
 const east = "us-east-1";
+const alpha = { name: "alpha", kind: "sso" } as const;
+const external = [
+  { name: "keys", kind: "static" }, { name: "process", kind: "process" }, { name: "role", kind: "role" },
+] as const;
 const west = "us-west-2";
 const one = { instanceId: "i-00000001", name: "공용" };
 const two = { instanceId: "i-00000002", name: "공용" };
+const inventory = (nodes: readonly SsmOnlineNode[]) => ok<SsmInventory>({ caller: null, nodes });
 let host: HTMLDivElement;
 let root: Root;
 
 function discovery() {
   return {
-    listProfiles: vi.fn<SsmDiscovery["listProfiles"]>().mockResolvedValue(ok(["alpha", "beta"])),
+    listProfiles: vi.fn<SsmDiscovery["listProfiles"]>().mockResolvedValue(ok([alpha, { name: "beta", kind: "login" }])),
+    firstLogin: vi.fn<SsmDiscovery["firstLogin"]>().mockResolvedValue(ok(undefined)),
+    openInstallGuide: vi.fn<SsmDiscovery["openInstallGuide"]>().mockResolvedValue(ok(undefined)),
     configuredRegion: vi.fn<SsmDiscovery["configuredRegion"]>().mockResolvedValue(ok(east)),
-    listOnlineNodes: vi.fn<SsmDiscovery["listOnlineNodes"]>().mockResolvedValue(ok([one, two])),
+    listOnlineNodes: vi.fn<SsmDiscovery["listOnlineNodes"]>().mockResolvedValue(inventory([one, two])),
     relogin: vi.fn<SsmDiscovery["relogin"]>().mockResolvedValue(ok(undefined)),
   } satisfies SsmDiscovery;
 }
@@ -113,10 +120,10 @@ afterEach(async () => {
 describe("SSM 선택", () => {
   it("이전 프로필의 기본 리전과 이전 리전의 노드 응답을 버린다", async () => {
     const oldRegion = Promise.withResolvers<SsmResult<string | null>>();
-    const oldNodes = Promise.withResolvers<SsmResult<readonly SsmOnlineNode[]>>();
+    const oldNodes = Promise.withResolvers<SsmResult<SsmInventory>>();
     const adapter = discovery();
     adapter.configuredRegion.mockReturnValueOnce(oldRegion.promise);
-    adapter.listOnlineNodes.mockReturnValueOnce(oldNodes.promise).mockResolvedValueOnce(ok([two]));
+    adapter.listOnlineNodes.mockReturnValueOnce(oldNodes.promise).mockResolvedValueOnce(inventory([two]));
     await render(adapter);
     await choose("프로필", "alpha");
     expect(status()).toBe("기본 리전 조회 중");
@@ -125,7 +132,7 @@ describe("SSM 선택", () => {
     await choose("리전", west);
     await act(async () => {
       oldRegion.resolve(ok("eu-west-1"));
-      oldNodes.resolve(ok([one]));
+      oldNodes.resolve(inventory([one]));
     });
     expect(adapter.configuredRegion.mock.calls.map(([profile]) => profile)).toEqual(["alpha", "beta"]);
     expect(adapter.configuredRegion.mock.calls[0][1].aborted).toBe(true);
@@ -206,7 +213,7 @@ describe("SSM 선택", () => {
 
   it("빈 목록, IAM 거부, 플러그인 누락, 미분류 오류를 구별하고 자동 복구를 시작하지 않는다", async () => {
     const adapter = discovery();
-    adapter.listOnlineNodes.mockResolvedValueOnce(ok([]))
+    adapter.listOnlineNodes.mockResolvedValueOnce(inventory([]))
       .mockResolvedValueOnce({ ok: false, error: "AccessDenied" })
       .mockResolvedValueOnce({ ok: false, error: "PluginMissing" })
       .mockRejectedValueOnce(new Error("unexpected"));
@@ -235,8 +242,12 @@ describe("SSM 선택", () => {
   it("오류 코드마다 다른 문구와 표의 동작 버튼을 둔다", async () => {
     expect(new Set(Object.values(failureText)).size).toBe(ssmFailures.length);
     expect(ssmFailures.filter((code) => failureText[code] === "분류되지 않은 오류")).toEqual(["Unknown"]);
+    const guide = (code: string) => code === "PluginMissing" ? "plugin"
+      : ["AwsCliMissing", "AwsCliNotV2", "AwsCliUpgradeRequired"].includes(code) ? "awsCli" : null;
     const action = (code: string) => code === "SsoLoginRequired" || code === "CredentialsExpired" ? "다시 로그인"
-      : code === "InvalidRegion" ? "리전 입력" : code === "CallerChanged" ? "프로필 다시 선택" : "다시 시도";
+      : guide(code) ? "설치 안내 열기"
+        : code === "InvalidRegion" ? "리전 입력"
+          : code === "CallerChanged" || code === "InteractiveRequired" ? "프로필 다시 선택" : "다시 시도";
     for (const code of ssmFailures) {
       const adapter = discovery();
       adapter.listOnlineNodes.mockResolvedValueOnce({ ok: false, error: code });
@@ -247,18 +258,100 @@ describe("SSM 선택", () => {
         .toEqual([action(code)]);
       await act(async () => button(action(code))?.click());
       if (code === "InvalidRegion") expect(document.activeElement).toBe(regionField());
-      else if (code === "CallerChanged") expect(document.activeElement).toBe(field("프로필"));
+      else if (action(code) === "프로필 다시 선택") expect(document.activeElement).toBe(field("프로필"));
+      else if (guide(code)) expect(adapter.openInstallGuide.mock.calls.map(([value]) => value)).toEqual([guide(code)]);
       else if (action(code) === "다시 시도") expect(adapter.listOnlineNodes).toHaveBeenCalledTimes(2);
       else expect(adapter.relogin.mock.calls[0][1]).toBe(code);
       await act(async () => root.render(null));
     }
   });
 
+  it("프로필이 없으면 리전을 받아 AWS 로그인을 실행하고 만든 프로필로 노드 목록까지 이어 간다", async () => {
+    const adapter = discovery();
+    const login = Promise.withResolvers<SsmResult<void>>();
+    adapter.listProfiles.mockResolvedValueOnce(ok([])).mockResolvedValueOnce(ok([{ name: "default", kind: "login" }]));
+    adapter.configuredRegion.mockResolvedValueOnce(ok(west));
+    adapter.firstLogin.mockReturnValueOnce(login.promise);
+    await render(adapter);
+    expect(status()).toBe("AWS 프로필 없음");
+    expect(button("AWS 로그인")?.disabled).toBe(true);
+    expect(button("리전 적용")).toBeUndefined();
+    const input = regionField();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, west);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { button("AWS 로그인")?.click(); button("AWS 로그인")?.click(); });
+    expect(status()).toBe("AWS 로그인 중");
+    expect(adapter.firstLogin.mock.calls.map(([region]) => region)).toEqual([west]);
+    await act(async () => login.resolve(ok(undefined)));
+    expect(adapter.listProfiles).toHaveBeenCalledTimes(2);
+    expect(field("프로필").value).toBe("default");
+    expect(field("프로필").selectedOptions[0].textContent).toBe("default (aws login)");
+    expect(adapter.listOnlineNodes.mock.calls.map(([scope]) => scope)).toEqual([{ profile: "default", region: west }]);
+    expect(nodeRadios()).toHaveLength(2);
+  });
+
+  it("첫 로그인을 취소하고, 로그인 뒤 목록 읽기가 실패해도 다시 시도에서 만든 프로필을 고른다", async () => {
+    const adapter = discovery();
+    const pending = Promise.withResolvers<SsmResult<void>>();
+    adapter.listProfiles.mockResolvedValueOnce(ok([]))
+      .mockResolvedValueOnce({ ok: false, error: "TimedOut" })
+      .mockResolvedValueOnce(ok([{ name: "default", kind: "login" }]));
+    adapter.firstLogin.mockReturnValueOnce(pending.promise);
+    await render(adapter);
+    const input = regionField();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, west);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => button("AWS 로그인")?.click());
+    await act(async () => button("취소")?.click());
+    expect(adapter.firstLogin.mock.calls[0][1].aborted).toBe(true);
+    expect(status()).toBe("AWS 프로필 없음");
+    await act(async () => button("AWS 로그인")?.click());
+    expect(adapter.firstLogin).toHaveBeenCalledTimes(2);
+    expect(error()).toBe("프로필 조회: 시간 초과");
+    await act(async () => button("다시 시도")?.click());
+    expect(field("프로필").value).toBe("default");
+    expect(adapter.configuredRegion.mock.calls.map(([profile]) => profile)).toEqual(["default"]);
+  });
+
+  it("설치 안내를 열지 못하면 버튼 옆에 오류를 보인다", async () => {
+    const adapter = discovery();
+    adapter.listOnlineNodes.mockResolvedValueOnce({ ok: false, error: "PluginMissing" });
+    adapter.openInstallGuide.mockResolvedValueOnce({ ok: false, error: "Unknown" }).mockResolvedValueOnce(ok(undefined));
+    await render(adapter);
+    await choose("프로필", "alpha");
+    await act(async () => button("설치 안내 열기")?.click());
+    expect([...host.querySelectorAll('[role="alert"]')].map((item) => item.textContent))
+      .toEqual(["alpha: Session Manager 플러그인 없음", "설치 안내 열기 실패: 분류되지 않은 오류"]);
+    await act(async () => button("설치 안내 열기")?.click());
+    expect(host.querySelectorAll('[role="alert"]')).toHaveLength(1);
+  });
+
+  it("첫 로그인이 실패하면 오류와 함께 로그인 버튼을 남긴다", async () => {
+    const adapter = discovery();
+    adapter.listProfiles.mockResolvedValueOnce(ok([]));
+    adapter.firstLogin.mockResolvedValueOnce({ ok: false, error: "AwsCliUpgradeRequired" });
+    await render(adapter);
+    const input = regionField();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, east);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => button("AWS 로그인")?.click());
+    expect(error()).toBe("AWS 로그인: AWS CLI 업그레이드 필요");
+    expect(button("AWS 로그인")?.disabled).toBe(false);
+    await act(async () => button("설치 안내 열기")?.click());
+    expect(adapter.openInstallGuide.mock.calls.map(([guide]) => guide)).toEqual(["awsCli"]);
+  });
+
   it("프로필 조회 실패에서 다시 시도하면 목록을 다시 읽는다", async () => {
     const adapter = discovery();
-    adapter.listProfiles.mockResolvedValueOnce({ ok: false, error: "AwsCliMissing" });
+    adapter.listProfiles.mockResolvedValueOnce({ ok: false, error: "TimedOut" });
     await render(adapter);
-    expect(error()).toBe("프로필 조회: AWS CLI 없음");
+    expect(error()).toBe("프로필 조회: 시간 초과");
     await act(async () => button("다시 시도")?.click());
     expect(adapter.listProfiles).toHaveBeenCalledTimes(2);
     expect(error()).toBeUndefined();
@@ -276,7 +369,7 @@ describe("SSM 선택", () => {
     expect(rankNodes(nodes, "10.0.0.3").map((node) => node.instanceId)).toEqual(["i-00000003"]);
     expect(rankNodes(nodes, "0001")[0].instanceId).toBe("i-00000001");
     const adapter = discovery();
-    adapter.listOnlineNodes.mockResolvedValueOnce(ok(nodes));
+    adapter.listOnlineNodes.mockResolvedValueOnce(inventory(nodes));
     await render(adapter);
     await choose("프로필", "alpha");
     expect(nodeRows()).toEqual([
@@ -369,29 +462,67 @@ describe("SSM 검색 IPC", () => {
     const scope = { profile: "alpha", region: east };
     const node = { instanceId: "i-00000001", name: "web", ip: "10.0.0.1", platform: "Ubuntu" };
     invokeSsm.mockResolvedValueOnce("1").mockRejectedValueOnce({ code: "CredentialsExpired" }).mockResolvedValueOnce(null)
-      .mockResolvedValueOnce("2").mockResolvedValueOnce([node])
-      .mockResolvedValueOnce("3").mockResolvedValueOnce([{ instanceId: "i-00000002", ip: 10 }]);
+      .mockResolvedValueOnce("2").mockResolvedValueOnce({ caller: null, nodes: [node] })
+      .mockResolvedValueOnce("3").mockResolvedValueOnce({ caller: null, nodes: [{ instanceId: "i-00000002", ip: 10 }] })
+      .mockResolvedValueOnce("4").mockResolvedValueOnce([node])
+      .mockResolvedValueOnce("5").mockResolvedValueOnce({ caller: { account: 123456789012, arn: "arn" }, nodes: [node] });
     await expect(adapter.listOnlineNodes(scope, new AbortController().signal)).resolves.toEqual({ ok: false, error: "CredentialsExpired" });
     await expect(adapter.relogin(scope, "CredentialsExpired", new AbortController().signal)).resolves.toEqual({ ok: true, value: undefined });
-    await expect(adapter.listOnlineNodes(scope, new AbortController().signal)).resolves.toEqual({ ok: true, value: [node] });
-    await expect(adapter.listOnlineNodes(scope, new AbortController().signal)).resolves.toEqual({ ok: false, error: "Unknown" });
+    await expect(adapter.listOnlineNodes(scope, new AbortController().signal)).resolves.toEqual({ ok: true, value: { caller: null, nodes: [node] } });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(adapter.listOnlineNodes(scope, new AbortController().signal)).resolves.toEqual({ ok: false, error: "Unknown" });
+    }
     expect(invokeSsm.mock.calls[2][1].request).toEqual({ action: "relogin", requestId: "1" });
   });
 
-  it("설치 또는 구성 오류에서 Linux 시스템 설치 요건을 표시한다", async () => {
+  it("구성 오류는 안내 문장 없이 표시하고 설치 안내는 종류 값만 보낸다", async () => {
     window.__ZXT_SSM_DOCUMENT__ = "document";
     invokeSsm.mockResolvedValueOnce("1").mockRejectedValueOnce({ code: "InvalidConfiguration" });
     await render(createSsmDiscovery());
-    expect(error()).toContain("AWS CLI v2와 Session Manager 플러그인의 관리자 관리 시스템 설치가 필요합니다");
+    expect(error()).toBe("프로필 조회: AWS 구성 또는 설치 오류");
     expect(reloginButton()).toBeUndefined();
+    invokeSsm.mockResolvedValueOnce("2").mockResolvedValueOnce(null);
+    await expect(createSsmDiscovery().openInstallGuide("plugin", new AbortController().signal)).resolves.toEqual({ ok: true, value: undefined });
+    expect(invokeSsm.mock.lastCall?.[1].request).toEqual({ action: "run", requestId: "2", operation: { kind: "installGuide", guide: "plugin" } });
+  });
+
+  it("프로필 목록의 종류를 검증하고 첫 로그인은 리전만 보낸다", async () => {
+    window.__ZXT_SSM_DOCUMENT__ = "document";
+    const adapter = createSsmDiscovery();
+    const signal = new AbortController().signal;
+    invokeSsm.mockResolvedValueOnce("1").mockResolvedValueOnce([alpha])
+      .mockResolvedValueOnce("2").mockResolvedValueOnce(["alpha"])
+      .mockResolvedValueOnce("3").mockResolvedValueOnce([{ name: "alpha", kind: "token" }])
+      .mockResolvedValueOnce("4").mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("5").mockResolvedValueOnce(external);
+    await expect(adapter.listProfiles(signal)).resolves.toEqual({ ok: true, value: [alpha] });
+    await expect(adapter.listProfiles(signal)).resolves.toEqual({ ok: false, error: "Unknown" });
+    await expect(adapter.listProfiles(signal)).resolves.toEqual({ ok: false, error: "Unknown" });
+    await expect(adapter.firstLogin(west, signal)).resolves.toEqual({ ok: true, value: undefined });
+    expect(invokeSsm.mock.lastCall?.[1].request).toEqual({ action: "run", requestId: "4", operation: { kind: "firstLogin", region: west } });
+    await expect(adapter.listProfiles(signal)).resolves.toEqual({ ok: true, value: external });
+  });
+
+  it("정적 키·credential_process·역할 프로필을 종류와 함께 보이고 STS 계정과 ARN을 표시한다", async () => {
+    const adapter = discovery();
+    adapter.listProfiles.mockResolvedValueOnce(ok(external));
+    const caller = { account: "123456789012", arn: "arn:aws:iam::123456789012:user/fixture" };
+    adapter.listOnlineNodes.mockResolvedValueOnce(ok({ caller, nodes: [one] }));
+    await render(adapter);
+    expect([...field("프로필").querySelectorAll("option")].map((option) => option.textContent))
+      .toEqual(["프로필 선택", "keys (액세스 키)", "process (credential_process)", "role (역할)"]);
+    await choose("프로필", "keys");
+    expect([...host.querySelectorAll(".ssm-caller dd")].map((item) => item.textContent)).toEqual([caller.account, caller.arn]);
+    await choose("프로필", "role");
+    expect(host.querySelector(".ssm-caller")).toBeNull();
   });
 
   it("화면에서 만료된 조회 ID만 한 번 사용하고 성공 뒤 새 ID로 동일 범위를 조회한다", async () => {
     window.__ZXT_SSM_DOCUMENT__ = "document";
-    invokeSsm.mockResolvedValueOnce("1").mockResolvedValueOnce(["alpha"])
+    invokeSsm.mockResolvedValueOnce("1").mockResolvedValueOnce([alpha])
       .mockResolvedValueOnce("2").mockResolvedValueOnce(east)
       .mockResolvedValueOnce("3").mockRejectedValueOnce({ code: "SsoLoginRequired" })
-      .mockResolvedValueOnce(null).mockResolvedValueOnce("4").mockResolvedValueOnce([{ instanceId: one.instanceId }]);
+      .mockResolvedValueOnce(null).mockResolvedValueOnce("4").mockResolvedValueOnce({ caller: null, nodes: [{ instanceId: one.instanceId }] });
     await render(createSsmDiscovery());
     await choose("프로필", "alpha");
     expect(error()).toBe("alpha: AWS 로그인 만료");
@@ -435,7 +566,7 @@ describe("SSM 검색 IPC", () => {
 
   it("리전 전환과 마법사 닫기에서 사용하지 않은 만료 ID를 취소한다", async () => {
     window.__ZXT_SSM_DOCUMENT__ = "document";
-    invokeSsm.mockResolvedValueOnce("1").mockResolvedValueOnce(["alpha"])
+    invokeSsm.mockResolvedValueOnce("1").mockResolvedValueOnce([alpha])
       .mockResolvedValueOnce("2").mockResolvedValueOnce(east)
       .mockResolvedValueOnce("3").mockRejectedValueOnce({ code: "SsoLoginRequired" })
       .mockResolvedValueOnce(null).mockResolvedValueOnce("4").mockRejectedValueOnce({ code: "SsoLoginRequired" })

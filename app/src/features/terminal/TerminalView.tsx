@@ -1,16 +1,18 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { RotateCcw } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { RotateCcw, Vault } from "lucide-react";
 import { registerScreen, terminalLines } from "../ai/screen";
 import { rightClick, type TerminalClipboard } from "./rightClick";
-import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import type { ElevationRequest } from "../elevation/elevation";
 import { SsoLoginAction, ssoExpired, useSsoLogin, type SsoLoginIpc } from "../ssm/ssoLogin";
-import { useTerminalSettings, type TerminalSettings } from "../settings/settings";
 import { IconButton } from "../ui/controls";
 import { connectLocalTerminal, tauriIpc, type LocalTerminal, type LocalTerminalIpc, type TerminalStatus } from "./session";
 import { watchAiRun } from "./aiRun";
+import { useTerminalAppearance, type TerminalAppearance } from "./appearance";
+import { section, useSettings } from "../settings/settings";
 import "./terminal.css";
 
 export interface TerminalViewProps {
@@ -32,7 +34,15 @@ export interface TerminalViewProps {
   /** 열기에 실패하면 다시 연결 단추를 보인다. */
   readonly reconnect?: boolean;
   readonly ssoIpc?: SsoLoginIpc;
+  /** 저장 비밀번호 인증 실패 뒤 금고에서 다시 가져온다. 저장하면 true다. */
+  readonly vaultReimport?: (targetId: string) => Promise<boolean>;
 }
+
+const reimportFromVault = (targetId: string) => invoke<boolean>("vault_reimport", { targetId });
+/** 금고에서 다시 가져와 저장한 대상 ID를 같은 창의 다른 탭에 알리는 이벤트다. */
+const VAULT_REIMPORTED = "zxt-vault-reimported";
+/** Rust `vault_ipc.rs`의 잠금 해제 창 취소 문구다. */
+const UNLOCK_CANCELLED = "잠금 해제 취소됨";
 
 function text(status: TerminalStatus) {
   switch (status.kind) {
@@ -45,7 +55,7 @@ function text(status: TerminalStatus) {
   }
 }
 
-export function TerminalView({ active, focusRequested, focusSeq, clipboard, label, targetId, ipc, remote, ssh, remoteEditor, elevation, closing, closeRef, onStatus, reconnect, ssoIpc }: TerminalViewProps) {
+export function TerminalView({ active, focusRequested, focusSeq, clipboard, label, targetId, ipc, remote, ssh, remoteEditor, elevation, closing, closeRef, onStatus, reconnect, ssoIpc, vaultReimport = reimportFromVault }: TerminalViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const session = useRef<LocalTerminal | undefined>(undefined);
   const clipboardRef = useRef(clipboard);
@@ -58,12 +68,14 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     },
   }), []);
   const refresh = useRef<((visible: boolean, ready: boolean, requested: boolean) => void) | null>(null);
-  const appearance = useTerminalSettings();
+  const appearance = useTerminalAppearance(targetId);
   const appearanceRef = useRef(appearance);
   appearanceRef.current = appearance;
-  const applyAppearance = useRef<((next: TerminalSettings) => void) | null>(null);
+  const applyAppearance = useRef<((next: TerminalAppearance) => void) | null>(null);
   const [status, setStatus] = useState<TerminalStatus>({ kind: "opening" });
   const [aiRunning, setAiRunning] = useState(false);
+  const [vault, setVault] = useState<Readonly<{ busy?: true; status?: string; error?: string }>>({});
+  const settings = useSettings();
   const statusListener = useRef(onStatus);
   useLayoutEffect(() => { statusListener.current = onStatus; }, [onStatus]);
   // 세대를 올리면 기존 세션을 닫고 같은 대상으로 새 세션을 연다.
@@ -87,15 +99,6 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
     const term = new Terminal({
       allowProposedApi: false,
       ...appearanceRef.current,
-      // ui/tokens.css의 --bg-app·--text·--accent와 같은 색이다.
-      theme: {
-        background: "#0f1417", foreground: "#dbe4e0", cursor: "#5fd1a8", cursorAccent: "#0f1417",
-        selectionBackground: "#2f4a44",
-        black: "#1b2226", red: "#f07a6e", green: "#7fcf8f", yellow: "#e8b85c",
-        blue: "#6cb6ff", magenta: "#c792ea", cyan: "#5fd1c8", white: "#c9d3cf",
-        brightBlack: "#5d6b67", brightRed: "#ff9b90", brightGreen: "#a3e6b0", brightYellow: "#f5d08a",
-        brightBlue: "#94caff", brightMagenta: "#dcb1f5", brightCyan: "#8ce6df", brightWhite: "#f2f6f4",
-      },
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -222,11 +225,36 @@ export function TerminalView({ active, focusRequested, focusSeq, clipboard, labe
   const message = text(status);
   const failed = status.kind === "failed" && !closing;
   const expired = failed && !!targetId && !elevation && ssoExpired(status.value);
+  const vaultItem = targetId === undefined ? undefined : section(section(settings, "profiles"), targetId).vaultItem;
+  const rejected = status.kind === "disconnected" && status.code === "authRejected" && typeof vaultItem === "string" && !closing;
+  const reimport = () => {
+    if (!targetId || vault.busy) return;
+    setVault({ busy: true, status: "가져오는 중" });
+    vaultReimport(targetId).then(saved => {
+      setVault(saved ? {} : { status: "가져오기 취소됨" });
+      // 같은 대상에서 인증에 실패한 탭은 모두 다시 접속한다.
+      if (saved) window.dispatchEvent(new CustomEvent(VAULT_REIMPORTED, { detail: targetId }));
+    }, (error: unknown) => {
+      const text = String(error);
+      setVault(text === UNLOCK_CANCELLED ? { status: text } : { error: text });
+    });
+  };
+  useEffect(() => {
+    if (!rejected) return;
+    const onReimported = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === targetId && !closingNow.current) reopen();
+    };
+    window.addEventListener(VAULT_REIMPORTED, onReimported);
+    return () => window.removeEventListener(VAULT_REIMPORTED, onReimported);
+  });
   return (
     <section className="terminal-view" aria-label={label} hidden={!active}>
       <div className="terminal-screen" ref={host} data-screen-source="" inert={closing || status.kind !== "running"} />
       {(message || aiRunning || expired || (failed && reconnect)) && <div className="terminal-status">
         {message && <span role="status">{message}</span>}
+        {rejected && <IconButton icon={Vault} label="금고에서 다시 가져오기" small disabled={vault.busy} onClick={reimport} />}
+        {rejected && vault.status && <span role="status">{vault.status}</span>}
+        {rejected && vault.error && <span role="alert">{vault.error}</span>}
         {aiRunning && <span role="status">AI 실행 중</span>}
         {expired ? <SsoLoginAction login={ssoLogin} />
           : failed && reconnect && <IconButton icon={RotateCcw} label="다시 연결" small onClick={reopen} />}

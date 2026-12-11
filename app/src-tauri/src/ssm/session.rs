@@ -243,6 +243,8 @@ pub enum SessionLookup {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerificationError {
     Unconfirmed,
+    /// 세션 조회(`ssm:DescribeSessions`)가 IAM 권한으로 거부됐다.
+    AccessDenied,
 }
 
 pub struct VerifiedSession {
@@ -390,11 +392,9 @@ impl AwsCli {
         }
         let scope = request.scope.clone();
         let fresh = async {
-            let auth = scope.auth()?;
-            self.require_auth_support(&auth)?;
-            let home = super::export_home(&auth, cancel).await?;
+            let source = self.source(&scope, &scope.auth()?, cancel).await?;
             let mut capture = |spec: CommandSpec| async move { spec.capture(cancel).await };
-            self.caller_with(&scope, &auth.cli_ini_for("default", scope.region()), Arc::new(home), &mut capture)
+            self.caller_with(&scope, source, &mut capture)
                 .await
                 .map(|(credentials, owner, _)| (credentials, owner))
         }
@@ -441,7 +441,7 @@ impl StartRequest {
             let timeout = deadline.saturating_duration_since(tokio::time::Instant::now()).min(CLOSE_LOOKUP_TIMEOUT);
             let result = capture(self.lookup_command(SessionLookup::Active, None), timeout).await;
             if !matches!(result, Err(CliError::TimedOut)) {
-                match self.find_session(result)? {
+                match self.find_session(result).map_err(|_| VerificationError::Unconfirmed)? {
                     Some(session) if session.is_connected() => return Ok(()),
                     Some(session) if session.status != SessionStatus::Connecting => return Err(VerificationError::Unconfirmed),
                     _ => {}
@@ -601,7 +601,7 @@ impl StartRequest {
             if attempt != 0 { tokio::time::sleep(OBSERVE_INTERVAL).await; }
             let history = capture(self.lookup_command(SessionLookup::History, None)).await;
             if matches!(history, Err(CliError::TimedOut)) { continue; }
-            if let Some(history) = self.find_session(history)? {
+            if let Some(history) = self.find_session(history).map_err(|_| Unconfirmed)? {
                 return match history.status {
                     SessionStatus::Terminated => Ok(()),
                     SessionStatus::Terminating => {
@@ -613,7 +613,7 @@ impl StartRequest {
             }
             let result = capture(self.lookup_command(SessionLookup::Active, None)).await;
             if matches!(result, Err(CliError::TimedOut)) { continue; }
-            active = self.find_session(result)?;
+            active = self.find_session(result).map_err(|_| Unconfirmed)?;
             if active.is_some() { break; }
         }
         let active = active.ok_or(Unconfirmed)?;
@@ -667,7 +667,7 @@ impl StartRequest {
             if attempt != 0 { tokio::time::sleep(OBSERVE_INTERVAL).await; }
             let result = capture(self.lookup_command(SessionLookup::History, id)).await;
             if matches!(result, Err(CliError::TimedOut)) { continue; }
-            match self.find_session(result)? {
+            match self.find_session(result).map_err(|_| Unconfirmed)? {
                 Some(session) if id.is_some_and(|id| session.session_id() != id) => return Err(Unconfirmed),
                 Some(session) if session.is_terminated() => return Ok(()),
                 Some(session) if session.status != SessionStatus::Terminating => return Err(Unconfirmed),
@@ -684,7 +684,7 @@ impl StartRequest {
         use VerificationError::Unconfirmed;
         let output = result
             .and_then(Captured::success)
-            .map_err(|_| Unconfirmed)?;
+            .map_err(|error| if error == CliError::AccessDenied { VerificationError::AccessDenied } else { Unconfirmed })?;
         let inventory: SessionInventory = decode(&output).map_err(|_| Unconfirmed)?;
         if inventory.next_token.is_some() {
             return Err(Unconfirmed);
@@ -828,7 +828,7 @@ fn require_node_scope(program: &Path, scope: &Scope, node: &OnlineNode) -> Resul
     Ok(())
 }
 
-fn caller_account_id(owner: &str) -> &str {
+pub(super) fn caller_account_id(owner: &str) -> &str {
     owner.splitn(6, ':').nth(4).expect("validated STS caller ARN")
 }
 

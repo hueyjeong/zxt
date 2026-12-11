@@ -875,7 +875,8 @@ describe("우클릭 메뉴", () => {
 
 describe("에이전트 명령", () => {
   const pending = { kind: "command", callId: "1", target: "웹 서버", command: "df -h\n", cwd: "/srv", status: "pending", code: null, detail: null, output: null,
-    title: "디스크 확인", explanation: null, steps: [{ op: null, text: "df -h", risk: "normal" }], risk: "normal", shellKnown: true } as const;
+    title: "디스크 확인", explanation: null, steps: [{ op: null, text: "df -h", risk: "normal" }], risk: "normal", shellKnown: true,
+    batchId: "1", index: 0, count: 1, verdict: "ask" } as const;
   const fold = (article: Element | null, summary: string) =>
     [...article?.querySelectorAll("details") ?? []].find((details) => details.querySelector("summary")?.textContent === summary);
 
@@ -906,9 +907,10 @@ describe("에이전트 명령", () => {
   it("거부 실패는 버튼을 다시 켜고 자동 실행은 켠 다음 전송부터 보낸다", async () => {
     const props = setup();
     const onDecideCommand = vi.fn<NonNullable<AiPanelProps["onDecideCommand"]>>().mockRejectedValue("승인 대기 중인 명령이 없습니다");
+    const end = Promise.withResolvers<ChatReply>();
     props.onSendChat.mockImplementationOnce(async (_, event) => {
       event(pending);
-      return { kind: "reply", content: "대기" };
+      return end.promise;
     });
     await render({ ...props, onDecideCommand });
     await type("확인"); await click("전송");
@@ -917,6 +919,7 @@ describe("에이전트 명령", () => {
     expect(onDecideCommand).toHaveBeenCalledWith(expect.any(Number), "1", false);
     expect(host.querySelector('[role="alert"]')?.textContent).toBe("승인 대기 중인 명령이 없습니다");
     expect(button("거부")?.disabled).toBe(false);
+    await act(async () => { end.resolve({ kind: "reply", content: "대기" }); });
     expect(button("자동 실행")?.getAttribute("aria-pressed")).toBe("false");
     await click("자동 실행");
     expect(button("자동 실행")?.getAttribute("aria-pressed")).toBe("true");
@@ -968,6 +971,82 @@ describe("에이전트 명령", () => {
     expect(fields(article)).toEqual(["echo $(id)", "분해 불가", "웹 서버", "/srv", "echo $(id)"]);
     expect(article?.querySelector('[aria-label="단계"]')).toBeNull();
     expect(article?.querySelector('pre[data-field="command"]')?.closest("details")).toBeNull();
+  });
+
+  it("한 응답의 명령은 묶음 카드 하나에 항목별 버튼과 모두 실행·모두 거부로 그린다", async () => {
+    const props = setup();
+    const onDecideCommand = vi.fn<NonNullable<AiPanelProps["onDecideCommand"]>>().mockResolvedValue(undefined);
+    const onDecideAll = vi.fn<NonNullable<AiPanelProps["onDecideAll"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => {
+      for (const index of [0, 1, 2]) event({ ...pending, callId: String(index + 1), title: `명령 ${index + 1}`, index, count: 3 });
+      return new Promise<ChatReply>(() => {});
+    });
+    await render({ ...props, onDecideCommand, onDecideAll });
+    await type("확인"); await click("전송");
+    const batch = host.querySelector('section[aria-label="명령 묶음"]')!;
+    expect(batch.querySelector(".a01-card-head")?.textContent).toContain("명령 3개");
+    const items = [...batch.querySelectorAll('article[aria-label="명령"]')];
+    expect(items.map((item) => item.querySelector('[data-field="title"]')?.textContent)).toEqual(["명령 1", "명령 2", "명령 3"]);
+    const run = (item: Element) => [...item.querySelectorAll("button")].find((element) => element.textContent === "실행")!;
+    await act(async () => { run(items[2]).click(); });
+    const [[conversationId]] = props.onSendChat.mock.calls.map(([request]) => [request.conversationId]);
+    expect(onDecideCommand).toHaveBeenCalledWith(conversationId, "3", true);
+    // 정한 항목만 잠긴다.
+    expect(items.map((item) => run(item).disabled)).toEqual([false, false, true]);
+    await click("모두 거부");
+    expect(onDecideAll).toHaveBeenCalledWith(conversationId, "1", ["1", "2"], false);
+    const states = () => items.map((item) => item.querySelector('[role="status"]')?.textContent);
+    // 묶음 결정은 아직 정하지 않은 항목에만 적용된다.
+    expect(states()).toEqual(["거부 예정", "거부 예정", "실행 예정"]);
+    expect(button("모두 실행")).toBeUndefined();
+    // 미리 정한 결정은 반대 버튼으로 바꿀 수 있다.
+    await act(async () => { run(items[0]).click(); });
+    expect(onDecideCommand).toHaveBeenLastCalledWith(conversationId, "1", true);
+    expect(states()).toEqual(["실행 예정", "거부 예정", "실행 예정"]);
+  });
+
+  it("한 항목을 먼저 실행한 뒤 모두 거부는 남은 항목 전체에 적용되고, 턴이 끝나면 남은 카드는 중단됨이다", async () => {
+    const props = setup();
+    const end = Promise.withResolvers<ChatReply>();
+    const onDecideCommand = vi.fn<NonNullable<AiPanelProps["onDecideCommand"]>>().mockResolvedValue(undefined);
+    const onDecideAll = vi.fn<NonNullable<AiPanelProps["onDecideAll"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => {
+      for (const index of [0, 1, 2]) event({ ...pending, callId: String(index + 1), index, count: 3 });
+      return end.promise;
+    });
+    await render({ ...props, onDecideCommand, onDecideAll });
+    await type("확인"); await click("전송");
+    const items = [...host.querySelectorAll('section[aria-label="명령 묶음"] article')];
+    const states = () => items.map((item) => item.querySelector('[role="status"]')?.textContent);
+    await act(async () => { [...items[0].querySelectorAll("button")].find((element) => element.textContent === "실행")!.click(); });
+    await click("모두 거부");
+    expect(onDecideAll).toHaveBeenCalledWith(expect.any(Number), "1", ["2", "3"], false);
+    expect(states()).toEqual(["실행 예정", "거부 예정", "거부 예정"]);
+    const event = props.onSendChat.mock.calls[0][1];
+    await act(async () => { event({ ...pending, count: 3, status: "running" }); event({ ...pending, callId: "3", index: 2, count: 3, status: "queued" }); });
+    await act(async () => { end.resolve({ kind: "error", message: "대화 요청이 취소되었습니다" }); });
+    // 실행 중 카드는 턴이 끝나도 백엔드 상태를 그대로 보이고, 실행 전 카드만 중단됨이 된다.
+    expect(states()).toEqual(["실행 중", "중단됨", "중단됨"]);
+    await act(async () => { event({ ...pending, count: 3, status: "unconfirmed" }); });
+    expect(states()).toEqual(["종료 미확인", "중단됨", "중단됨"]);
+    expect(items.every((item) => !item.querySelector("button"))).toBe(true);
+  });
+
+  it("단일 명령은 머리 버튼이 없고 자동 항목에는 버튼이 없다", async () => {
+    const props = setup();
+    const onDecideAll = vi.fn<NonNullable<AiPanelProps["onDecideAll"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => {
+      event(pending);
+      event({ ...pending, callId: "2", batchId: "2", status: "queued", verdict: "auto" });
+      return new Promise<ChatReply>(() => {});
+    });
+    await render({ ...props, onDecideCommand: vi.fn(), onDecideAll });
+    await type("확인"); await click("전송");
+    expect(host.querySelector('section[aria-label="명령 묶음"]')).toBeNull();
+    expect(button("모두 실행")).toBeUndefined();
+    const [single, auto] = host.querySelectorAll('article[aria-label="명령"]');
+    expect(single.querySelector("button")).not.toBeNull();
+    expect(auto.querySelector("button")).toBeNull();
   });
 
   it("화면 요청에는 활성 탭 화면을 요청 ID와 함께 돌려준다", async () => {
