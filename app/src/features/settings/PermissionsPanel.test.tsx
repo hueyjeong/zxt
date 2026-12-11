@@ -102,3 +102,11 @@ it("내장 로컬 대상의 규칙은 AI 패널과 같은 이름 내 PC로 보�
   const host = await open();
   expect(rows(host, "허용")).toEqual([["run:Get-Date", "내 PC"]]);
 });
+
+it("항상 허용으로 저장한 mcp: 규칙은 대상 MCP로 보이고 Rust가 버리는 형식은 형식 오류다", async () => {
+  const valid = ["mcp:fx__echo", "mcp:fx__*", "mcp:fx__"];
+  const invalid = ["mcp:prod", "mcp:__echo", "mcp:fx*", "mcp:*", "mcp:fx__*__*"];
+  file = { permissions: { allow: [...valid, ...invalid].map(pattern => ({ pattern })) } };
+  const host = await open();
+  expect(rows(host, "허용")).toEqual([...valid.map(p => [p, "MCP"]), ...invalid.map(p => [p, "형식 오류"])]);
+});

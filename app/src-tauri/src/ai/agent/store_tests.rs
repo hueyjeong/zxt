@@ -25,7 +25,7 @@ fn sample() -> History {
 }
 
 fn card(call: &str, status: &'static str, remote: bool) -> Event {
-    Event::Command { call_id: call.into(), target: "local".into(), command: "df -h".into(), cwd: None, status, code: None, detail: None,
+    Event::Command { call_id: call.into(), target: "local".into(), command: "df -h".into(), cwd: None, last_line: None, status, code: None, detail: None,
         output: None, title: "df -h".into(), explanation: None, steps: None, risk: permission::Risk::Danger, shell_known: true,
         batch_id: call.into(), index: 0, count: 1, verdict: "ask", suggestion: None, remote }
 }
@@ -205,4 +205,46 @@ fn conversation_commands_are_registered_in_build_and_capabilities() {
         assert!(build.contains(&format!("\"{command}\"")), "{command}");
         assert!(capabilities.contains(&format!("\"allow-{}\"", command.replace('_', "-"))), "{command}");
     }
+}
+
+#[test]
+fn w11b_main_terminal_cards_reopen_like_other_cards_with_tab_and_last_line() {
+    let dir = TestDir::new();
+    let mut saved = Saved::new(ID);
+    saved.begin("메인 터미널에서 확인해 줘");
+    let Event::Command { status, .. } = card("t1", "running", true) else { unreachable!() };
+    let mut main = card("t1", status, true);
+    if let Event::Command { target, last_line, command, .. } = &mut main {
+        *target = "터미널 1".into();
+        *last_line = Some(Some("user@host:~$".into()));
+        *command = "df -h; command printf '\\033]7711;n1;%s\\007' \"$?\"".into();
+    }
+    saved.note(&main);
+    // 로컬 탭의 메인 카드도 `remote: true`로 오고, 화면을 읽지 못한 카드는 `lastLine`이 `null`이다.
+    let mut local = card("t2", "running", true);
+    if let Event::Command { target, last_line, .. } = &mut local { *target = "로컬 1".into(); *last_line = Some(None); }
+    saved.note(&local);
+    saved.record(&sample(), Some("p".into()), "m".into(), Some("끝"));
+    write(dir.path(), &saved).unwrap();
+    let view = read(dir.path(), ID).unwrap().unwrap().view();
+    assert_eq!(shape(&view), ["User:메인 터미널에서 확인해 줘", "card:t1:unconfirmed", "card:t2:unconfirmed", "Assistant:끝"]);
+    let Item::Card { card: local } = &view.items[2] else { panic!() };
+    assert!(local["lastLine"].is_null() && local.as_object().unwrap().contains_key("lastLine"));
+    let Item::Card { card } = &view.items[1] else { panic!() };
+    assert_eq!((card["target"].as_str(), card["lastLine"].as_str()), (Some("터미널 1"), Some("user@host:~$")));
+    assert!(card["command"].as_str().unwrap().contains("7711;n1;"));
+}
+
+#[test]
+fn running_main_cards_reopen_as_unconfirmed_even_when_marked_local() {
+    let dir = TestDir::new();
+    let mut saved = Saved::new(ID);
+    saved.begin("확인");
+    let mut main = card("m1", "running", false);
+    if let Event::Command { last_line, .. } = &mut main { *last_line = Some(Some("PS C:\\>".into())); }
+    saved.note(&main);
+    saved.note(&card("l1", "running", false));
+    saved.record(&sample(), Some("p".into()), "m".into(), Some("끝"));
+    write(dir.path(), &saved).unwrap();
+    assert_eq!(shape(&read(dir.path(), ID).unwrap().unwrap().view()), ["User:확인", "card:m1:unconfirmed", "card:l1:cancelled", "Assistant:끝"]);
 }

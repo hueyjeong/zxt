@@ -295,6 +295,15 @@ describe("세션 편집", () => {
     expect(lock.contains(host.querySelector(".profile-appearance"))).toBe(true);
   });
 
+  it("셸 항목은 로컬·SSH·SSM 연결에서만 그린다", async () => {
+    await render({ request: { target: { id: "node", displayName: "노드", defaultMethod: "ssm", ssm: node }, revision: 1 } });
+    expect(control("셸")).toBeTruthy();
+    await act(async () => { root.unmount(); });
+    root = createRoot(host);
+    await render({ request: { target: s3Target, revision: 1 } });
+    expect(control("셸")).toBeFalsy();
+  });
+
   it("시험에 성공하면 티켓으로 저장하고 시험 중 표시와 성공을 상태 줄에 둔다", async () => {
     const target = { id: "bucket", displayName: "버킷", defaultMethod: "s3",
       s3: { profile: "company", region: "ap-northeast-2", bucket: "dev", prefix: "" } } satisfies SavedTarget;

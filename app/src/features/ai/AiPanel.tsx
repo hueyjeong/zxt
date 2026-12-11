@@ -13,7 +13,7 @@ import { DeleteDialog } from "../connections/DeleteDialog";
 import { ModelPicker, type PickerModel } from "./ModelPicker";
 import { ContextRing } from "./ContextRing";
 import { refersToScreen } from "./screen";
-import type { AgentEvent, AgentRequest, CommandCard, CommandOp, ConversationSummary, PermissionMode } from "./contracts";
+import type { AgentEvent, AgentRequest, CommandCard, CommandOp, ConversationSummary, ExecutionPlace, PermissionMode } from "./contracts";
 import {
   executionActive, PERMISSION_MODES, type AiPanelProps, type ChatMessage, type ExecutionPhase, type ExecutionStatus, type Proposal,
   type ProposalTarget, type RecordedDecision,
@@ -142,6 +142,13 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   const latest = useRef<AgentRequest | null>(null);
   const [usage, setUsage] = useState<{ used: number; window: number }>();
   const [notice, setNotice] = useState("");
+  // 메인 모드의 대상 탭이다. 비면 전송 시점의 포커스 탭이다.
+  const [mainTab, setMainTab] = useState("");
+  const place = props.place ?? "side";
+  const stop = () => {
+    const request = active.current;
+    if (request) void props.onCancel?.(request.conversationId, request.requestId).catch((error) => setNotice(String(error)));
+  };
   const [compacting, setCompacting] = useState(false);
   const [commands, setCommands] = useState<readonly CommandEntry[]>([]);
   const [skillReads, setSkillReads] = useState<readonly SkillEntry[]>([]);
@@ -175,7 +182,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
         setUsage({ used: event.after, window: windowSize });
         setNotice(`compact: ${event.before} → ${event.after}`);
       } else if (event.kind === "screenRequest") {
-        void props.onScreen?.(request.conversationId, event.requestId, props.readScreen?.(screenBytes) ?? null).catch(() => {});
+        void props.onScreen?.(request.conversationId, event.requestId, (event.sessionId ? props.readScreen?.(screenBytes, event.sessionId) : props.readScreen?.(screenBytes)) ?? null).catch(() => {});
       } else if (event.kind === "skillRead") {
         const text = `스킬 읽음: ${event.path ? `${event.name}/${event.path}` : event.name}`;
         setSkillReads((previous) => [...previous, { seq: ++sequence.current, text }]);
@@ -361,7 +368,7 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
       onKeyDown={(event) => context.open(event, "log", "대화 기록 메뉴")}>
         <Conversation key={JSON.stringify([selected, !!target, target && props.policyVersion])} model={option ? (option.ollama ? option.model : "") : model} target={target}
           entries={entries} chat={chat} order={order.current} nextSeq={() => ++sequence.current} fallbackFocus={input}
-          onInsertDraft={insertDraft} commands={commands} skillReads={skillReads} onDecideCommand={props.onDecideCommand && ((entry, allow) =>
+          onStop={props.onCancel && stop} onInsertDraft={insertDraft} commands={commands} skillReads={skillReads} onDecideCommand={props.onDecideCommand && ((entry, allow) =>
             props.onDecideCommand!(entry.conversationId, entry.card.callId, allow))}
           onDecideAll={props.onDecideAll && ((entry, allow, callIds) => props.onDecideAll!(entry.conversationId, entry.card.batchId, callIds, allow))}
           onAllowAlways={props.onAllowAlways && ((entry, scope) => props.onAllowAlways!(entry.conversationId, entry.card.callId, scope))}
@@ -379,6 +386,16 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
           setModelName(name);
           props.onChooseModel?.(name);
         }} refresh={props.onRefresh} compacting={compacting} input={input} chat={chat} mode={props.permissionMode} onMode={props.onPermissionMode}
+          place={props.onPlace && (place === "main" || !!props.terminalTabs?.length) && <>
+            <select className="a01-chip" aria-label="실행 위치" value={place} onChange={(event) => props.onPlace?.(event.target.value as ExecutionPlace)}>
+              <option value="side">사이드</option>
+              <option value="main">메인</option>
+            </select>
+            {place === "main" && <select className="a01-chip a01-target" aria-label="대상 탭" value={mainTab} onChange={(event) => setMainTab(event.target.value)}>
+              <option value="">포커스 탭</option>
+              {(props.terminalTabs ?? []).map((tab) => <option key={tab.sessionId} value={tab.sessionId}>{tab.name}</option>)}
+            </select>}
+          </>}
           onSend={async (content, attach) => {
             if (active.current) return false;
             const request = begin();
@@ -390,7 +407,12 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
             try {
               const screen = attach ? props.readScreen?.(screenBytes) : null;
               if (attach && !screen) throw new Error("첨부할 활성 화면이 없습니다");
-              const reply = await props.onSendChat({ ...request, text: content, ...(screen && { screen }),
+              const tabs = props.terminalTabs ?? [];
+              // 고른 탭이 닫히거나 재연결돼 목록에 없으면 포커스 탭으로 보낸다.
+              const chosen = tabs.some((tab) => tab.sessionId === mainTab) ? mainTab : props.focusedSession;
+              const terminal = place === "main" ? tabs.find((tab) => tab.sessionId === chosen) : undefined;
+              if (place === "main" && !terminal) throw new Error("대상 터미널 탭 없음");
+              const reply = await props.onSendChat({ ...request, text: content, ...(screen && { screen }), ...(terminal && { terminal }),
                 ...(store && { resume: saved.current }) }, events(request));
               if (active.current !== request) return false;
               if (reply.kind === "reply") {
@@ -405,19 +427,21 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
               if (active.current === request) setChat({ kind: "failed", message: String(error) });
             } finally {
               if (active.current === request) active.current = null;
-              // 턴이 끝나면 실행 전 카드는 실행되지 않는다. 실행 중 카드는 백엔드가 마지막 상태를 보낸다.
-              setCommands((previous) => previous.map((entry) => entry.conversationId === request.conversationId && entry.seq > user
-                && (entry.card.status === "pending" || entry.card.status === "queued")
-                ? { ...entry, card: { ...entry.card, status: "cancelled" } } : entry));
+              // 턴이 끝나면 실행 전 카드는 실행되지 않는다. 취소 뒤에는 백엔드의 마지막 카드가 오지 않으므로, 실행 중 카드는
+              // 로컬 사이드 명령이면 끝낸 것(중단됨), 원격·MCP·메인 터미널이면 종료 미확인이다.
+              setCommands((previous) => previous.map((entry) => {
+                if (entry.conversationId !== request.conversationId || entry.seq <= user) return entry;
+                const { status } = entry.card;
+                if (status === "pending" || status === "queued") return { ...entry, card: { ...entry.card, status: "cancelled" } };
+                if (status !== "running") return entry;
+                return { ...entry, card: { ...entry.card, status: entry.card.remote || entry.card.lastLine !== undefined ? "unconfirmed" : "cancelled" } };
+              }));
             }
             return false;
           }}>
           {model && props.onCompact && <ContextRing key={latest.current?.requestId ?? conversation.current} used={usage?.used ?? 0} window={option?.contextWindow ?? usage?.window ?? windowSize}
             disabled={!entries.length || compacting || chat.kind === "sending"} onCompact={() => void compact()} />}
-          {active.current && props.onCancel && <button type="button" className="a01-chip" onClick={() => {
-            const request = active.current;
-            if (request) void props.onCancel?.(request.conversationId, request.requestId).catch((error) => setNotice(String(error)));
-          }}>대화 요청 취소</button>}
+          {active.current && props.onCancel && <button type="button" className="a01-chip" onClick={stop}>대화 요청 취소</button>}
           {props.targets.length > 0 && <>
             <button type="button" ref={targetMenu.anchor} className="a01-chip" data-active={!!target || undefined}
               aria-label={`조회 대상: ${targetName}`} title={target ? targetName : undefined}
@@ -440,7 +464,8 @@ export function AiPanel(props: AiPanelProps & { sessionSelection?: SessionSelect
   );
 }
 
-function Composer({ models, options, refresh, compacting, model, onModelChange, input, chat, mode, onMode, onSend, children }: {
+function Composer({ models, options, refresh, compacting, model, onModelChange, input, chat, mode, onMode, place, onSend, children }: {
+  place?: ReactNode;
   options: AiPanelProps["modelOptions"];
   refresh?: () => void;
   compacting: boolean;
@@ -546,6 +571,7 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
     <div className="a01-toolbar">
       <button type="button" className="a01-chip" aria-pressed={attach} data-active={attach || undefined} disabled={busy}
         onClick={() => setAttachment(!attach)}>화면 첨부</button>
+      {place}
       {onMode && <>
         <button type="button" ref={modeMenu.anchor} className="a01-chip" data-active={mode !== "ask" || undefined}
           aria-label={`실행 모드: ${PERMISSION_MODES[mode ?? "ask"]}`} aria-haspopup="menu" aria-expanded={modeMenu.open}
@@ -577,7 +603,7 @@ function Composer({ models, options, refresh, compacting, model, onModelChange, 
   </form>{settingsOpen && <AiSettingsDialog onClose={() => { setSettingsOpen(false); refresh?.(); modelMenu.anchor.current?.focus(); }} />}</>;
 }
 
-function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onInsertDraft, commands, skillReads, onDecideCommand, onDecideAll, onAllowAlways, proposals, history,
+function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFocus, onStop, onInsertDraft, commands, skillReads, onDecideCommand, onDecideAll, onAllowAlways, proposals, history,
   attempted, execution, onExecuteProposal, onStopExecution, onRequestProposal, onDecideProposal, onReadDecision }:
   Pick<AiPanelProps, "proposals" | "history" | "execution" | "onExecuteProposal" | "onStopExecution" | "onRequestProposal" | "onDecideProposal" | "onReadDecision"> & {
     model: string;
@@ -587,6 +613,7 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
     order: Map<string, number>;
     nextSeq: () => number;
     fallbackFocus: RefObject<HTMLTextAreaElement | null>;
+    onStop?: () => void;
     onInsertDraft: (text: string) => void;
     commands: readonly CommandEntry[];
     skillReads: readonly SkillEntry[];
@@ -850,13 +877,16 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
   function commandCard(command: CommandEntry) {
     const { card } = command;
     const choice = card.status === "pending" ? choices.get(command.seq) : undefined;
+    // MCP 카드의 제목은 서버의 도구 이름이고 원문은 인자라 셸 판정 배지를 붙이지 않는다.
+    const mcp = !!card.suggestion?.startsWith("mcp:");
     return <article key={`c${command.seq}`} className="a01-card" data-kind="command" aria-label="명령" tabIndex={-1}>
       <header className="a01-card-head">
         <SquareTerminal className="a01-card-icon" aria-hidden="true" />
         <span className="a01-card-command" data-field="title" title="제목">{visibleText(card.title)}</span>
-        <span className="a01-tag">모델 작성</span>
-        {!card.shellKnown && <span className="a01-badge" data-state="failed" data-field="shell">셸 미확인</span>}
-        {(!card.steps || card.steps.some((step) => step.risk === "danger"))
+        {!mcp && <span className="a01-tag">모델 작성</span>}
+        {!mcp && !card.shellKnown && <span className="a01-badge" data-state="failed" data-field="shell">셸 미확인</span>}
+        {card.lastLine !== undefined && <span className="a01-badge" data-state="failed" data-field="terminalShell">셸 상태 미확인</span>}
+        {!mcp && (!card.steps || card.steps.some((step) => step.risk === "danger"))
           && <span className="a01-badge" data-state="failed" data-field="risk">{card.steps ? "위험" : "분해 불가"}</span>}
         <span className="a01-badge" data-state={commandTone(card)} role="status">
           {choice === undefined ? commandLabel(card) : choice ? "실행 예정" : "거부 예정"}</span>
@@ -864,6 +894,8 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
       <div className="a01-card-target">
         <span className="a01-tag" title="대상"><SquareTerminal aria-hidden="true" /><span data-field="target">{visibleText(card.target)}</span></span>
         {card.cwd && <span className="a01-tag" title="작업 위치"><Folder aria-hidden="true" /><span data-field="cwd">{visibleText(card.cwd)}</span></span>}
+        {card.lastLine === null && <span className="a01-badge" data-state="failed" data-field="lastLine">마지막 줄 없음</span>}
+        {typeof card.lastLine === "string" && <code className="a01-tag" title="마지막 줄" data-field="lastLine">{visibleText(card.lastLine)}</code>}
       </div>
       {card.explanation && <p className="a01-command-explanation">
         <span className="a01-tag">모델 작성</span> <span data-field="explanation">{visibleText(card.explanation)}</span></p>}
@@ -881,6 +913,9 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
         </details>
       </> : <pre className="a01-command-text" data-field="command">{blockText(card.command)}</pre>}
       {card.status === "failed" && card.detail && <p className="a01-inline-alert" data-field="detail">{visibleText(card.detail)}</p>}
+      {card.lastLine !== undefined && card.status === "running" && onStop && <div className="a01-card-actions">
+        <button type="button" className="ui-button" onClick={onStop}><Square aria-hidden="true" />중지</button>
+      </div>}
       {card.status === "pending" && card.verdict === "ask" && onDecideCommand && <div className="a01-card-actions">
         <button type="button" className="ui-button primary" disabled={choice === true} onClick={() => void decideCommand(command, true)}>
           <Play aria-hidden="true" />실행</button>
@@ -888,8 +923,10 @@ function Conversation({ model, target, entries, chat, order, nextSeq, fallbackFo
           <X aria-hidden="true" />거부</button>
         {card.suggestion && onAllowAlways && choice === undefined && <>
           <code className="a01-tag" data-field="suggestion">{visibleText(card.suggestion)}</code>
-          <button type="button" className="ui-button" onClick={() => void allowAlways(command, "target")}>이 대상에서 항상 허용</button>
-          <button type="button" className="ui-button" onClick={() => void allowAlways(command, "all")}>모든 대상에서 항상 허용</button>
+          {mcp ? <button type="button" className="ui-button" onClick={() => void allowAlways(command, "all")}>항상 허용</button> : <>
+            <button type="button" className="ui-button" onClick={() => void allowAlways(command, "target")}>이 대상에서 항상 허용</button>
+            <button type="button" className="ui-button" onClick={() => void allowAlways(command, "all")}>모든 대상에서 항상 허용</button>
+          </>}
         </>}
       </div>}
       {!!card.output && <details className="a01-fold">

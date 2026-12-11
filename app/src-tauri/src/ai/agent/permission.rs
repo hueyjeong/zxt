@@ -269,20 +269,37 @@ fn risky_powershell(words: &[String]) -> bool {
 pub(super) enum Mode { #[default] Ask, ReadAuto, FullAuto }
 
 /// `run:<토큰 접두>` 규칙이다. 끝의 ` *`는 인자 유무와 무관하게 일치한다.
+/// `mcp:<서버>__<도구>` 규칙은 `mcp`에 담고 명령에는 맞추지 않는다. `__` 뒤 끝의 `*`는 그 앞까지의 접두와 일치한다.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Rule { tokens: Vec<String>, rest: bool, target: String }
+struct Rule { tokens: Vec<String>, rest: bool, target: String, mcp: Option<String> }
 
 impl Rule {
     fn parse(value: &Value) -> Option<Self> {
-        let pattern = value.get("pattern")?.as_str()?.strip_prefix("run:")?;
+        let pattern = value.get("pattern")?.as_str()?;
+        // `mcp:<서버>__<도구>`이고 `*`는 끝에서 `__` 뒤에만 쓴다. 서버 이름은 `__`를 포함하지 않으므로 접두 일치가 서버를 넘지 않는다.
+        if let Some(tool) = pattern.strip_prefix("mcp:") {
+            let body = tool.strip_suffix('*').unwrap_or(tool);
+            let valid = !body.contains('*') && body.split_once("__").is_some_and(|(server, _)| !server.is_empty());
+            return valid.then(|| Self { tokens: Vec::new(), rest: false, target: "*".into(), mcp: Some(tool.to_owned()) });
+        }
+        let pattern = pattern.strip_prefix("run:")?;
         let target = value.get("target").and_then(Value::as_str).unwrap_or("*").to_owned();
         let (pattern, rest) = pattern.strip_suffix(" *").map_or((pattern, false), |pattern| (pattern, true));
         let tokens: Vec<String> = pattern.split_whitespace().map(str::to_owned).collect();
-        (!tokens.is_empty()).then_some(Self { tokens, rest, target })
+        (!tokens.is_empty()).then_some(Self { tokens, rest, target, mcp: None })
+    }
+
+    /// `tool`은 모델 도구 이름에서 `mcp__`를 뺀 `<서버>__<도구>`다.
+    fn matches_mcp(&self, tool: &str) -> bool {
+        self.mcp.as_deref().is_some_and(|pattern| match pattern.strip_suffix('*') {
+            Some(prefix) => tool.starts_with(prefix),
+            None => tool == pattern,
+        })
     }
 
     /// 명령 이름은 위험 판정과 같은 방식으로 정규화해 비교한다(`/bin/rm`, `& Remove-Item`, `kubectl.exe`, `2>x rm`).
     fn matches(&self, words: &[String], target: &str, shell: Shell) -> bool {
+        if self.mcp.is_some() { return false; }
         let Some((at, first)) = command(words, shell) else { return false };
         let words = &words[at + 1..];
         let (head, tokens) = self.tokens.split_first().expect("빈 규칙은 parse가 거른다");
@@ -294,7 +311,7 @@ impl Rule {
 
 /// `~/.zxt/settings.json`의 `permissions`다. 읽지 못한 항목은 버리고, 없으면 확인 모드다.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct Permissions { pub(super) mode: Mode, allow: Vec<Rule>, ask: Vec<Rule>, deny: Vec<Rule>, shells: Vec<(String, Shell)> }
+pub(super) struct Permissions { pub(super) mode: Mode, allow: Vec<Rule>, ask: Vec<Rule>, deny: Vec<Rule>, shells: Vec<(String, Option<Shell>)> }
 
 impl Permissions {
     pub(super) fn load(settings: &Map<String, Value>) -> Self {
@@ -307,10 +324,12 @@ impl Permissions {
             _ => Mode::Ask,
         };
         // 원격 대상의 셸은 `profiles.<대상 ID>.shell`에 `posix`·`powershell`로 명시한 경우만 안다. 없거나 `none`이면 모른다.
+        // `none`은 메인 터미널에 종료 표지 없이 입력하도록 따로 남긴다.
         let shells = settings.get("profiles").and_then(Value::as_object).map_or_else(Vec::new, |profiles| profiles.iter()
             .filter_map(|(id, profile)| match profile.get("shell").and_then(Value::as_str) {
-                Some("posix") => Some((id.clone(), Shell::Posix)),
-                Some("powershell") => Some((id.clone(), Shell::PowerShell)),
+                Some("posix") => Some((id.clone(), Some(Shell::Posix))),
+                Some("powershell") => Some((id.clone(), Some(Shell::PowerShell))),
+                Some("none") => Some((id.clone(), None)),
                 _ => None,
             }).collect());
         Self { mode, allow: rules("allow"), ask: rules("ask"), deny: rules("deny"), shells }
@@ -326,7 +345,12 @@ impl Permissions {
 
     /// 원격 대상에 설정된 셸이다.
     pub(super) fn shell(&self, target: &str) -> Option<Shell> {
-        self.shells.iter().find(|(id, _)| id == target).map(|(_, shell)| *shell)
+        self.shells.iter().find(|(id, _)| id == target).and_then(|(_, shell)| *shell)
+    }
+
+    /// `profiles.<대상 ID>.shell`이 `none`이다.
+    pub(super) fn shell_none(&self, target: &str) -> bool {
+        self.shells.iter().any(|(id, shell)| id == target && shell.is_none())
     }
 }
 
@@ -670,6 +694,14 @@ pub(super) fn classify(command: &str, segments: Option<&[Segment]>, permissions:
     if permissions.mode == Mode::ReadAuto && piped && !opens && segments.iter().all(|segment| read_only(segment, shell, remote)) { Verdict::Allow } else { Verdict::Ask }
 }
 
+/// MCP 도구 호출의 판정이다. 모드와 무관하게 `deny` > `ask` > `allow` 규칙 순이고, 규칙이 없으면 묻는다.
+pub(super) fn classify_mcp(tool: &str, permissions: &Permissions) -> Verdict {
+    let tool = tool.strip_prefix("mcp__").unwrap_or(tool);
+    let hit = |rules: &[Rule]| rules.iter().any(|rule| rule.matches_mcp(tool));
+    if hit(&permissions.deny) { Verdict::Deny } else if hit(&permissions.ask) { Verdict::Ask }
+    else if hit(&permissions.allow) { Verdict::Allow } else { Verdict::Ask }
+}
+
 /// **항상 허용** 제안 패턴이다. "명령 + 첫 하위 명령"까지이고, 규칙이 자동 실행으로 이어질 수 있는 단일 명령에만 낸다.
 /// 명령 바로 뒤가 옵션이거나 하위 명령이 필요한 명령에 하위 명령이 없으면 패턴이 명령 전체로 넓어지므로 내지 않는다.
 pub(super) fn suggestion(segments: Option<&[Segment]>, shell: Shell, shell_known: bool, remote: bool) -> Option<String> {
@@ -683,6 +715,41 @@ pub(super) fn suggestion(segments: Option<&[Segment]>, shell: Shell, shell_known
         None if !SUBCOMMANDS.contains(&first.to_ascii_lowercase().as_str()) => Some(format!("run:{first} *")),
         _ => None,
     }
+}
+
+/// 메인 터미널에 넣을 수 있는 한 줄 명령이다. 분해 불가, 제어 문자(개행·탭 포함), 끝의 `&`, 따옴표 밖 `#` 주석, 닫히지 않은 따옴표,
+/// heredoc·here-string, 명령 치환이 있으면 거짓이다. 셸이 다음 줄을 기다리면 다음 입력이 그 안으로 들어가기 때문이다.
+/// POSIX는 짝 없는 끝의 `\`와 `;`, 작은따옴표 밖 `!`, 줄 맨 앞 `^`도 거짓이다. bash·zsh가 히스토리 확장으로 이전 명령을 다시 실행한다.
+pub(super) fn one_line(command: &str, shell: Shell) -> bool {
+    let posix = shell == Shell::Posix;
+    let trimmed = command.trim_end();
+    // 끝 문자 바로 앞의 `\` 개수가 홀수면 그 문자는 이스케이프된 것이다(`find … \;`, `echo a \\`).
+    let escaped = |end: usize| trimmed[..end].chars().rev().take_while(|&c| c == '\\').count() % 2 == 1;
+    let unescaped_end = |c: char| trimmed.ends_with(c) && !escaped(trimmed.len() - c.len_utf8());
+    if trimmed.trim().is_empty() || split(command, shell).is_err() || trimmed.ends_with('&')
+        || command.chars().any(|c| matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}'))
+        || (posix && (unescaped_end('\\') || unescaped_end(';') || command.trim_start().starts_with('^'))) { return false; }
+    let escape = if posix { '\\' } else { '`' };
+    let (mut quote, mut previous, mut chars) = (None, ' ', command.chars().peekable());
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') if c == '\'' => quote = None,
+            Some('\'') => {}
+            _ if c == escape => { chars.next(); previous = 'x'; continue; }
+            _ if c == '$' && chars.peek() == Some(&'(') => return false,
+            _ if c == '`' => return false,
+            _ if posix && c == '!' => return false,
+            Some(_) if c == '"' => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '#' && (previous.is_whitespace() || matches!(previous, ';' | '|' | '&' | '(' | '<')) => return false,
+            None if c == '<' && chars.peek() == Some(&'<') => return false,
+            None if c == '@' && matches!(chars.peek(), Some('\'' | '"')) => return false,
+            None => {}
+        }
+        previous = c;
+    }
+    quote.is_none()
 }
 
 #[cfg(test)]
@@ -1251,4 +1318,16 @@ mod tests {
         assert_eq!(remote("ps aux"), Verdict::Allow);
     }
 
+
+    #[test]
+    fn mcp_rules_take_a_star_only_after_the_server_boundary() {
+        let rules = |pattern: &str| settings(serde_json::json!({"permissions": {"allow": [{"pattern": pattern}]}}));
+        for pattern in ["mcp:fx__*", "mcp:fx__echo", "mcp:fx__ec*"] {
+            assert_eq!(classify_mcp("mcp__fx__echo", &rules(pattern)), Verdict::Allow, "{pattern:?}");
+        }
+        for (pattern, tool) in [("mcp:fx*", "mcp__fx__echo"), ("mcp:fx*", "mcp__fxprod__echo"), ("mcp:*", "mcp__fx__echo"), ("mcp:fx", "mcp__fx__echo"),
+            ("mcp:__echo", "mcp__fx__echo"), ("mcp:f*__echo", "mcp__fx__echo"), ("mcp:fx__*", "mcp__fxprod__echo")] {
+            assert_eq!(classify_mcp(tool, &rules(pattern)), Verdict::Ask, "{pattern:?} {tool:?}");
+        }
+    }
 }

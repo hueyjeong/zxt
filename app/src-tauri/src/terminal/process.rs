@@ -137,6 +137,8 @@ pub(crate) struct Session {
     flow: Mutex<Flow>,
     wake: Condvar,
     pub(super) ai_run: Mutex<Option<super::ai_run::Pending>>,
+    /// 탭을 연 실행 종류(`local`·`ssh`·`ssm`·`elevated`)다. 탭 실행이 아니면 없다.
+    pub(super) launch: Option<&'static str>,
     // 사용자 입력과 AI 입력의 "마지막 확인 + 쓰기"를 한 순서로 묶는다.
     input_gate: Mutex<()>,
 }
@@ -153,7 +155,15 @@ impl Session {
 
     /// 탭 실행의 종류에 맞춰 취소 토큰과 SSM 셸 여부를 따로 정한다.
     pub(super) fn for_launch(owner: &str, command: &Launch) -> Self {
-        Self::with_cancel(owner, command.defers_start().then(CancellationToken::new), command.is_ssm(), false)
+        let mut session = Self::with_cancel(owner, command.defers_start().then(CancellationToken::new), command.is_ssm(), false);
+        session.launch = Some(match command {
+            Launch::Local(_) => "local",
+            Launch::Ssm(_) | Launch::AiControl(..) => "ssm",
+            Launch::Ssh(_) | Launch::Forward(_) => "ssh",
+            #[cfg(all(feature = "stored-auth", any(windows, target_os = "linux")))]
+            Launch::Elevated(_) | Launch::RemoteElevated(_) => "elevated",
+        });
+        session
     }
 
     pub(crate) fn dedicated(binding: &ControlBinding) -> Self {
@@ -176,9 +186,16 @@ impl Session {
             flow: Mutex::new(Flow::default()),
             wake: Condvar::new(),
             ai_run: Mutex::new(None),
+            launch: None,
             input_gate: Mutex::new(()),
         }
     }
+
+    /// 사용자가 지금 줄을 입력하는 중이다.
+    pub(super) fn typed_line(&self) -> bool { self.flow.lock().unwrap().typed }
+
+    /// `at` 뒤에 사용자 입력이 있었다.
+    pub(super) fn typed_since(&self, at: Instant) -> bool { self.flow.lock().unwrap().typed_at.is_some_and(|typed| typed > at) }
 
     pub(super) fn is_ssm(&self) -> bool {
         self.ssm

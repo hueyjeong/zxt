@@ -73,6 +73,7 @@ pub fn run() {
         ssm::target_login::ssm_target_relogin, ssm::target_login::ssm_target_relogin_cancel,
         settings::settings_get, settings::settings_update, settings::settings_themes,
         ai::skills::ai_extensions, ai::skills::ai_instructions_import, ai::skills::ai_skill_import, ai::skills::ai_instructions_open, ai::skills::ai_skills_open,
+        ai::mcp::ai_mcp_status, ai::mcp::ai_mcp_restart, ai::mcp::ai_mcp_open, ai::mcp::ai_mcp_import,
         ai::agent::store::ai_conversations_list, ai::agent::store::ai_conversation_open, ai::agent::store::ai_conversation_delete,
     ];
     // tokio 리스너라 런타임 안에서 bind한다.
@@ -115,6 +116,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // MCP 설정은 창으로 돌아올 때 다시 읽어 바뀐 서버만 끝낸다.
+            if window.label() == workspace_window::MAIN && matches!(event, tauri::WindowEvent::Focused(true)) && let Some(home) = home::zxt_home() {
+                tauri::async_runtime::spawn(async move { ai::mcp::manager().refresh(&home).await });
+            }
             if window.label() == workspace_window::MAIN
                 && let tauri::WindowEvent::CloseRequested { api, .. } = event
             {
@@ -267,6 +272,7 @@ pub fn run() {
                 app.state::<SftpIpc>().shutdown();
                 app.state::<StorageIpc>().shutdown();
                 tauri::async_runtime::block_on(app.state::<VaultSession>().shutdown());
+                tauri::async_runtime::block_on(async { let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ai::mcp::manager().shutdown()).await; });
                 app.state::<Sessions>().shutdown();
             }
             _ => {}

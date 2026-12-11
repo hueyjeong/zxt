@@ -15,6 +15,8 @@ const KEEP: usize = 256 * 1024;
 #[derive(Debug, PartialEq)]
 pub(super) enum End {
     Exited(i32),
+    /// 종료 코드를 알 수 없는 정상 종료다(메인 터미널의 셸 `기타`).
+    NoCode,
     Failed(String),
 }
 
@@ -25,7 +27,7 @@ pub(super) struct Outcome {
 }
 
 impl Outcome {
-    pub(super) fn ok(&self) -> bool { self.end == End::Exited(0) }
+    pub(super) fn ok(&self) -> bool { matches!(self.end, End::Exited(0) | End::NoCode) }
 }
 
 fn failed(message: impl Into<String>) -> Outcome {

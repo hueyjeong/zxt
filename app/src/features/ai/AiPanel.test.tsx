@@ -1095,8 +1095,8 @@ describe("에이전트 명령", () => {
     const event = props.onSendChat.mock.calls[0][1];
     await act(async () => { event({ ...pending, count: 3, status: "running" }); event({ ...pending, callId: "3", index: 2, count: 3, status: "queued" }); });
     await act(async () => { end.resolve({ kind: "error", message: "대화 요청이 취소되었습니다" }); });
-    // 실행 중 카드는 턴이 끝나도 백엔드 상태를 그대로 보이고, 실행 전 카드만 중단됨이 된다.
-    expect(states()).toEqual(["실행 중", "중단됨", "중단됨"]);
+    // 취소 뒤에는 백엔드의 마지막 카드가 오지 않으므로 로컬 사이드의 실행 중 카드는 끝낸 것(중단됨), 실행 전 카드도 중단됨이 된다.
+    expect(states()).toEqual(["중단됨", "중단됨", "중단됨"]);
     await act(async () => { event({ ...pending, count: 3, status: "unconfirmed" }); });
     expect(states()).toEqual(["종료 미확인", "중단됨", "중단됨"]);
     expect(items.every((item) => !item.querySelector("button"))).toBe(true);
@@ -1133,5 +1133,88 @@ describe("에이전트 명령", () => {
     await type("이거 봐 줘"); await click("전송");
     expect(onScreen).toHaveBeenCalledTimes(1);
     expect(readScreen).toHaveBeenCalledWith(Math.floor(8192 * 4 * .15));
+  });
+});
+
+describe("메인 터미널 모드", () => {
+  const tab = { sessionId: "s1", name: "로컬 1", kind: "local", profileId: null } as const;
+  const web = { sessionId: "s2", name: "웹", kind: "ssh", profileId: "web" } as const;
+  const typed = "ls; command printf '\\033]7711;n1;%s\\007' \"$?\"";
+  const main = { kind: "command", callId: "1", target: "로컬 1", command: typed, cwd: null, status: "running", code: null, detail: null, output: null,
+    title: "목록", explanation: null, steps: [{ op: null, text: "ls", risk: "normal" }], risk: "normal", shellKnown: true,
+    batchId: "1", index: 0, count: 1, verdict: "ask", suggestion: null, lastLine: "user@host:~$" } as const;
+  const change = async (label: string, value: string) => {
+    const element = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+    await act(async () => { element.value = value; element.dispatchEvent(new Event("change", { bubbles: true })); });
+  };
+
+  it("포커스 탭으로 보내고 카드에 탭 이름, 마지막 줄, 셸 상태 미확인 배지, 입력 원문과 중지가 있다", async () => {
+    const props = setup();
+    const end = Promise.withResolvers<ChatReply>();
+    const onCancel = vi.fn<NonNullable<AiPanelProps["onCancel"]>>().mockResolvedValue(undefined);
+    const onPlace = vi.fn();
+    props.onSendChat.mockImplementation(async (_, event) => { event(main); return end.promise; });
+    await render({ ...props, onCancel, place: "main", onPlace, terminalTabs: [tab, web], focusedSession: "s1" });
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="실행 위치"]')?.value).toBe("main");
+    await change("실행 위치", "side");
+    expect(onPlace).toHaveBeenCalledWith("side");
+    await type("목록 보여 줘"); await click("전송");
+    expect(props.onSendChat.mock.calls[0][0].terminal).toEqual(tab);
+    const article = host.querySelector('article[aria-label="명령"]');
+    expect(fields(article)).toEqual(["목록", "셸 상태 미확인", "로컬 1", "user@host:~$", "ls", typed]);
+    // 화면을 읽지 못한 카드는 마지막 줄 대신 상태를 보인다.
+    await act(async () => { props.onSendChat.mock.calls[0][1]({ ...main, callId: "2", batchId: "2", lastLine: null }); });
+    expect(fields(host.querySelectorAll('article[aria-label="명령"]')[1])).toContain("마지막 줄 없음");
+    await click("중지");
+    expect(onCancel).toHaveBeenCalledWith(props.onSendChat.mock.calls[0][0].conversationId, props.onSendChat.mock.calls[0][0].requestId);
+    await act(async () => { end.resolve({ kind: "reply", content: "끝" }); });
+    // 메인 카드는 로컬 탭이어도 턴이 끝날 때 실행 중이면 종료 미확인이다.
+    expect(article?.querySelector('[role="status"]')?.textContent).toBe("종료 미확인");
+  });
+
+  it("고른 탭으로 보내고, 대상 탭이 없으면 보내지 않으며 사이드 위치는 탭을 보내지 않는다", async () => {
+    const props = setup();
+    await render({ ...props, place: "main", onPlace: vi.fn(), terminalTabs: [tab, web], focusedSession: null });
+    await type("확인"); await click("전송");
+    expect(props.onSendChat).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("대상 터미널 탭 없음");
+    await change("대상 탭", "s2");
+    await type("확인"); await click("전송");
+    expect(props.onSendChat.mock.calls[0][0].terminal).toEqual(web);
+    // 고른 탭이 목록에서 사라지면 포커스 탭으로 보낸다.
+    await render({ ...props, place: "main", onPlace: vi.fn(), terminalTabs: [tab], focusedSession: "s1" });
+    await type("확인"); await click("전송");
+    expect(props.onSendChat.mock.calls[1][0].terminal).toEqual(tab);
+    await render({ ...props, place: "side", onPlace: vi.fn(), terminalTabs: [tab], focusedSession: "s1" });
+    expect(host.querySelector('select[aria-label="대상 탭"]')).toBeNull();
+    await type("확인"); await click("전송");
+    expect(props.onSendChat.mock.calls[2][0]).not.toHaveProperty("terminal");
+  });
+});
+
+describe("MCP 카드", () => {
+  const mcp = { kind: "command", callId: "1", target: "MCP fx", command: "{\"text\":\"hi\"}", cwd: null, status: "pending", code: null, detail: null, output: null,
+    title: "echo", explanation: null, steps: null, risk: "normal", shellKnown: true,
+    batchId: "1", index: 0, count: 1, verdict: "ask", suggestion: "mcp:fx__echo", remote: true } as const;
+
+  it("셸 판정 배지와 모델 작성 태그 없이 항상 허용 버튼 하나를 보이고, 턴이 끝날 때 실행 중이면 종료 미확인이다", async () => {
+    const props = setup();
+    const end = Promise.withResolvers<ChatReply>();
+    const onAllowAlways = vi.fn<NonNullable<AiPanelProps["onAllowAlways"]>>().mockResolvedValue(undefined);
+    props.onSendChat.mockImplementation(async (_, event) => { event(mcp); return end.promise; });
+    await render({ ...props, onAllowAlways, onDecideCommand: vi.fn().mockResolvedValue(undefined) });
+    await type("echo"); await click("전송");
+    const article = host.querySelector('article[aria-label="명령"]');
+    const head = article?.querySelector(".a01-card-head")?.textContent ?? "";
+    expect(head).not.toContain("모델 작성");
+    expect(head).not.toContain("분해 불가");
+    expect(head).not.toContain("셸 미확인");
+    expect(button("이 대상에서 항상 허용")).toBeUndefined();
+    expect(button("모든 대상에서 항상 허용")).toBeUndefined();
+    await click("항상 허용");
+    expect(onAllowAlways).toHaveBeenCalledWith(expect.any(Number), "1", "all");
+    const event = props.onSendChat.mock.calls[0][1];
+    await act(async () => { event({ ...mcp, status: "running" }); end.reject(new Error("취소됨")); });
+    expect(article?.querySelector('[role="status"]')?.textContent).toBe("종료 미확인");
   });
 });

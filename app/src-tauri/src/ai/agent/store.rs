@@ -81,7 +81,8 @@ impl Saved {
             let Item::Card { card } = item else { continue };
             match card["status"].as_str() {
                 Some("pending" | "queued") => card["status"] = "cancelled".into(),
-                Some("running") => card["status"] = if card["remote"] == true { "unconfirmed" } else { "cancelled" }.into(),
+                // 메인 터미널 카드(`lastLine`이 있음)는 로컬이어도 셸 상태를 모른다.
+                Some("running") => card["status"] = if card["remote"] == true || card.get("lastLine").is_some() { "unconfirmed" } else { "cancelled" }.into(),
                 _ => {}
             }
         }

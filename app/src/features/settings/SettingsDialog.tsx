@@ -6,6 +6,7 @@ import {
   validFontSize, validLineHeight, type RawSettings, type TerminalSettings,
 } from "./settings";
 import { AgentPanel } from "./AgentPanel";
+import { McpPanel } from "./McpPanel";
 import { PermissionsPanel } from "./PermissionsPanel";
 import { appTheme, useThemes } from "./theme";
 
@@ -14,6 +15,7 @@ type PanelProps = { save(patch: RawSettings): void; close(): void };
 const TABS: readonly { id: string; label: string; Panel(props: PanelProps): ReactNode }[] = [
   { id: "appearance", label: "모양", Panel: AppearancePanel },
   { id: "agent", label: "지침·스킬", Panel: AgentPanel },
+  { id: "mcp", label: "MCP", Panel: McpPanel },
   { id: "permissions", label: "권한", Panel: PermissionsPanel },
 ];
 

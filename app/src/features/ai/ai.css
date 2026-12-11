@@ -326,6 +326,9 @@ code.a01-card-command { font: 600 13px var(--font-mono); color: var(--text); }
 .a01-toolbar { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .a01-toolbar > .a01-chip { flex: none; white-space: nowrap; }
 .a01-toolbar > .a01-model > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 메인 모드의 대상 탭은 남는 너비 안에서 줄어들고, 그래도 좁으면 툴바가 접힌다. */
+.a01-toolbar:has(> .a01-target) { flex-wrap: wrap; row-gap: 4px; }
+.a01-toolbar > .a01-chip.a01-target { flex: 1 1 64px; min-width: 0; max-width: max-content; overflow: hidden; text-overflow: ellipsis; }
 
 .a01-chip, .a01-model {
   display: inline-flex;

@@ -37,13 +37,18 @@ const sessionActions: SessionSelectionProps["actions"] = {
   clear: (selectionId) => invoke("ai_session_clear", { selectionId }),
 };
 
-export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = false, readScreen }: {
+export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = false, readScreen, terminalTabs, focusedSession }: {
   readScreen?: AiPanelProps["readScreen"];
+  terminalTabs?: AiPanelProps["terminalTabs"];
+  focusedSession?: string | null;
   profilesVersion: number;
   sessionCandidates?: SessionSelectionProps["candidates"];
   focused?: boolean;
 }) {
-  const permissions = section(useSettings(), "permissions");
+  const raw = useSettings();
+  const permissions = section(raw, "permissions");
+  const place = section(raw, "ai").place === "main" ? "main" : "side";
+  const setPlace = (place: "side" | "main") => void updateSettings({ ai: { place } }).then(() => setSettingsError(""), (error) => setSettingsError(String(error)));
   const mode: PermissionMode = permissions.mode === "readAuto" || permissions.mode === "fullAuto" ? permissions.mode : "ask";
   const [models, setModels] = useState<readonly string[]>([]);
   const [options, setOptions] = useState(new Map<string, ModelOption>());
@@ -268,5 +273,5 @@ export function LocalAiPanel({ profilesVersion, sessionCandidates, focused = fal
     policyStatus={policyError ? <p role="alert">{policyError}</p> : savingPolicy ? <p role="status">설정 저장 중</p> : undefined}
     modelError={[options.size ? "" : modelError, settingsError].filter(Boolean).join(" · ")} targetError={targetError} onRefresh={() => setRetry((value) => value + 1)}
     execution={execution} onExecuteProposal={executeProposal} onStopExecution={stopExecution}
-    onSendChat={sendChat} onCompact={compact} onCancel={cancel} onReset={reset} onDecideCommand={decideCommand} onDecideAll={decideAll} onAllowAlways={allowAlways} permissionMode={mode} onPermissionMode={setMode} onScreen={screen} onRequestProposal={propose} onDecideProposal={decide} />;
+    onSendChat={sendChat} onCompact={compact} onCancel={cancel} onReset={reset} onDecideCommand={decideCommand} onDecideAll={decideAll} onAllowAlways={allowAlways} permissionMode={mode} onPermissionMode={setMode} place={place} onPlace={setPlace} terminalTabs={terminalTabs} focusedSession={focusedSession} onScreen={screen} onRequestProposal={propose} onDecideProposal={decide} />;
 }

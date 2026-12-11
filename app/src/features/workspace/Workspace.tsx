@@ -193,11 +193,11 @@ export function Workspace() {
   const active = L.focusedTab(layout) ?? 0;
   const visibleSet = L.visibleTabs(layout);
   const center = useRef<HTMLDivElement>(null);
-  function readScreen(maxBytes: number) {
-    const tab = liveTabs.current.find(item => item.id === activeId.current);
+  function readScreen(maxBytes: number, sessionId?: string) {
+    const tab = liveTabs.current.find(item => sessionId ? item.kind === "terminal" && item.sessionId === sessionId : item.id === activeId.current);
     if (!tab || (tab.kind === "editor" && tab.attaching)) return null;
-    const panel = center.current?.querySelector<HTMLElement>(`:scope > .workspace-session[data-tab="${tab.id}"]:not([hidden])`);
-    return captureScreen(panel ?? null, tab.label, tab.kind, maxBytes);
+    const panel = center.current?.querySelector<HTMLElement>(`:scope > .workspace-session[data-tab="${tab.id}"]${sessionId ? "" : ":not([hidden])"}`);
+    return captureScreen(panel ?? null, tab.label, tab.kind, maxBytes, !!sessionId);
   }
   useLayoutEffect(() => {
     liveTabs.current = tabs;
@@ -880,6 +880,11 @@ export function Workspace() {
   }
 
   const current = tabs.find((tab) => tab.id === active);
+  // 메인 모드 대상은 세션이 열린 터미널 탭이다. 승격 탭과 원격 편집기 탭은 뺀다.
+  const terminalTabs = tabs.flatMap(tab => tab.kind === "terminal" && tab.sessionId && !tab.elevation && !tab.remoteEditor
+    ? [{ sessionId: tab.sessionId, name: tab.label, kind: tab.ssm ? "ssm" as const : tab.ssh ? "ssh" as const : "local" as const, profileId: tab.targetId ?? null }] : []);
+  const focusedTab = tabs.find(tab => tab.id === active);
+  const focusedSession = focusedTab?.kind === "terminal" ? focusedTab.sessionId ?? null : null;
   const aiSessions = tabs.flatMap(tab => tab.kind === "terminal" && tab.ssm && tab.sessionId &&
     tab.status.kind === "running" && !tab.closeStatus
     ? [{ id: tab.sessionId, label: tab.label, region: tab.ssm.region, node: tab.ssm.instanceId }]
@@ -1201,7 +1206,7 @@ export function Workspace() {
           })}
         </div>
         <aside className="workspace-ai" hidden={focused || !aiOpen} aria-label="AI">
-          <LocalAiPanel readScreen={readScreen} profilesVersion={loadVersion} sessionCandidates={aiSessions} focused={focused || !aiOpen} />
+          <LocalAiPanel readScreen={readScreen} terminalTabs={terminalTabs} focusedSession={focusedSession} profilesVersion={loadVersion} sessionCandidates={aiSessions} focused={focused || !aiOpen} />
         </aside>
         {!focused && <>
           {sidebarOpen && <Splitter edge="left" label="사이드바 너비" value={left} preferred={treeWidth} min={Math.min(160, sideLimit)} max={sideLimit} onChange={setTreeWidth} />}
