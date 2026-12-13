@@ -132,6 +132,13 @@ impl DirectLaunch {
         self
     }
 
+    /// 연결 시험에서 서버가 받은 키를 알아내도록 ssh 디버그 로그를 파일로 남긴다. 반환한 계획이 로그 파일의 수명을 잡는다.
+    pub(crate) fn log_authentication(&mut self) -> Arc<ConnectionPlan> {
+        let log = super::agent_key::log_path(&self.plan);
+        self.command.get_argv_mut().splice(1..1, ["-v".into(), "-E".into(), log.into_os_string()]);
+        Arc::clone(&self.plan)
+    }
+
     #[cfg(test)]
     pub(crate) fn replace_command(&mut self, command: CommandBuilder) {
         self.command = command;
@@ -658,7 +665,15 @@ pub(crate) fn prepare_saved_with<F: crate::tunnels::Transport + Send + 'static>(
     open: OpenForward<F>,
 ) -> Result<DirectLaunch, String> {
     let name;
+    let learned;
     let auth = match &ssh.auth {
+        SshAuth::Agent { public_key_path } if public_key_path.as_os_str().is_empty() => match super::agent_key::learned(config, id) {
+            Some(key) => {
+                learned = key;
+                Authentication::PreferredAgent { public_key: &learned }
+            }
+            None => Authentication::AnyAgent,
+        },
         SshAuth::Agent { public_key_path } => Authentication::AgentFile { public_key_path },
         SshAuth::KeyFile { private_key_path } => Authentication::KeyFile { private_key: private_key_path },
         SshAuth::ManualPassword {} => Authentication::ManualPassword,

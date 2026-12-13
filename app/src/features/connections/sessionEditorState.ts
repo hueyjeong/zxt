@@ -121,7 +121,6 @@ export function validate(target: EditorTarget, storedAuth: boolean): FieldErrors
       if (ssh.transport.kind === "ssm" && !ssh.transport.instanceId) errors["ssm.instanceId"] = required;
       const { auth } = ssh;
       if (!auth) errors["ssh.auth"] = required;
-      else if (auth.kind === "agent") need("ssh.auth.keyPath", auth.publicKeyPath);
       else if (auth.kind === "keyFile") need("ssh.auth.keyPath", auth.privateKeyPath);
       else if (auth.kind === "storedPassword") {
         need("ssh.auth.itemId", auth.itemId);

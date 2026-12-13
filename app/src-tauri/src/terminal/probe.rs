@@ -1,4 +1,4 @@
-use crate::connections::profile::{MethodRef, Shell, ValidatedTarget};
+use crate::connections::profile::{MethodRef, Shell, SshAuth, ValidatedTarget};
 use crate::ssm::CancellationToken;
 use portable_pty::CommandBuilder;
 use std::{
@@ -142,10 +142,13 @@ impl Probe {
         };
         let cancel = self.cancel.as_ref().unwrap();
         // 핀이 없으면 첫 연결 확인 창을 거친다.
-        let launch = match trust {
+        let mut launch = match trust {
             Some(trust) => crate::ssh::terminal::saved_trusting(config, id, ssh, cancel, trust)?,
             None => crate::ssh::terminal::saved(config, id, ssh, cancel)?,
         };
+        // 공개 키 경로를 비운 Agent 대상은 서버가 받은 키를 기억한다.
+        let learning = matches!(&ssh.auth, SshAuth::Agent { public_key_path } if public_key_path.as_os_str().is_empty())
+            .then(|| launch.log_authentication());
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| "SSH 시험 난수를 생성할 수 없습니다")?;
         let nonce = u128::from_ne_bytes(nonce);
@@ -174,6 +177,15 @@ impl Probe {
             self.ready.notify_all();
             self.receive(&receiver)?
         });
+        // 계획이 SSM 전달을 잡고 있으므로 세션 정리 전에 놓는다.
+        let result = match (learning, result) {
+            (Some(plan), Ok(())) => { crate::ssh::agent_key::learn(config, id, &plan); Ok(()) }
+            (Some(plan), Err(error)) => Err(match crate::ssh::agent_key::failure(&plan) {
+                Some(line) => format!("{error}: {line}"),
+                None => error,
+            }),
+            (None, result) => result,
+        };
         if result.is_err() { self.session.stop(Stop::Closed); }
         self.session.wait_finished();
         combine_cleanup(result, self.session.cleanup_result())
