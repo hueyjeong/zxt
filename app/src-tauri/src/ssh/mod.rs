@@ -1,3 +1,4 @@
+pub(crate) mod agent_key;
 mod public_key_file;
 pub(crate) mod nano;
 pub(crate) mod registration;
@@ -56,6 +57,10 @@ pub(crate) type Forward = Box<dyn crate::tunnels::Transport + Send>;
 
 pub(crate) enum Authentication<'a> {
     Agent { public_key: &'a str },
+    /// 이 키를 먼저 시도하고, 서버가 거절하면 에이전트의 나머지 키를 시도한다.
+    PreferredAgent { public_key: &'a str },
+    /// 에이전트의 모든 키를 시도한다.
+    AnyAgent,
     AgentFile { public_key_path: &'a Path },
     KeyFile { private_key: &'a Path },
     ManualPassword,
@@ -166,8 +171,10 @@ impl ConnectionPlan {
             }
             other => other,
         };
+        let identities_only = if matches!(auth, Authentication::PreferredAgent { .. } | Authentication::AnyAgent) { "no" } else { "yes" };
+        let agent_identity = matches!(auth, Authentication::Agent { .. } | Authentication::PreferredAgent { .. });
         let (method, public_key, password, agent, batch, identity) = match auth {
-            Authentication::Agent { public_key } => {
+            Authentication::Agent { public_key } | Authentication::PreferredAgent { public_key } => {
                 let identity = files.path().join("agent.pub");
                 let key = trust::plain_public_key(public_key)?;
                 let key = key.to_openssh().map_err(|_| Error::InvalidPublicKey)?;
@@ -175,6 +182,7 @@ impl ConnectionPlan {
                 writeln!(file, "{key}")?;
                 ("publickey", "yes", "no", None, "yes", config_path(&identity)?)
             }
+            Authentication::AnyAgent => ("publickey", "yes", "no", None, "yes", "none".to_owned()),
             Authentication::KeyFile { private_key } => {
                 ("publickey", "yes", "no", Some("none"), "no", config_path(private_key)?)
             }
@@ -204,7 +212,7 @@ impl ConnectionPlan {
              ProxyCommand none\nProxyJump none\nControlMaster no\nControlPath none\n\
              PermitLocalCommand no\nClearAllForwardings yes\nForwardAgent no\nForwardX11 no\n\
              EscapeChar none\n\
-             IdentitiesOnly yes\nAddKeysToAgent no\nCertificateFile {certificate_disabled}\n\
+             IdentitiesOnly {identities_only}\nAddKeysToAgent no\nCertificateFile {certificate_disabled}\n\
              PubkeyAcceptedAlgorithms -*cert*\nSecurityKeyProvider internal\n\
              GSSAPIAuthentication no\nHostbasedAuthentication no\nKbdInteractiveAuthentication no\n\
              PreferredAuthentications {method}\nPubkeyAuthentication {public_key}\n\
@@ -243,7 +251,7 @@ impl ConnectionPlan {
                     }
                 }
             }
-            if agent.is_none() {
+            if agent_identity {
                 trust_windows::pin(&files.path().join("agent.pub"))?;
             }
             (directory, snapshots)

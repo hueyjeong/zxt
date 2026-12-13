@@ -482,6 +482,32 @@ fn f01_ssh_and_sftp_use_one_pinned_config_with_exclusive_authentication() {
 }
 
 #[test]
+fn agent_without_key_path_offers_agent_keys_with_the_learned_key_first() {
+    let (_root, store, endpoint) = setup();
+    let approved = approve(&endpoint, SHA);
+    store.register(&approved, KEY).unwrap();
+    for (auth, identity) in [(Authentication::AnyAgent, false), (Authentication::PreferredAgent { public_key: KEY }, true)] {
+        let plan = ConnectionPlan::prepare(&store, &approved, "test-user", Transport::Direct, auth).unwrap();
+        let ssh = plan.invocation(Client::Ssh).unwrap();
+        let output = Command::new(ssh.program).arg("-G").args(&ssh.args[..3])
+            .arg("unrelated.invalid").env_remove("SSH_AUTH_SOCK").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let effective = String::from_utf8(output.stdout).unwrap();
+        let values = |name| effective.lines().filter_map(move |line| {
+            let (key, value) = line.split_once(' ')?;
+            (key == name).then_some(value)
+        }).collect::<Vec<_>>();
+        assert_eq!(values("identitiesonly"), ["no"]);
+        assert_eq!(values("batchmode"), ["yes"]);
+        assert!(values("identityagent").is_empty());
+        let agent_pub = plan.config.with_file_name("agent.pub");
+        assert_eq!(agent_pub.is_file(), identity);
+        let expected = if identity { agent_pub.to_str().unwrap().replace('\\', "/") } else { "none".into() };
+        assert_eq!(values("identityfile"), [expected]);
+    }
+}
+
+#[test]
 fn f01_rejects_destination_and_config_syntax_in_input() {
     let (root, store, endpoint) = setup();
     for host in ["-oProxyCommand", "user@host", "*.invalid", "!host", "a,b", "host:22", "host\nPort 22", "host%h", "[::1]"] {

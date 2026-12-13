@@ -97,7 +97,7 @@ export function completeSsh(input: SshInput): SshSettings | null {
   const port = Number(input.port);
   if (!auth || !host.trim() || !account.trim() || !fingerprintValid(hostKeyFingerprint)
     || !portValid(input.port) || (transport.kind === "ssm" && !transport.instanceId)) return null;
-  if ((auth.kind === "agent" && !auth.publicKeyPath.trim()) || (auth.kind === "keyFile" && !auth.privateKeyPath.trim())
+  if ((auth.kind === "keyFile" && !auth.privateKeyPath.trim())
     || (auth.kind === "storedPassword" && !auth.itemId.trim())) return null;
   // 빈 지문은 필드를 생략해 보낸다.
   return { host, port, account, ...(hostKeyFingerprint ? { hostKeyFingerprint } : {}), transport: transport as SshTransport, auth };

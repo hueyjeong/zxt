@@ -286,6 +286,8 @@ impl Ssh {
             target.validate()?;
         }
         match &self.auth {
+            // Agent 공개 키 경로가 비면 에이전트의 모든 키를 시도한다.
+            SshAuth::Agent { public_key_path } if public_key_path.as_os_str().is_empty() => Ok(()),
             SshAuth::Agent { public_key_path } | SshAuth::KeyFile { private_key_path: public_key_path }
                 if !valid_ssh_path(public_key_path) => Err(ValidationError::SshKeyPath),
             SshAuth::StoredPassword { item_id } if !valid_id(item_id) || item_id.starts_with('-') => {

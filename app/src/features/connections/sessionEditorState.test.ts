@@ -39,9 +39,12 @@ describe("세션 편집 창 상태", () => {
     expect(editor.canSave()).toBe(true);
     editor.selectMethod("ssh");
     expect(editor.canSave()).toBe(false);
-    editor.editSsh({ host: "ssh.actual.test", account: "deploy", auth: { kind: "agent", publicKeyPath: "" } });
+    editor.editSsh({ host: "ssh.actual.test", account: "deploy", auth: { kind: "keyFile", privateKeyPath: "" } });
     expect(editor.canSave()).toBe(false);
-    editor.editSsh({ auth: { kind: "agent", publicKeyPath: "C:\\keys\\id.pub" } });
+    editor.editSsh({ auth: { kind: "keyFile", privateKeyPath: "C:\\keys\\id" } });
+    expect(editor.canSave()).toBe(true);
+    // Agent 공개 키 경로는 비워도 된다.
+    editor.editSsh({ auth: { kind: "agent", publicKeyPath: "" } });
     expect(editor.canSave()).toBe(true);
   });
 
