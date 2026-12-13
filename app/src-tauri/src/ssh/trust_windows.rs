@@ -11,9 +11,9 @@ use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-        GetSecurityDescriptorControl, GetTokenInformation, IsWellKnownSid,
+        GetTokenInformation, IsWellKnownSid,
         OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
         Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT},
     },
@@ -155,14 +155,7 @@ fn private_acl(file: &File, rejected: Error) -> Result<(), Error> {
             return Err(io::Error::from_raw_os_error(status as i32).into());
         }
         let _descriptor = LocalAllocation(descriptor);
-        let mut control = 0;
-        let mut revision = 0;
-        if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        if control & SE_DACL_PROTECTED == 0 {
-            return Err(Error::UnprotectedTrustAcl);
-        }
+        // 보호 플래그는 요구하지 않는다. 보호되지 않은 상속 DACL도 ACE가 본인·SYSTEM·관리자뿐이면 쓴다.
         if owner.is_null() || dacl.is_null() || EqualSid(owner, user) == 0 {
             return Err(rejected);
         }

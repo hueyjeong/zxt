@@ -29,7 +29,6 @@ pub(crate) enum Error {
     InvalidAccount,
     InvalidPath,
     TrustRootChanged,
-    UnprotectedTrustAcl,
     InvalidPublicKey,
     InvalidFingerprint,
     FingerprintMismatch,
