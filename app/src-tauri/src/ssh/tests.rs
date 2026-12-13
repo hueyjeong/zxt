@@ -392,20 +392,23 @@ fn f01_protected_acl_survives_parent_acl_changes() {
 
 #[cfg(windows)]
 #[test]
-fn f01_private_but_unprotected_acl_blocks_preparation() {
-    let (root, store, endpoint) = setup();
+fn f01_unprotected_but_private_acl_is_accepted_and_shared_acl_is_rejected() {
+    let root = session_files(&std::env::temp_dir()).unwrap();
+    let dir = root.path().join("trust");
+    let store = TrustStore::create(&dir).unwrap();
+    let endpoint = Endpoint::new("Dev.Example.invalid", 2222).unwrap();
     let approved = approve(&endpoint, SHA);
     store.register(&approved, KEY).unwrap();
-    let pin = root.path().read_dir().unwrap().next().unwrap().unwrap().path();
+    let pin = dir.read_dir().unwrap().next().unwrap().unwrap().path();
     trust_windows::set_test_acl(&pin, false, false);
-    assert!(matches!(ConnectionPlan::prepare(&store, &approved, "dev", Transport::Direct,
-        Authentication::ManualPassword), Err(Error::UnprotectedTrustAcl)));
+    assert!(store.pin(&approved).is_ok());
+    trust_windows::set_test_acl(&pin, true, true);
+    assert!(matches!(store.pin(&approved), Err(Error::InvalidTrustRecord)));
     trust_windows::set_test_acl(&pin, true, false);
-    trust_windows::set_test_acl(root.path(), false, false);
-    assert!(matches!(TrustStore::open(root.path()), Err(Error::UnprotectedTrustAcl)));
-    assert!(matches!(store.register(&approved, KEY), Err(Error::UnprotectedTrustAcl)));
-    assert!(matches!(ConnectionPlan::prepare(&store, &approved, "dev", Transport::Direct,
-        Authentication::ManualPassword), Err(Error::UnprotectedTrustAcl)));
+    trust_windows::set_test_acl(&dir, false, false);
+    assert!(TrustStore::open(&dir).is_ok());
+    trust_windows::set_test_acl(&dir, true, true);
+    assert!(matches!(TrustStore::open(&dir), Err(Error::InvalidPath)));
 }
 
 #[test]

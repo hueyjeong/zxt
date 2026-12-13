@@ -16,8 +16,9 @@
   border-bottom: 1px solid var(--border);
 }
 .session-editor .editor-header h2 { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
-.session-editor .editor-header .icon-button { min-height: 0; padding: 0; border: 0; background: transparent; }
-.session-editor .editor-header .icon-button:hover:not(:disabled) { background: var(--bg-hover); }
+/* 창의 단추 기본값(테두리·안쪽 여백·최소 높이)이 아이콘 단추를 덮지 않게 한다. */
+.connection-wizard .icon-button { min-height: 0; padding: 0; border: 0; background: transparent; }
+.connection-wizard .icon-button:hover:not(:disabled) { background: var(--bg-hover); }
 
 .session-editor > .editor-form { display: contents; }
 .session-editor > .editor-form > .editor-body {
@@ -30,7 +31,7 @@
 .session-editor .editor-field { display: grid; gap: 4px; margin-block: 8px; }
 .session-editor .editor-field > label { margin: 0; }
 .session-editor .editor-field > span { color: var(--text-muted); }
-.session-editor .path-input { display: flex; gap: 4px; }
+.session-editor .path-input { display: flex; align-items: center; gap: 4px; }
 .session-editor .path-input input { flex: 1; min-width: 0; }
 .session-editor .password-status { display: flex; align-items: center; gap: 4px; }
 .session-editor .password-status output { flex: 1; }
